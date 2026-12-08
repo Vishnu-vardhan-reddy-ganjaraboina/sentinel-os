@@ -17,6 +17,13 @@ from sentinel.knowledge.vector_store import InMemoryVectorStore
 from sentinel.memory.runtime import MemoryRuntimeService
 from sentinel.orchestration.models import OrchestrationRequest
 from sentinel.orchestration.runtime import OrchestrationRuntimeService
+from sentinel.security.action_policy import (
+    ActionPolicy,
+    ActionRisk,
+    ActionRule,
+    ActionType,
+    InMemoryActionAuditRecorder,
+)
 from sentinel.security.constants import Permission, Role
 from sentinel.security.credentials import SecurityCredentials
 from sentinel.security.exceptions import AuthorizationError
@@ -28,6 +35,7 @@ class EchoCapability(BaseCapability):
     """Safe capability used for integration testing."""
 
     def __init__(self) -> None:
+        self.calls = 0
         super().__init__(
             CapabilityMetadata(
                 capability_id="system.echo",
@@ -41,6 +49,7 @@ class EchoCapability(BaseCapability):
         self,
         **kwargs: Any,
     ) -> dict[str, Any]:
+        self.calls += 1
         return dict(kwargs)
 
 
@@ -68,16 +77,50 @@ def create_authorized_security() -> tuple[
     return security, identity
 
 
-def test_application_orchestration_capability_workflow() -> None:
-    capabilities = CapabilityManager()
-    capabilities.register(EchoCapability())
+def create_echo_action_policy(
+    security: SecurityManager,
+) -> tuple[ActionPolicy, InMemoryActionAuditRecorder]:
+    """Create a narrowly scoped policy for the harmless echo capability."""
+    audit_recorder = InMemoryActionAuditRecorder()
+    policy = ActionPolicy(
+        security,
+        (
+            ActionRule(
+                action_type=ActionType.CAPABILITY,
+                operation="capability:system.echo",
+                risk=ActionRisk.LOW,
+                resource_prefix="capability:system.echo@",
+                permission=Permission.EXECUTE,
+                argument_schema={
+                    "type": "object",
+                    "properties": {
+                        "message": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 64,
+                        },
+                    },
+                    "required": ["message"],
+                    "additionalProperties": False,
+                },
+            ),
+        ),
+        audit_recorder=audit_recorder,
+    )
+    return policy, audit_recorder
 
+
+def test_application_orchestration_capability_workflow() -> None:
     security, identity = create_authorized_security()
+    action_policy, _audit_recorder = create_echo_action_policy(security)
+    capability = EchoCapability()
+    capabilities = CapabilityManager(action_policy=action_policy)
+    capabilities.register(capability)
 
     application = Application(
         capabilities=capabilities,
         security=security,
-        identity=identity,
+        action_policy=action_policy,
     )
 
     try:
@@ -87,8 +130,6 @@ def test_application_orchestration_capability_workflow() -> None:
             OrchestrationRuntimeService,
             kernel.get("orchestration"),
         )
-
-        orchestration = orchestration_service.orchestration
 
         request = OrchestrationRequest(
             request_id="integration.echo",
@@ -101,7 +142,7 @@ def test_application_orchestration_capability_workflow() -> None:
             },
         )
 
-        result = orchestration.execute(request)
+        result = orchestration_service.execute(request, identity=identity)
 
         assert result.success is True
         assert result.request_id == "integration.echo"
@@ -120,21 +161,28 @@ def test_application_orchestration_capability_workflow() -> None:
 
 
 def test_application_orchestration_requires_permission() -> None:
-    capabilities = CapabilityManager()
-    capabilities.register(EchoCapability())
-
     security = SecurityManager()
-
     identity = SecurityIdentity(
         "integration.user",
         "Integration User",
         {Role.USER},
     )
+    security.register_identity(
+        identity,
+        SecurityCredentials("integration.user", "test-password"),
+    )
+    assert security.authorize(identity, Permission.EXECUTE) is False
+
+    action_policy, audit_recorder = create_echo_action_policy(security)
+    capability = EchoCapability()
+    capabilities = CapabilityManager(action_policy=action_policy)
+    capabilities.register(capability)
 
     application = Application(
         capabilities=capabilities,
         security=security,
         identity=identity,
+        action_policy=action_policy,
     )
 
     try:
@@ -158,23 +206,32 @@ def test_application_orchestration_requires_permission() -> None:
             },
         )
 
-        with pytest.raises(AuthorizationError):
+        with pytest.raises(AuthorizationError, match="not authorized"):
             orchestration.execute(request)
+
+        assert capability.calls == 0
+        assert len(audit_recorder.events) == 1
+        denial = audit_recorder.events[0]
+        assert denial.allowed is False
+        assert denial.phase == "denied"
+        assert denial.detail == "Identity lacks the required permission."
 
     finally:
         application.shutdown()
 
 
 def test_application_orchestration_uses_shared_memory() -> None:
-    capabilities = CapabilityManager()
-    capabilities.register(EchoCapability())
-
     security, identity = create_authorized_security()
+    action_policy, _audit_recorder = create_echo_action_policy(security)
+    capability = EchoCapability()
+    capabilities = CapabilityManager(action_policy=action_policy)
+    capabilities.register(capability)
 
     application = Application(
         capabilities=capabilities,
         security=security,
         identity=identity,
+        action_policy=action_policy,
     )
 
     try:

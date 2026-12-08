@@ -1,7 +1,11 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
+from typing import Any
+
 from sentinel.control_plane.adapter import KernelAdapter
 from sentinel.control_plane.audit import (
+    ControlAuditEvent,
     InMemoryControlAuditRecorder,
 )
 from sentinel.control_plane.authorizer import ControlAuthorizer
@@ -13,6 +17,7 @@ from sentinel.control_plane.permissions import ControlPermission
 from sentinel.control_plane.request import ControlRequest
 from sentinel.kernel.kernel import Kernel
 from sentinel.kernel.service import Service
+from sentinel.kernel.service_state import ServiceState
 
 
 class StubService(Service):
@@ -21,8 +26,7 @@ class StubService(Service):
         name: str,
         dependencies: tuple[str, ...] = (),
     ) -> None:
-        self._name = name
-        self._dependencies = dependencies
+        super().__init__(name, dependencies)
         self.initialized = False
 
     @property
@@ -429,25 +433,25 @@ def test_audit_error_does_not_expose_unexpected_exception_text() -> None:
     )
 
     class FailingTarget:
-        def service_names(self):
-            return kernel.service_names()
+        def service_names(self) -> tuple[str, ...]:
+            return tuple(service.name for service in kernel.services())
 
-        def health(self):
+        def health(self) -> Mapping[str, Any]:
             return kernel.health()
 
-        def service_state(self, service):
+        def service_state(self, service: str) -> ServiceState:
             raise RuntimeError(
                 "backend failed with secret-value-do-not-log"
             )
 
-        def start_service(self, service):
-            return kernel.start_service(service)
+        def start_service(self, service: str) -> None:
+            return kernel.start(service)
 
-        def stop_service(self, service):
-            return kernel.stop_service(service)
+        def stop_service(self, service: str) -> None:
+            return kernel.stop(service)
 
-        def restart_service(self, service):
-            return kernel.restart_service(service)
+        def restart_service(self, service: str) -> None:
+            return kernel.restart(service)
 
     controller = KernelController(
         FailingTarget(),
@@ -536,7 +540,7 @@ class FailingAuditRecorder:
     def __init__(self) -> None:
         self.calls = 0
 
-    def record(self, event) -> None:
+    def record(self, event: ControlAuditEvent) -> None:
         self.calls += 1
         raise RuntimeError("Audit database unavailable")
 

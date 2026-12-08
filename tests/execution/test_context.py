@@ -1,9 +1,14 @@
+from dataclasses import FrozenInstanceError
+from datetime import UTC, datetime, timedelta
+
+import pytest
+
 from sentinel.execution.constants import TaskStatus
-from sentinel.execution.context import ExecutionContext
+from sentinel.execution.context import ExecutionContext, TaskErrorInfo
 
 
-def test_initial_state():
-    context = ExecutionContext(task_id="task-1")
+def test_initial_state() -> None:
+    context = ExecutionContext(task_id="task-1", status=TaskStatus.PENDING)
 
     assert context.task_id == "task-1"
     assert context.status == TaskStatus.PENDING
@@ -11,65 +16,29 @@ def test_initial_state():
     assert context.is_finished is False
 
 
-def test_mark_running():
-    context = ExecutionContext(task_id="task-1")
+def test_context_is_an_immutable_view() -> None:
+    started = datetime.now(UTC)
+    context = ExecutionContext(
+        task_id="task-1",
+        status=TaskStatus.COMPLETED,
+        started_at=started,
+        finished_at=started + timedelta(seconds=1),
+        result=123,
+    )
 
-    context.mark_running()
-
-    assert context.status == TaskStatus.RUNNING
-    assert context.started_at is not None
-
-
-def test_mark_completed():
-    context = ExecutionContext(task_id="task-1")
-
-    context.mark_running()
-    context.mark_completed(result=123)
-
-    assert context.status == TaskStatus.COMPLETED
-    assert context.result == 123
-    assert context.finished_at is not None
-    assert context.duration is not None
+    assert context.duration == 1
     assert context.is_finished is True
+    with pytest.raises(FrozenInstanceError):
+        context.status = TaskStatus.FAILED  # type: ignore[misc]
 
 
-def test_mark_failed():
-    context = ExecutionContext(task_id="task-1")
+def test_error_view_contains_no_exception_object_or_traceback() -> None:
+    error = TaskErrorInfo("ValueError")
+    context = ExecutionContext(
+        task_id="task-1",
+        status=TaskStatus.FAILED,
+        error=error,
+    )
 
-    error = RuntimeError("boom")
-
-    context.mark_running()
-    context.mark_failed(error)
-
-    assert context.status == TaskStatus.FAILED
-    assert context.error is error
-    assert context.is_finished is True
-
-
-def test_mark_cancelled():
-    context = ExecutionContext(task_id="task-1")
-
-    context.mark_cancelled()
-
-    assert context.status == TaskStatus.CANCELLED
-    assert context.finished_at is not None
-    assert context.is_finished is True
-
-def test_context_rejects_invalid_transition_to_completed() -> None:
-    context = ExecutionContext(task_id="task-1")
-
-    context.mark_running()
-    context.mark_completed(result=123)
-
-    # A terminal state must remain terminal.
-    assert context.is_finished is True
-
-
-def test_context_duration_is_non_negative() -> None:
-    context = ExecutionContext(task_id="task-1")
-
-    context.mark_running()
-    context.mark_completed()
-
-    assert context.duration is not None
-    assert context.duration >= 0
+    assert context.error == error
+    assert "traceback" not in repr(context).lower()

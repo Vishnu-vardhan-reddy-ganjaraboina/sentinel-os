@@ -6,6 +6,13 @@ from sentinel.capabilities.manager import CapabilityManager
 from sentinel.capabilities.metadata import CapabilityMetadata
 from sentinel.orchestration.models import OrchestrationRequest
 from sentinel.orchestration.service import OrchestrationService
+from sentinel.security.action_policy import (
+    ActionPolicy,
+    ActionRisk,
+    ActionRule,
+    ActionType,
+    InMemoryActionAuditRecorder,
+)
 from sentinel.security.constants import Permission, Role
 from sentinel.security.credentials import SecurityCredentials
 from sentinel.security.exceptions import AuthorizationError
@@ -31,6 +38,21 @@ class EchoCapability(BaseCapability):
         **kwargs: object,
     ) -> dict[str, object]:
         return dict(kwargs)
+
+
+def create_action_policy(security: SecurityManager) -> ActionPolicy:
+    return ActionPolicy(
+        security,
+        (
+            ActionRule(
+                ActionType.CAPABILITY,
+                "capability:system.echo",
+                risk=ActionRisk.LOW,
+                resource_prefix="capability:system.echo@",
+            ),
+        ),
+        audit_recorder=InMemoryActionAuditRecorder(),
+    )
 
 
 def test_execute() -> None:
@@ -106,6 +128,7 @@ def test_execute_capability() -> None:
         capabilities=capabilities,
         security=security,
         identity=identity,
+        action_policy=create_action_policy(security),
     )
 
     request = OrchestrationRequest(
@@ -145,6 +168,7 @@ def test_execute_capability_without_permission() -> None:
         capabilities=capabilities,
         security=security,
         identity=identity,
+        action_policy=create_action_policy(security),
     )
 
     request = OrchestrationRequest(

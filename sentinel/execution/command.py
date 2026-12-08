@@ -4,21 +4,30 @@ Command execution utilities for the Execution subsystem.
 
 from __future__ import annotations
 
+import math
 import subprocess
+import threading
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from sentinel.execution.constants import (
-    CAPTURE_OUTPUT,
     DEFAULT_SHELL,
     DEFAULT_TIMEOUT_SECONDS,
-    TEXT_MODE,
 )
 from sentinel.execution.exceptions import (
     CommandError,
     ExecutionTimeoutError,
 )
+from sentinel.execution.invocation import normalize_invocation
+from sentinel.security.action_policy import (
+    ActionApproval,
+    ActionPolicy,
+    ActionPolicyError,
+    ActionType,
+)
+from sentinel.security.identity import SecurityIdentity
 
 
 @dataclass(slots=True, frozen=True)
@@ -46,65 +55,219 @@ class CommandExecutor:
         self,
         *,
         shell: bool = DEFAULT_SHELL,
-        timeout: int = DEFAULT_TIMEOUT_SECONDS,
+        timeout: float = DEFAULT_TIMEOUT_SECONDS,
         cwd: str | Path | None = None,
+        action_policy: ActionPolicy | None = None,
+        max_output_bytes: int = 1_048_576,
     ) -> None:
         if shell:
             raise ValueError("shell=True is not supported; pass an argument sequence")
+        if (
+            isinstance(timeout, bool)
+            or not isinstance(timeout, (int, float))
+            or not math.isfinite(timeout)
+            or timeout <= 0
+        ):
+            raise ValueError("timeout must be a finite number greater than zero.")
+        if (
+            isinstance(max_output_bytes, bool)
+            or not isinstance(max_output_bytes, int)
+            or max_output_bytes <= 0
+        ):
+            raise ValueError("max_output_bytes must be a positive integer.")
         self._shell = False
         self._timeout = timeout
         self._cwd = Path(cwd).resolve() if cwd else None
+        self._action_policy = action_policy
+        self._max_output_bytes = max_output_bytes
+
+    @property
+    def action_policy(self) -> ActionPolicy | None:
+        return self._action_policy
 
     def run(
         self,
         command: Sequence[str],
+        *,
+        identity: SecurityIdentity | None = None,
+        approval: ActionApproval | None = None,
     ) -> CommandResult:
         """
         Execute a command and return its result.
         """
-        if not command:
-            raise ValueError("command cannot be empty.")
+        invocation = normalize_invocation(
+            command,
+            action_type=ActionType.COMMAND,
+            identity=identity,
+            cwd=self._cwd,
+            options={
+                "max_output_bytes": self._max_output_bytes,
+                "shell": False,
+                "stderr": "pipe",
+                "stdin": "inherit",
+                "stdout": "pipe",
+                "timeout": self._timeout,
+            },
+        )
+        timeout = invocation.timeout_seconds
+        max_output_bytes = invocation.max_output_bytes
+        policy = self._action_policy
+        if policy is None:
+            raise PermissionError("Command execution requires an action policy.")
+        action = invocation.action
+        receipt = policy.authorize_and_issue_receipt(
+            identity, action, approval=approval
+        )
 
+        process: subprocess.Popen[bytes] | None = None
+        captured: dict[str, bytearray] = {"stdout": bytearray(), "stderr": bytearray()}
+        truncated = {"stdout": False, "stderr": False}
+        readers: list[threading.Thread] = []
         try:
-            completed = subprocess.run(
-                list(command),
-                capture_output=CAPTURE_OUTPUT,
-                text=TEXT_MODE,
-                timeout=self._timeout,
-                cwd=self._cwd,
-                check=False,
+            try:
+                policy.consume_receipt(
+                    receipt,
+                    identity,
+                    action,
+                )
+                if identity is None:
+                    raise ActionPolicyError("An authenticated identity is required.")
+                policy.record_execution_started(
+                    identity,
+                    action,
+                    approval=approval,
+                )
+                process = subprocess.Popen(
+                    list(invocation.argv),
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    cwd=invocation.cwd,
+                    env=invocation.environment_dict(),
+                    executable=invocation.executable_path,
+                    shell=False,
+                )
+            except ActionPolicyError:
+                raise
+            for name, stream in (
+                ("stdout", process.stdout),
+                ("stderr", process.stderr),
+            ):
+                if stream is None:
+                    continue
+
+                def drain(
+                    key: str = name,
+                    source: Any = stream,
+                ) -> None:
+                    while True:
+                        chunk = source.read(8192)
+                        if not chunk:
+                            break
+                        remaining = max_output_bytes - len(captured[key])
+                        if remaining > 0:
+                            captured[key].extend(chunk[:remaining])
+                        if len(chunk) > remaining:
+                            truncated[key] = True
+
+                reader = threading.Thread(target=drain, daemon=True)
+                readers.append(reader)
+                reader.start()
+            try:
+                returncode = process.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                process.terminate()
+                try:
+                    process.wait(timeout=1.0)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+                for reader in readers:
+                    reader.join(timeout=2.0)
+                policy.record_outcome(
+                    identity,
+                    action,
+                    succeeded=False,
+                    detail="timeout",
+                    approval=approval,
+                )
+                raise ExecutionTimeoutError(
+                    f"Command timed out after {timeout} seconds."
+                ) from None
+            for reader in readers:
+                reader.join(timeout=2.0)
+            if any(reader.is_alive() for reader in readers):
+                process.kill()
+                process.wait()
+                raise CommandError("Command output could not be collected safely.")
+            stdout = bytes(captured["stdout"]).decode("utf-8", errors="replace")
+            stderr = bytes(captured["stderr"]).decode("utf-8", errors="replace")
+            if truncated["stdout"]:
+                stdout += "\n[Sentinel: output truncated]"
+            if truncated["stderr"]:
+                stderr += "\n[Sentinel: output truncated]"
+            policy.record_outcome(
+                identity,
+                action,
+                succeeded=(returncode == 0),
+                detail=f"exit_code:{returncode}",
+                approval=approval,
             )
-
-        except subprocess.TimeoutExpired as exc:
+        except subprocess.TimeoutExpired:
             raise ExecutionTimeoutError(
-                f"Command timed out after {self._timeout} seconds."
-            ) from exc
-
+                f"Command timed out after {timeout} seconds."
+            ) from None
+        except ActionPolicyError:
+            raise
         except OSError as exc:
-            raise CommandError(str(exc)) from exc
+            if process is not None and process.poll() is None:
+                process.kill()
+                process.wait()
+            policy.record_outcome(
+                identity,
+                action,
+                succeeded=False,
+                detail="launch_error",
+                approval=approval,
+            )
+            raise CommandError("Command could not be started.") from exc
+        except BaseException:
+            if process is not None and process.poll() is None:
+                try:
+                    process.terminate()
+                    process.wait(timeout=1.0)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+            for reader in readers:
+                reader.join(timeout=2.0)
+            raise
+        finally:
+            if process is not None:
+                for stream in (process.stdout, process.stderr):
+                    if stream is not None and not stream.closed:
+                        stream.close()
 
         return CommandResult(
-            command=tuple(command),
-            returncode=completed.returncode,
-            stdout=completed.stdout,
-            stderr=completed.stderr,
+            # Do not retain arbitrary arguments, which may contain secrets.
+            command=(Path(invocation.executable_path).name,),
+            returncode=returncode,
+            stdout=stdout,
+            stderr=stderr,
         )
 
     def run_checked(
         self,
         command: Sequence[str],
+        *,
+        identity: SecurityIdentity | None = None,
+        approval: ActionApproval | None = None,
     ) -> CommandResult:
         """
         Execute a command and raise an exception if it fails.
         """
-        result = self.run(command)
+        result = self.run(command, identity=identity, approval=approval)
 
         if not result.succeeded:
-            raise CommandError(
-                f"Command failed with exit code "
-                f"{result.returncode}: "
-                f"{' '.join(command)}\n"
-                f"{result.stderr.strip()}"
-            )
+            raise CommandError(f"Command failed with exit code {result.returncode}.")
 
         return result

@@ -7,6 +7,7 @@ from sentinel.memory.exceptions import (
     MemoryAlreadyExistsError,
     MemoryNotFoundError,
 )
+from sentinel.memory.interfaces import MemoryEntry
 from sentinel.memory.store import InMemoryStore
 
 
@@ -266,7 +267,7 @@ def test_concurrent_reads_are_safe() -> None:
     for entry in entries:
         store.add(entry)
 
-    def read_entry(index: int) -> BaseMemoryEntry:
+    def read_entry(index: int) -> MemoryEntry:
         return store.get(f"memory.{index}")
 
     with ThreadPoolExecutor(max_workers=8) as executor:
@@ -318,7 +319,7 @@ def test_concurrent_search_is_safe() -> None:
             )
         )
 
-    def search(_: int) -> list[BaseMemoryEntry]:
+    def search(_: int) -> list[MemoryEntry]:
         return store.search("sentinel")
 
     with ThreadPoolExecutor(max_workers=8) as executor:

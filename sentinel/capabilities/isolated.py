@@ -4,7 +4,10 @@ from __future__ import annotations
 
 from typing import Any
 
-from sentinel.capabilities.capability import BaseCapability
+from sentinel.capabilities.capability import (
+    BaseCapability,
+    _current_capability_policy_context,
+)
 from sentinel.capabilities.metadata import CapabilityMetadata
 from sentinel.execution.isolated_worker import IsolatedWorker
 
@@ -37,8 +40,16 @@ class IsolatedCapability(BaseCapability):
 
     def run(self, **kwargs: Any) -> Any:
         """Run the capability in a disposable isolated worker."""
+        context = _current_capability_policy_context()
+        if self._worker.action_policy is not context.action_policy:
+            raise PermissionError(
+                "Isolated capability worker must use the capability ActionPolicy."
+            )
         return self._worker.execute(
             self._callable_ref,
+            identity=context.identity,
+            approval=context.approval,
+            origin=context.origin,
             timeout=self._timeout,
             **kwargs,
         )

@@ -15,6 +15,7 @@ from sentinel.orchestration.models import (
     OrchestrationResult,
 )
 from sentinel.orchestration.service import OrchestrationService
+from sentinel.security.action_policy import ActionPolicy
 from sentinel.security.identity import SecurityIdentity
 from sentinel.security.manager import SecurityManager
 
@@ -36,6 +37,7 @@ class OrchestrationRuntimeService(Service):
         identity: SecurityIdentity | None = None,
         memory: MemoryService | None = None,
         knowledge: KnowledgeService | None = None,
+        action_policy: ActionPolicy | None = None,
     ) -> None:
         super().__init__(
             "orchestration",
@@ -51,6 +53,7 @@ class OrchestrationRuntimeService(Service):
                 identity=identity,
                 memory=memory,
                 knowledge=knowledge,
+                action_policy=action_policy,
             )
         )
 
@@ -86,6 +89,8 @@ class OrchestrationRuntimeService(Service):
     def execute(
         self,
         request: OrchestrationRequest,
+        *,
+        identity: SecurityIdentity | None = None,
     ) -> OrchestrationResult:
         """
         Execute an orchestration request.
@@ -94,7 +99,7 @@ class OrchestrationRuntimeService(Service):
         actual request execution remains delegated to the orchestration
         service.
         """
-        return self._orchestration.execute(request)
+        return self._orchestration.execute(request, identity=identity)
 
     def can_execute(
         self,

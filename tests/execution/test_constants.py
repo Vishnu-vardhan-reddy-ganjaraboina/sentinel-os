@@ -51,6 +51,7 @@ def test_task_status_values():
     assert TaskStatus.COMPLETED.value == "completed"
     assert TaskStatus.FAILED.value == "failed"
     assert TaskStatus.CANCELLED.value == "cancelled"
+    assert TaskStatus.EXPIRED.value == "expired"
 
 
 def test_status_is_enum():

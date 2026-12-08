@@ -15,6 +15,7 @@ from sentinel.orchestration.models import (
     OrchestrationRequest,
     OrchestrationResult,
 )
+from sentinel.security.action_policy import ActionPolicy
 from sentinel.security.identity import SecurityIdentity
 from sentinel.security.manager import SecurityManager
 
@@ -33,6 +34,7 @@ class OrchestrationService:
         identity: SecurityIdentity | None = None,
         memory: MemoryService | None = None,
         knowledge: KnowledgeService | None = None,
+        action_policy: ActionPolicy | None = None,
     ) -> None:
         self._manager = (
             manager
@@ -44,6 +46,7 @@ class OrchestrationService:
                 identity=identity,
                 memory=memory,
                 knowledge=knowledge,
+                action_policy=action_policy,
             )
         )
 
@@ -76,9 +79,11 @@ class OrchestrationService:
     def execute(
         self,
         request: OrchestrationRequest,
+        *,
+        identity: SecurityIdentity | None = None,
     ) -> OrchestrationResult:
         """Execute an orchestration request."""
-        return self._manager.execute(request)
+        return self._manager.execute(request, identity=identity)
 
     def can_execute(
         self,

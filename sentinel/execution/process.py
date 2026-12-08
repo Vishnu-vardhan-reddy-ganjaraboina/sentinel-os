@@ -5,9 +5,11 @@ Process management for the Execution subsystem.
 from __future__ import annotations
 
 import subprocess
+import threading
 from collections.abc import Sequence
 from pathlib import Path
 from threading import RLock
+from typing import Any
 
 from sentinel.execution.constants import (
     DEFAULT_SHELL,
@@ -15,6 +17,15 @@ from sentinel.execution.constants import (
     TEXT_MODE,
 )
 from sentinel.execution.exceptions import ProcessError
+from sentinel.execution.invocation import normalize_invocation
+from sentinel.security.action_policy import (
+    ActionApproval,
+    ActionPolicy,
+    ActionPolicyError,
+    ActionType,
+    ProposedAction,
+)
+from sentinel.security.identity import SecurityIdentity
 
 
 class ProcessManager:
@@ -25,22 +36,42 @@ class ProcessManager:
         *,
         shell: bool = DEFAULT_SHELL,
         cwd: str | Path | None = None,
+        action_policy: ActionPolicy | None = None,
+        max_output_bytes: int = 1_048_576,
     ) -> None:
         if shell:
-            raise ValueError(
-                "shell=True is not supported; pass an argument sequence"
-            )
+            raise ValueError("shell=True is not supported; pass an argument sequence")
+        if (
+            isinstance(max_output_bytes, bool)
+            or not isinstance(max_output_bytes, int)
+            or max_output_bytes <= 0
+        ):
+            raise ValueError("max_output_bytes must be a positive integer.")
 
         self._shell = False
         self._cwd = Path(cwd).resolve() if cwd else None
+        self._action_policy = action_policy
+        self._max_output_bytes = max_output_bytes
         self._process: subprocess.Popen[str] | None = None
         self._lock = RLock()
         self._shutdown = False
+        self._stdout = bytearray()
+        self._stderr = bytearray()
+        self._output_truncated = False
+        self._readers: list[threading.Thread] = []
+        self._action: ProposedAction | None = None
+        self._identity: SecurityIdentity | None = None
+        self._approval: ActionApproval | None = None
+        self._outcome_recorded = False
 
     @property
-    def process(self) -> subprocess.Popen[str] | None:
+    def action_policy(self) -> ActionPolicy | None:
+        return self._action_policy
+
+    @property
+    def owner_id(self) -> str | None:
         with self._lock:
-            return self._process
+            return self._identity.id if self._identity is not None else None
 
     @property
     def pid(self) -> int | None:
@@ -50,13 +81,41 @@ class ProcessManager:
     @property
     def is_running(self) -> bool:
         with self._lock:
-            return (
-                self._process is not None
-                and self._process.poll() is None
-            )
+            return self._process is not None and self._process.poll() is None
 
-    def start(self, command: Sequence[str]) -> int:
+    def start(
+        self,
+        command: Sequence[str],
+        *,
+        identity: SecurityIdentity | None = None,
+        approval: ActionApproval | None = None,
+    ) -> int:
         """Start a new process."""
+        with self._lock:
+            if self._shutdown:
+                raise ProcessError("Process manager has been shut down.")
+        try:
+            invocation = normalize_invocation(
+                command,
+                action_type=ActionType.PROCESS,
+                identity=identity,
+                cwd=self._cwd,
+                options={
+                    "max_output_bytes": self._max_output_bytes,
+                    "shell": False,
+                    "stderr": "pipe",
+                    "stdin": "pipe",
+                    "stdout": "pipe",
+                    "text": TEXT_MODE,
+                },
+            )
+        except (TypeError, ValueError) as exc:
+            raise ProcessError("Command must be a valid native invocation.") from exc
+        max_output_bytes = invocation.max_output_bytes
+        policy = self._action_policy
+        if policy is None:
+            raise PermissionError("Process execution requires an action policy.")
+        action = invocation.action
         with self._lock:
             if self._shutdown:
                 raise ProcessError("Process manager has been shut down.")
@@ -67,44 +126,124 @@ class ProcessManager:
                 self._close_streams(self._process)
                 self._process = None
 
-            if not command or any(not isinstance(arg, str) for arg in command):
-                raise ProcessError("Command must be a non-empty sequence of strings.")
-
             try:
+                receipt = policy.authorize_and_issue_receipt(
+                    identity, action, approval=approval
+                )
+                policy.consume_receipt(
+                    receipt,
+                    identity,
+                    action,
+                )
+                if identity is None:
+                    raise ActionPolicyError("An authenticated identity is required.")
+                policy.record_execution_started(
+                    identity,
+                    action,
+                    approval=approval,
+                )
                 process = subprocess.Popen(
-                    list(command),
+                    list(invocation.argv),
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                     stdin=subprocess.PIPE,
                     text=TEXT_MODE,
-                    cwd=self._cwd,
+                    cwd=invocation.cwd,
+                    env=invocation.environment_dict(),
+                    executable=invocation.executable_path,
                     shell=False,
                 )
+            except ActionPolicyError:
+                raise
             except OSError as exc:
-                raise ProcessError(str(exc)) from exc
+                policy.record_outcome(
+                    identity,
+                    action,
+                    succeeded=False,
+                    detail="launch_error",
+                    approval=approval,
+                )
+                raise ProcessError("Process could not be started.") from exc
 
             self._process = process
+            self._stdout = bytearray()
+            self._stderr = bytearray()
+            self._output_truncated = False
+            self._identity = identity
+            self._approval = approval
+            self._action = action
+            self._outcome_recorded = False
+            self._readers = [
+                threading.Thread(
+                    target=self._drain,
+                    args=(process.stdout, self._stdout, max_output_bytes),
+                    daemon=True,
+                ),
+                threading.Thread(
+                    target=self._drain,
+                    args=(process.stderr, self._stderr, max_output_bytes),
+                    daemon=True,
+                ),
+            ]
+            try:
+                for reader in self._readers:
+                    reader.start()
+            except BaseException:
+                if process.poll() is None:
+                    process.kill()
+                process.wait()
+                self._close_streams(process)
+                for reader in self._readers:
+                    if reader.is_alive():
+                        reader.join(timeout=2.0)
+                self._process = None
+                self._identity = None
+                self._approval = None
+                self._action = None
+                raise
             return process.pid
 
-    def wait(self, timeout: float | None = None) -> int:
+    def wait(
+        self,
+        timeout: float | None = None,
+        *,
+        identity: SecurityIdentity | None = None,
+    ) -> int:
         """Wait for the process to finish and return its exit code."""
         with self._lock:
             process = self._process
             if process is None:
                 raise ProcessError("No process has been started.")
+            self._require_owner(identity)
 
         # Do not hold the manager lock while waiting: terminate() must
         # be able to signal a process another thread is waiting for.
         try:
-            return process.wait(timeout=timeout)
+            returncode = process.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
             raise
+        for reader in self._readers:
+            reader.join(timeout=2.0)
+        self._record_outcome(
+            succeeded=(returncode == 0),
+            detail=f"exit_code:{returncode}",
+        )
+        return returncode
 
-
-    def terminate(self) -> None:
+    def terminate(self, *, identity: SecurityIdentity | None = None) -> None:
         """Terminate the process, escalating to kill if necessary."""
+        self._terminate(identity=identity, internal=False)
+
+    def _terminate(
+        self,
+        *,
+        identity: SecurityIdentity | None,
+        internal: bool,
+    ) -> None:
         with self._lock:
             process = self._process
+            if not internal:
+                self._require_owner(identity)
 
         if process is None:
             return
@@ -123,18 +262,31 @@ class ProcessManager:
                 if self._process is process:
                     self._close_streams(process)
                     self._process = None
+            for reader in self._readers:
+                reader.join(timeout=2.0)
+            self._record_outcome(succeeded=False, detail="terminated")
 
-    def read_output(self) -> tuple[str, str]:
+    def read_output(
+        self,
+        *,
+        identity: SecurityIdentity | None = None,
+    ) -> tuple[str, str]:
         """Collect stdout and stderr from the process."""
         with self._lock:
             process = self._process
+            self._require_owner(identity)
 
         if process is None:
             raise ProcessError("No process has been started.")
 
         try:
-            stdout, stderr = process.communicate()
-            return stdout or "", stderr or ""
+            process.wait()
+            for reader in self._readers:
+                reader.join(timeout=2.0)
+            suffix = "\n[Sentinel: output truncated]" if self._output_truncated else ""
+            stdout = bytes(self._stdout).decode("utf-8", errors="replace") + suffix
+            stderr = bytes(self._stderr).decode("utf-8", errors="replace") + suffix
+            return stdout, stderr
         finally:
             if process.poll() is not None:
                 with self._lock:
@@ -151,7 +303,7 @@ class ProcessManager:
             process = self._process
 
         try:
-            self.terminate()
+            self._terminate(identity=None, internal=True)
         except Exception:
             if process is not None:
                 try:
@@ -175,3 +327,51 @@ class ProcessManager:
         for stream in (process.stdin, process.stdout, process.stderr):
             if stream is not None and not stream.closed:
                 stream.close()
+
+    def _drain(
+        self,
+        stream: Any,
+        output: bytearray,
+        max_output_bytes: int,
+    ) -> None:
+        if stream is None:
+            return
+        while True:
+            try:
+                chunk = stream.read(8192)
+            except (OSError, ValueError):
+                return
+            if not chunk:
+                return
+            encoded = chunk.encode("utf-8", errors="replace")
+            with self._lock:
+                remaining = max_output_bytes - len(output)
+                if remaining > 0:
+                    output.extend(encoded[:remaining])
+                if len(encoded) > remaining:
+                    self._output_truncated = True
+
+    def _require_owner(self, identity: SecurityIdentity | None) -> None:
+        if identity is None or self._identity is not identity:
+            raise PermissionError("Identity does not own the managed process.")
+
+    def _record_outcome(self, *, succeeded: bool, detail: str) -> None:
+        with self._lock:
+            if (
+                self._outcome_recorded
+                or self._action_policy is None
+                or self._action is None
+            ):
+                return
+            self._outcome_recorded = True
+            identity = self._identity
+            action = self._action
+            approval = self._approval
+            self._approval = None
+        self._action_policy.record_outcome(
+            identity,
+            action,
+            succeeded=succeeded,
+            detail=detail,
+            approval=approval,
+        )

@@ -1,5 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
+from typing import cast
 
 import pytest
 
@@ -181,7 +182,7 @@ def test_falsey_custom_store_is_preserved() -> None:
     store = FalseyStore()
     manager = MemoryManager(store=store)  # type: ignore[arg-type]
 
-    assert manager.store is store
+    assert manager.store is cast(object, store)
 
 
 def test_concurrent_unique_creates_are_safe() -> None:

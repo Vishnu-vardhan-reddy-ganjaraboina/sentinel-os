@@ -5,10 +5,25 @@ Identity implementation for the Sentinel Security subsystem.
 
 from __future__ import annotations
 
+from enum import StrEnum
 from threading import RLock
 
 from sentinel.security.constants import Role
 from sentinel.security.interfaces import Identity
+
+
+class PrincipalType(StrEnum):
+    """Principal category derived from manager-controlled identity roles."""
+
+    USER = "user"
+    SYSTEM = "system"
+
+
+class TrustLevel(StrEnum):
+    """Authentication trust state derived from SecurityManager registration."""
+
+    UNTRUSTED = "untrusted"
+    AUTHENTICATED = "authenticated"
 
 
 class SecurityIdentity(Identity):
@@ -48,6 +63,26 @@ class SecurityIdentity(Identity):
     def roles(self) -> set[Role]:
         with self._lock:
             return set(self._roles)
+
+    @property
+    def principal_type(self) -> PrincipalType:
+        """Return a principal type derived only from protected roles."""
+        with self._lock:
+            return (
+                PrincipalType.SYSTEM
+                if Role.SYSTEM in self._roles
+                else PrincipalType.USER
+            )
+
+    @property
+    def trust_level(self) -> TrustLevel:
+        """Return authenticated only while owned by a SecurityManager."""
+        with self._lock:
+            return (
+                TrustLevel.AUTHENTICATED
+                if self._registration_token is not None
+                else TrustLevel.UNTRUSTED
+            )
 
     def _protect_registration(self, token: object) -> None:
         """Protect role mutations for the owning manager."""
@@ -139,6 +174,8 @@ class SecurityIdentity(Identity):
             "id": self.id,
             "name": self.name,
             "roles": roles,
+            "principal_type": self.principal_type.value,
+            "trust_level": self.trust_level.value,
         }
 
     def __eq__(self, other: object) -> bool:

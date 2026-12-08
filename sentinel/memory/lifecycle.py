@@ -82,7 +82,7 @@ class MemoryLifecycle:
         if source == target:
             raise ValueError("backup destination must differ from source")
         target.parent.mkdir(parents=True, exist_ok=True)
-        src = sqlite3.connect(f"file:{source.as_posix()}?mode=ro", uri=True)
+        src = sqlite3.connect(f"{source.as_uri()}?mode=ro", uri=True)
         dst = sqlite3.connect(target)
         try:
             src.backup(dst)
@@ -98,7 +98,7 @@ class MemoryLifecycle:
         source, target = Path(backup).resolve(), Path(destination).resolve()
         if not source.is_file() or source == target:
             raise ValueError("backup must exist and differ from restore destination")
-        check = sqlite3.connect(f"file:{source.as_posix()}?mode=ro", uri=True)
+        check = sqlite3.connect(f"{source.as_uri()}?mode=ro", uri=True)
         try:
             valid = check.execute("PRAGMA integrity_check").fetchone() == ("ok",)
             tables = {
@@ -118,7 +118,7 @@ class MemoryLifecycle:
         if temporary.exists():
             temporary.unlink()
         src, dst = (
-            sqlite3.connect(f"file:{source.as_posix()}?mode=ro", uri=True),
+            sqlite3.connect(f"{source.as_uri()}?mode=ro", uri=True),
             sqlite3.connect(temporary),
         )
         try:

@@ -12,3 +12,4 @@ class ControlPermission(StrEnum):
 
     READ = "read"
     CONTROL = "control"
+    APPROVE = "approve"

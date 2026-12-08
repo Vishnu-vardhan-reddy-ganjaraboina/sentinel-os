@@ -30,6 +30,8 @@ class ControlPlaneProtocol:
     def encode_request(
         request: ControlRequest,
         credentials: SecurityCredentials | None = None,
+        *,
+        session_token: str | None = None,
     ) -> bytes:
         """Encode a ControlRequest as a newline-delimited JSON message."""
         if not isinstance(request, ControlRequest):
@@ -55,6 +57,9 @@ class ControlPlaneProtocol:
             "data": dict(request.data),
         }
 
+        if credentials is not None and session_token is not None:
+            raise ValueError("provide credentials or a session token, not both.")
+
         if credentials is not None:
             if not isinstance(credentials, SecurityCredentials):
                 raise TypeError(
@@ -64,6 +69,10 @@ class ControlPlaneProtocol:
                 "username": credentials.username,
                 "secret": credentials.secret,
             }
+        elif session_token is not None:
+            if not isinstance(session_token, str) or not session_token:
+                raise ValueError("session_token must be a non-empty string.")
+            payload["auth"] = {"session_token": session_token}
 
         return (
             json.dumps(
@@ -86,11 +95,11 @@ class ControlPlaneProtocol:
     @staticmethod
     def decode_authenticated_request(
         message: bytes | str,
-    ) -> tuple[ControlRequest, SecurityCredentials | None]:
-        """Decode a request and its optional authentication envelope."""
+    ) -> tuple[ControlRequest, SecurityCredentials | str | None]:
+        """Decode a request and its credentials or bearer session token."""
         payload = ControlPlaneProtocol._decode_json(message)
 
-        credentials: SecurityCredentials | None = None
+        credentials: SecurityCredentials | str | None = None
         if "auth" in payload:
             auth_data = payload["auth"]
             if not isinstance(auth_data, dict):
@@ -98,24 +107,37 @@ class ControlPlaneProtocol:
                     "Request authentication must be a dictionary."
                 )
 
-            username = auth_data.get("username")
-            secret = auth_data.get("secret")
-            if (
-                not isinstance(username, str)
-                or not username.strip()
-                or not isinstance(secret, str)
-                or not secret
-            ):
-                raise ControlProtocolError(
-                    "Request authentication requires a username and secret."
-                )
+            if "session_token" in auth_data:
+                session_token = auth_data.get("session_token")
+                if (
+                    set(auth_data) != {"session_token"}
+                    or not isinstance(session_token, str)
+                    or not session_token
+                ):
+                    raise ControlProtocolError(
+                        "Request authentication has an invalid session token."
+                    )
+                credentials = session_token
+            else:
+                username = auth_data.get("username")
+                secret = auth_data.get("secret")
+                if (
+                    not isinstance(username, str)
+                    or not username.strip()
+                    or not isinstance(secret, str)
+                    or not secret
+                    or set(auth_data) != {"username", "secret"}
+                ):
+                    raise ControlProtocolError(
+                        "Request authentication requires a username and secret."
+                    )
 
-            try:
-                credentials = SecurityCredentials(username, secret)
-            except (TypeError, ValueError) as exc:
-                raise ControlProtocolError(
-                    "Invalid request authentication data."
-                ) from exc
+                try:
+                    credentials = SecurityCredentials(username, secret)
+                except (TypeError, ValueError) as exc:
+                    raise ControlProtocolError(
+                        "Invalid request authentication data."
+                    ) from exc
 
         if payload.get("version") != ControlPlaneProtocol.VERSION:
             raise ControlProtocolError(

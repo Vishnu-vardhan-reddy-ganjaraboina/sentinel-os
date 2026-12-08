@@ -105,8 +105,8 @@ class CapabilityDiscovery:
         ranked: list[CapabilityCandidate] = []
 
         for capability in self._capabilities.list():
-            metadata = capability.metadata
-            if not capability.enabled:
+            metadata = capability
+            if not metadata.enabled:
                 continue
 
             score = self._score(

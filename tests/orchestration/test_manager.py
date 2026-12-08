@@ -16,6 +16,13 @@ from sentinel.orchestration.exceptions import (
 )
 from sentinel.orchestration.manager import OrchestrationManager
 from sentinel.orchestration.models import OrchestrationRequest
+from sentinel.security.action_policy import (
+    ActionPolicy,
+    ActionRisk,
+    ActionRule,
+    ActionType,
+    InMemoryActionAuditRecorder,
+)
 from sentinel.security.constants import Permission, Role
 from sentinel.security.credentials import SecurityCredentials
 from sentinel.security.exceptions import AuthorizationError
@@ -66,6 +73,21 @@ def create_authorized_security() -> tuple[
     )
 
     return security, identity
+
+
+def create_action_policy(security: SecurityManager) -> ActionPolicy:
+    return ActionPolicy(
+        security,
+        (
+            ActionRule(
+                ActionType.CAPABILITY,
+                "capability:system.echo",
+                risk=ActionRisk.LOW,
+                resource_prefix="capability:system.echo@",
+            ),
+        ),
+        audit_recorder=InMemoryActionAuditRecorder(),
+    )
 
 
 def test_handler_property() -> None:
@@ -248,6 +270,7 @@ def test_execute_capability_plan() -> None:
         capabilities=capabilities,
         security=security,
         identity=identity,
+        action_policy=create_action_policy(security),
     )
 
     request = OrchestrationRequest(
@@ -308,6 +331,7 @@ def test_execute_capability_with_permission() -> None:
         capabilities=capabilities,
         security=security,
         identity=identity,
+        action_policy=create_action_policy(security),
     )
 
     request = OrchestrationRequest(
@@ -347,6 +371,7 @@ def test_execute_capability_without_permission() -> None:
         capabilities=capabilities,
         security=security,
         identity=identity,
+        action_policy=create_action_policy(security),
     )
 
     request = OrchestrationRequest(
@@ -393,6 +418,7 @@ def test_successful_execution_is_stored_in_memory() -> None:
         capabilities=capabilities,
         security=security,
         identity=identity,
+        action_policy=create_action_policy(security),
     )
 
     request = OrchestrationRequest(
@@ -432,6 +458,7 @@ def test_failed_execution_is_not_stored_in_memory() -> None:
         capabilities=capabilities,
         security=security,
         identity=identity,
+        action_policy=create_action_policy(security),
     )
 
     request = OrchestrationRequest(
@@ -462,6 +489,7 @@ def test_memory_is_available_to_brain_context() -> None:
         capabilities=capabilities,
         security=security,
         identity=identity,
+        action_policy=create_action_policy(security),
     )
 
     manager.memory.create(
@@ -795,6 +823,7 @@ def test_intent_selects_capability() -> None:
         capabilities=capabilities,
         security=security,
         identity=identity,
+        action_policy=create_action_policy(security),
     )
 
     request = OrchestrationRequest(
@@ -860,6 +889,7 @@ def test_intent_capability_executes_through_orchestration() -> None:
         capabilities=capabilities,
         security=security,
         identity=identity,
+        action_policy=create_action_policy(security),
     )
 
     request = OrchestrationRequest(

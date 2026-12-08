@@ -19,3 +19,10 @@ class KernelCommand(StrEnum):
     SERVICE_START = "service.start"
     SERVICE_STOP = "service.stop"
     SERVICE_RESTART = "service.restart"
+
+    SESSION_CREATE = "session.create"
+    SESSION_REVOKE = "session.revoke"
+
+    APPROVAL_LIST = "approval.list"
+    APPROVAL_GET = "approval.get"
+    APPROVAL_DECIDE = "approval.decide"

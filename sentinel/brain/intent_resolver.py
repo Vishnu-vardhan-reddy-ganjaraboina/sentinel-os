@@ -118,7 +118,7 @@ class DefaultIntentResolver(IntentResolver):
 
                 try:
                     missing = get_missing_required_arguments(
-                        capability.metadata.input_schema,
+                        capability.input_schema,
                         arguments,
                     )
                     if missing:
@@ -130,7 +130,7 @@ class DefaultIntentResolver(IntentResolver):
                         )
                     else:
                         validate_capability_arguments(
-                            capability.metadata.input_schema,
+                            capability.input_schema,
                             arguments,
                         )
                         capability_id = candidate.capability_id

@@ -1,7 +1,15 @@
 from sentinel.capabilities.capability import BaseCapability
 from sentinel.capabilities.constants import CapabilityCategory
+from sentinel.capabilities.manager import CapabilityManager
 from sentinel.capabilities.metadata import CapabilityMetadata
 from sentinel.capabilities.service import CapabilityService
+from sentinel.security.action_policy import (
+    ActionPolicy,
+    ActionRisk,
+    ActionRule,
+    ActionType,
+    InMemoryActionAuditRecorder,
+)
 from sentinel.security.constants import Permission, Role
 from sentinel.security.credentials import SecurityCredentials
 from sentinel.security.identity import SecurityIdentity
@@ -16,7 +24,38 @@ def authorized_service():
         SecurityCredentials("service-test", "test-password"),
     )
     security.grant(Role.ADMIN, Permission.EXECUTE)
-    return CapabilityService(security=security, identity=identity)
+    action_policy = _policy(security)
+    return CapabilityService(
+        manager=CapabilityManager(action_policy=action_policy),
+        security=security,
+        identity=identity,
+        action_policy=action_policy,
+    )
+
+
+def _policy(security):
+    return ActionPolicy(
+        security,
+        (
+            ActionRule(
+                ActionType.CAPABILITY,
+                "capability:echo",
+                risk=ActionRisk.LOW,
+                resource_prefix="capability:echo@",
+            ),
+        ),
+        audit_recorder=InMemoryActionAuditRecorder(),
+    )
+
+
+def _service(security, identity):
+    action_policy = _policy(security)
+    return CapabilityService(
+        manager=CapabilityManager(action_policy=action_policy),
+        security=security,
+        identity=identity,
+        action_policy=action_policy,
+    )
 
 
 class EchoCapability(BaseCapability):
@@ -71,7 +110,9 @@ def test_list():
 
     service.register(EchoCapability())
 
-    assert len(service.list()) == 1
+    result = service.list()
+    assert len(result) == 1
+    assert not isinstance(result[0], BaseCapability)
 
 
 def test_clear():
@@ -97,7 +138,7 @@ def test_execute_requires_identity() -> None:
 
     import pytest
 
-    with pytest.raises(PermissionError, match="authenticated identity"):
+    with pytest.raises(PermissionError, match="action policy"):
         service.execute("echo", message="blocked")
 
 
@@ -105,12 +146,12 @@ def test_execute_rejects_unregistered_identity() -> None:
     security = SecurityManager()
     identity = SecurityIdentity("unregistered", "Unregistered", {Role.ADMIN})
     security.grant(Role.ADMIN, Permission.EXECUTE)
-    service = CapabilityService(security=security, identity=identity)
+    service = _service(security, identity)
     service.register(EchoCapability())
 
     import pytest
 
-    with pytest.raises(PermissionError, match="not authorized"):
+    with pytest.raises(PermissionError, match="permission"):
         service.execute("echo", message="blocked")
 
 
@@ -121,12 +162,12 @@ def test_execute_rejects_identity_without_execute_permission() -> None:
         identity,
         SecurityCredentials("read-only", "test-password"),
     )
-    service = CapabilityService(security=security, identity=identity)
+    service = _service(security, identity)
     service.register(EchoCapability())
 
     import pytest
 
-    with pytest.raises(PermissionError, match="not authorized"):
+    with pytest.raises(PermissionError, match="permission"):
         service.execute("echo", message="blocked")
 
 
@@ -140,7 +181,7 @@ def _assert_execution_rejected_after_security_change(change_security) -> None:
     security.register_identity(identity, credentials)
     security.grant(Role.ADMIN, Permission.EXECUTE)
 
-    service = CapabilityService(security=security, identity=identity)
+    service = _service(security, identity)
     service.register(EchoCapability())
 
     admission_checkpoint = Event()
@@ -218,7 +259,7 @@ def _assert_admitted_execution_finishes_after_security_change(change_security) -
                 raise TimeoutError("Test did not release admitted execution.")
             return kwargs
 
-    service = CapabilityService(security=security, identity=identity)
+    service = _service(security, identity)
     service.register(BlockingCapability())
 
     results = []
@@ -240,7 +281,7 @@ def _assert_admitted_execution_finishes_after_security_change(change_security) -
 
         change_security(security, identity, credentials)
 
-        with pytest.raises(PermissionError, match="not authorized"):
+        with pytest.raises(PermissionError, match="permission|policy"):
             service.execute("echo", message="new attempt")
 
     finally:

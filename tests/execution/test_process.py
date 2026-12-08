@@ -1,95 +1,259 @@
 import sys
+from typing import Any
 
 import pytest
 
 from sentinel.execution.exceptions import ProcessError
 from sentinel.execution.process import ProcessManager
+from sentinel.security.action_policy import (
+    ActionAuditEvent,
+    ActionPolicyError,
+    ExecutionAdmissionReceipt,
+    InMemoryActionAuditRecorder,
+    ProposedAction,
+)
+from sentinel.security.identity import SecurityIdentity
+from tests.security_fixtures import host_rules, identity, policy_for
 
 
-def test_start_process():
+def make_manager() -> ProcessManager:
+    command = [sys.executable, "--version"]
+    return ProcessManager(action_policy=policy_for(*host_rules(command)))
+
+
+def test_process_output_is_bounded() -> None:
+    command = [sys.executable, "-c", "print('x' * 1000)"]
+    manager = ProcessManager(
+        action_policy=policy_for(*host_rules(command)),
+        max_output_bytes=24,
+    )
+    try:
+        manager.start(command, identity=identity)
+        assert manager.wait(identity=identity) == 0
+        stdout, _ = manager.read_output(identity=identity)
+        assert stdout.endswith("[Sentinel: output truncated]")
+        assert len(stdout.splitlines()[0].encode("utf-8")) <= 24
+    finally:
+        manager.shutdown()
+
+
+def test_process_start_without_policy_is_rejected() -> None:
     manager = ProcessManager()
 
+    with pytest.raises(PermissionError, match="action policy"):
+        manager.start([sys.executable, "--version"], identity=identity)
+
+    assert manager.is_running is False
+
+
+def test_invalid_output_limit_is_rejected_before_receipt_issuance(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    command = [sys.executable, "--version"]
+    policy = policy_for(*host_rules(command))
+    manager = ProcessManager(action_policy=policy)
+    manager._max_output_bytes = 0
+
+    def unexpected_issue(*args: Any, **kwargs: Any) -> ExecutionAdmissionReceipt:
+        raise AssertionError("Invalid options must not reach receipt issuance.")
+
+    monkeypatch.setattr(policy, "authorize_and_issue_receipt", unexpected_issue)
+    with pytest.raises(ProcessError, match="valid native invocation"):
+        manager.start(command, identity=identity)
+
+
+def test_execution_start_audit_failure_prevents_process_launch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class RejectExecutionStart(InMemoryActionAuditRecorder):
+        def record(self, event: ActionAuditEvent) -> None:
+            if event.phase == "execution_started":
+                raise OSError("audit unavailable")
+            super().record(event)
+
+    command = [sys.executable, "--version"]
+    policy = policy_for(
+        *host_rules(command),
+        audit_recorder=RejectExecutionStart(),
+    )
+    manager = ProcessManager(action_policy=policy)
+
+    def unexpected_process(*args: Any, **kwargs: Any) -> None:
+        raise AssertionError("Execution-start audit must precede Popen.")
+
+    monkeypatch.setattr(
+        "sentinel.execution.process.subprocess.Popen",
+        unexpected_process,
+    )
+    with pytest.raises(ActionPolicyError, match="Execution start audit"):
+        manager.start(command, identity=identity)
+
+
+def test_different_identity_cannot_manage_another_owners_process() -> None:
+    command = [sys.executable, "-c", "print('owned')"]
+    manager = ProcessManager(action_policy=policy_for(*host_rules(command)))
+    other = SecurityIdentity("different-owner", "Different Owner", set())
+    manager.start(command, identity=identity)
+
     try:
-        pid = manager.start([sys.executable, "-c", "print('hello')"])
+        with pytest.raises(PermissionError, match="does not own"):
+            manager.wait(identity=other)
+        with pytest.raises(PermissionError, match="does not own"):
+            manager.terminate(identity=other)
+        with pytest.raises(PermissionError, match="does not own"):
+            manager.read_output(identity=other)
+    finally:
+        manager.terminate(identity=identity)
+
+
+def test_original_command_mutation_after_authorization_cannot_change_process(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    command = [sys.executable, "-c", "print('authorized')"]
+    policy = policy_for(*host_rules(command))
+    original_consume = policy.consume_receipt
+
+    def mutate_then_consume(
+        receipt: ExecutionAdmissionReceipt,
+        identity_arg: SecurityIdentity | None,
+        action: ProposedAction,
+    ) -> None:
+        command[:] = [sys.executable, "-c", "print('mutated')"]
+        return original_consume(receipt, identity_arg, action)
+
+    monkeypatch.setattr(policy, "consume_receipt", mutate_then_consume)
+    manager = ProcessManager(action_policy=policy)
+    try:
+        manager.start(command, identity=identity)
+        assert manager.wait(identity=identity) == 0
+        stdout, _ = manager.read_output(identity=identity)
+        assert stdout.strip() == "authorized"
+    finally:
+        manager.shutdown()
+
+
+def test_authorized_output_limit_survives_manager_field_mutation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    command = [sys.executable, "-c", "print('x' * 200)"]
+    policy = policy_for(*host_rules(command))
+    manager = ProcessManager(action_policy=policy, max_output_bytes=16)
+    original_consume = policy.consume_receipt
+
+    def mutate_then_consume(
+        receipt: ExecutionAdmissionReceipt,
+        identity_arg: SecurityIdentity | None,
+        action: ProposedAction,
+    ) -> None:
+        manager._max_output_bytes = 256
+        original_consume(receipt, identity_arg, action)
+
+    monkeypatch.setattr(policy, "consume_receipt", mutate_then_consume)
+    try:
+        manager.start(command, identity=identity)
+        assert manager.wait(identity=identity) == 0
+        stdout, _ = manager.read_output(identity=identity)
+        assert stdout.endswith("[Sentinel: output truncated]")
+        assert len(stdout.splitlines()[0].encode("utf-8")) == 16
+    finally:
+        manager.shutdown()
+
+
+def test_start_process() -> None:
+    manager = make_manager()
+
+    try:
+        pid = manager.start(
+            [sys.executable, "-c", "print('hello')"], identity=identity
+        )
 
         assert isinstance(pid, int)
         assert manager.pid == pid
     finally:
-        manager.terminate()
+        manager.terminate(identity=identity)
 
 
-def test_wait():
-    manager = ProcessManager()
+def test_wait() -> None:
+    manager = make_manager()
 
     try:
-        manager.start([sys.executable, "-c", "print('hello')"])
+        manager.start(
+            [sys.executable, "-c", "print('hello')"], identity=identity
+        )
 
-        exit_code = manager.wait()
+        exit_code = manager.wait(identity=identity)
 
         assert exit_code == 0
     finally:
-        manager.terminate()
+        manager.terminate(identity=identity)
 
 
-def test_read_output():
-    manager = ProcessManager()
+def test_read_output() -> None:
+    manager = make_manager()
 
-    manager.start([sys.executable, "-c", "print('hello')"])
+    manager.start(
+        [sys.executable, "-c", "print('hello')"], identity=identity
+    )
 
-    stdout, stderr = manager.read_output()
+    stdout, stderr = manager.read_output(identity=identity)
 
     assert "hello" in stdout
     assert stderr == ""
 
 
-def test_double_start():
-    manager = ProcessManager()
+def test_double_start() -> None:
+    manager = make_manager()
 
-    manager.start([sys.executable, "-c", "import time; time.sleep(1)"])
+    manager.start(
+        [sys.executable, "-c", "import time; time.sleep(1)"], identity=identity
+    )
 
     with pytest.raises(ProcessError):
-        manager.start([sys.executable, "--version"])
+        manager.start([sys.executable, "--version"], identity=identity)
 
-    manager.terminate()
+    manager.terminate(identity=identity)
 
 
-def test_wait_without_process():
-    manager = ProcessManager()
+def test_wait_without_process() -> None:
+    manager = make_manager()
 
     with pytest.raises(ProcessError):
         manager.wait()
 
 
-def test_shell_execution_is_rejected():
+def test_shell_execution_is_rejected() -> None:
     with pytest.raises(ValueError, match="shell=True is not supported"):
         ProcessManager(shell=True)
 
 
-def test_shutdown_is_idempotent():
-    manager = ProcessManager()
+def test_shutdown_is_idempotent() -> None:
+    manager = make_manager()
     manager.shutdown()
     manager.shutdown()
 
 
-def test_start_after_shutdown_is_rejected():
+def test_start_after_shutdown_is_rejected() -> None:
     manager = ProcessManager()
     manager.shutdown()
 
     with pytest.raises(ProcessError, match="shut down"):
-        manager.start([sys.executable, "--version"])
+        manager.start([sys.executable, "--version"], identity=identity)
 
 
-def test_concurrent_starts_allow_only_one_process():
+def test_concurrent_starts_allow_only_one_process() -> None:
     from concurrent.futures import ThreadPoolExecutor
     from threading import Barrier
 
-    manager = ProcessManager()
+    manager = make_manager()
     barrier = Barrier(2)
 
-    def start_process():
+    def start_process() -> int | None:
         barrier.wait(timeout=2)
         try:
-            return manager.start([sys.executable, "-c", "import time; time.sleep(1)"])
+            return manager.start(
+                [sys.executable, "-c", "import time; time.sleep(1)"],
+                identity=identity,
+            )
         except ProcessError:
             return None
 
@@ -101,28 +265,29 @@ def test_concurrent_starts_allow_only_one_process():
         assert len(successful) == 1
         assert manager.pid == successful[0]
     finally:
-        manager.terminate()
+        manager.terminate(identity=identity)
 
 
-def test_concurrent_wait_and_terminate():
+def test_concurrent_wait_and_terminate() -> None:
     from threading import Event, Thread
 
-    manager = ProcessManager()
+    manager = make_manager()
     manager.start(
         [
             sys.executable,
             "-c",
             "import time; print('ready', flush=True); time.sleep(30)",
-        ]
+        ],
+        identity=identity,
     )
 
     wait_started = Event()
-    wait_errors = []
+    wait_errors: list[Exception] = []
 
-    def wait_for_process():
+    def wait_for_process() -> None:
         wait_started.set()
         try:
-            manager.wait()
+            manager.wait(identity=identity)
         except Exception as exc:
             wait_errors.append(exc)
 
@@ -131,32 +296,33 @@ def test_concurrent_wait_and_terminate():
 
     try:
         assert wait_started.wait(timeout=2)
-        manager.terminate()
+        manager.terminate(identity=identity)
         waiter.join(timeout=5)
 
         assert not waiter.is_alive(), "wait() did not finish after termination"
         assert wait_errors == []
     finally:
-        manager.terminate()
+        manager.terminate(identity=identity)
         waiter.join(timeout=2)
 
 
 
-def test_concurrent_terminate_calls_are_safe():
+def test_concurrent_terminate_calls_are_safe() -> None:
     from threading import Barrier, Thread
 
-    manager = ProcessManager()
+    manager = make_manager()
     manager.start(
-        [sys.executable, "-c", "import time; time.sleep(30)"]
+        [sys.executable, "-c", "import time; time.sleep(30)"],
+        identity=identity,
     )
 
     barrier = Barrier(3)
-    errors = []
+    errors: list[BaseException] = []
 
-    def terminate():
+    def terminate() -> None:
         try:
             barrier.wait(timeout=3)
-            manager.terminate()
+            manager.terminate(identity=identity)
         except BaseException as exc:
             errors.append(exc)
 
@@ -173,10 +339,9 @@ def test_concurrent_terminate_calls_are_safe():
 
         assert all(not thread.is_alive() for thread in threads)
         assert errors == []
-        assert manager.process is None
         assert manager.pid is None
         assert manager.is_running is False
     finally:
-        manager.terminate()
+        manager.terminate(identity=identity)
         for thread in threads:
             thread.join(timeout=2)

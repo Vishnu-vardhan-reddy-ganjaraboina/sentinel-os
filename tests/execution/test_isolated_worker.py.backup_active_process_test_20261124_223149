@@ -1,0 +1,325 @@
+from __future__ import annotations
+
+import os
+import time
+from pathlib import Path
+
+import pytest
+
+from sentinel.execution.exceptions import ExecutionTimeoutError, ProcessError
+from sentinel.execution.isolated_worker import IsolatedWorker, WorkerLimits
+from sentinel.security.action_policy import (
+    ActionOrigin,
+    ActionPolicyError,
+    InMemoryActionAuditRecorder,
+)
+from tests.security_fixtures import (
+    identity,
+    policy_for,
+    worker_policy,
+    worker_rule,
+)
+
+
+def make_worker(**kwargs):
+    kwargs.setdefault("action_policy", worker_policy())
+    return IsolatedWorker(
+        allowed_modules={"tests.execution.worker_fixtures"},
+        **kwargs,
+    )
+
+
+def execute(worker, callable_ref, *args, **kwargs):
+    return worker.execute(callable_ref, *args, identity=identity, **kwargs)
+
+
+def test_worker_executes_allowlisted_json_callable() -> None:
+    worker = make_worker()
+    assert execute(worker,
+        "tests.execution.worker_fixtures:add",
+        19,
+        23,
+    ) == 42
+
+
+def test_worker_rejects_module_outside_allowlist() -> None:
+    worker = make_worker()
+    with pytest.raises(PermissionError, match="allowlist"):
+        execute(worker, "os:getcwd")
+
+
+def test_worker_rejects_non_json_arguments() -> None:
+    worker = make_worker()
+    with pytest.raises(ProcessError, match="JSON-serializable"):
+        execute(worker, "tests.execution.worker_fixtures:add", object(), 1)
+
+
+def test_worker_does_not_inherit_unallowlisted_environment(monkeypatch) -> None:
+    monkeypatch.setenv("SENTINEL_TEST_SECRET", "not-forwarded")
+
+    assert execute(make_worker(),
+        "tests.execution.worker_fixtures:read_environment",
+        "SENTINEL_TEST_SECRET",
+    ) is None
+
+
+def test_worker_inherits_only_explicitly_allowlisted_environment(monkeypatch) -> None:
+    monkeypatch.setenv("SENTINEL_TEST_VALUE", "explicitly-forwarded")
+    worker = make_worker(environment_allowlist={"SENTINEL_TEST_VALUE"})
+
+    assert execute(worker,
+        "tests.execution.worker_fixtures:read_environment",
+        "SENTINEL_TEST_VALUE",
+    ) == "explicitly-forwarded"
+
+
+def test_worker_rejects_local_function_reference() -> None:
+    worker = make_worker()
+    with pytest.raises(ValueError, match="module-level"):
+        execute(worker, "tests.execution.worker_fixtures:outer.<locals>.inner")
+
+
+def test_worker_enforces_wall_clock_timeout() -> None:
+    worker = make_worker()
+    started = time.monotonic()
+    with pytest.raises(ExecutionTimeoutError):
+        execute(worker,
+            "tests.execution.worker_fixtures:sleep_for",
+            10,
+            timeout=0.2,
+        )
+    assert time.monotonic() - started < 5
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX process-group assertion")
+def test_worker_timeout_terminates_descendant_processes() -> None:
+    worker = make_worker()
+    with pytest.raises(ExecutionTimeoutError):
+        pid_file = Path(__file__).with_name("worker-child.pid")
+        pid_file.unlink(missing_ok=True)
+        try:
+            execute(worker,
+                "tests.execution.worker_fixtures:spawn_child_and_record_pid",
+                str(pid_file),
+                10,
+                timeout=0.8,
+            )
+        finally:
+            child_pid = int(pid_file.read_text()) if pid_file.exists() else None
+            pid_file.unlink(missing_ok=True)
+        if child_pid is not None:
+            # A terminated orphan may briefly remain as a zombie; it must not
+            # remain running after the worker's process group is killed.
+            status = Path(f"/proc/{child_pid}/status")
+            if status.exists():
+                state = next(
+                    (
+                        line
+                        for line in status.read_text().splitlines()
+                        if line.startswith("State:")
+                    ),
+                    "",
+                )
+                assert "Z" in state
+
+
+def test_worker_limits_validate_positive_integers() -> None:
+    with pytest.raises(ValueError, match="greater than zero"):
+        WorkerLimits(memory_bytes=0)
+    with pytest.raises(TypeError, match="must be an integer"):
+        WorkerLimits(cpu_seconds=True)
+
+def test_worker_rejects_oversized_results() -> None:
+    worker = make_worker(limits=WorkerLimits(max_result_bytes=128))
+    with pytest.raises(ProcessError, match="Worker execution failed"):
+        execute(worker,
+            "tests.execution.worker_fixtures:large_result",
+            10000,
+        )
+
+
+def test_worker_bounds_raw_stdout_writes() -> None:
+    worker = make_worker(limits=WorkerLimits(max_result_bytes=256))
+
+    with pytest.raises(ProcessError, match="response exceeded"):
+        execute(worker, "tests.execution.worker_fixtures:write_raw_stdout", 5_000_000)
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX rlimit assertion")
+def test_worker_applies_os_resource_limits_before_callable() -> None:
+    limits = WorkerLimits(
+        cpu_seconds=7,
+        memory_bytes=256 * 1024 * 1024,
+        file_size_bytes=2 * 1024 * 1024,
+        open_files=48,
+    )
+    values = execute(make_worker(limits=limits),
+        "tests.execution.worker_fixtures:current_resource_limits"
+    )
+    assert values["cpu"][0] == 7
+    assert values["memory"][0] == limits.memory_bytes
+    assert values["file_size"][0] == limits.file_size_bytes
+    assert values["open_files"][0] == limits.open_files
+
+
+def test_worker_fails_closed_without_policy_or_identity() -> None:
+    unprotected = IsolatedWorker(
+        allowed_modules={"tests.execution.worker_fixtures"},
+    )
+    with pytest.raises(ActionPolicyError, match="requires an action policy"):
+        unprotected.execute("tests.execution.worker_fixtures:add", 1, 2)
+
+    protected = make_worker()
+    with pytest.raises(ActionPolicyError, match="authenticated identity"):
+        protected.execute("tests.execution.worker_fixtures:add", 1, 2)
+
+
+def test_worker_policy_denial_prevents_process_creation(monkeypatch) -> None:
+    audit = InMemoryActionAuditRecorder()
+    policy = policy_for(audit_recorder=audit)
+    worker = make_worker(action_policy=policy)
+    monkeypatch.setattr(
+        worker,
+        "_start_worker",
+        lambda **kwargs: pytest.fail("worker launched after policy denial"),
+    )
+
+    with pytest.raises(ActionPolicyError, match="No matching action rule"):
+        execute(worker, "tests.execution.worker_fixtures:add", 1, 2)
+    assert audit.events[-1].phase == "denied"
+
+
+def test_model_origin_cannot_launch_worker_even_with_rule(monkeypatch) -> None:
+    audit = InMemoryActionAuditRecorder()
+    policy = policy_for(worker_rule(), audit_recorder=audit)
+    worker = make_worker(action_policy=policy)
+    monkeypatch.setattr(
+        worker,
+        "_start_worker",
+        lambda **kwargs: pytest.fail("model-origin worker was launched"),
+    )
+
+    with pytest.raises(ActionPolicyError, match="Model-proposed host execution"):
+        worker.execute(
+            "tests.execution.worker_fixtures:add",
+            1,
+            2,
+            identity=identity,
+            origin=ActionOrigin.MODEL,
+        )
+
+    assert audit.events[-1].phase == "denied"
+
+
+def test_worker_error_does_not_disclose_child_exception_message() -> None:
+    policy = worker_policy()
+    worker = make_worker(action_policy=policy)
+    secret = "worker-private-value"
+
+    with pytest.raises(ProcessError, match="Worker execution failed") as error:
+        execute(worker, "tests.execution.worker_fixtures:raise_with_secret", secret)
+
+    assert secret not in str(error.value)
+
+
+def test_worker_rejects_oversized_request_before_policy_admission() -> None:
+    audit = InMemoryActionAuditRecorder()
+    policy = policy_for(worker_rule(), audit_recorder=audit)
+    worker = make_worker(
+        action_policy=policy,
+        limits=WorkerLimits(max_request_bytes=16),
+    )
+
+    with pytest.raises(ProcessError, match="request exceeded"):
+        execute(worker, "tests.execution.worker_fixtures:add", 10, 20)
+    assert audit.events == ()
+
+
+def test_worker_uses_captured_limits_and_environment_after_authorization(
+    monkeypatch,
+) -> None:
+    monkeypatch.setenv("SENTINEL_TEST_VALUE", "before-admission")
+    policy = worker_policy()
+    worker = make_worker(
+        action_policy=policy,
+        environment_allowlist={"SENTINEL_TEST_VALUE"},
+        limits=WorkerLimits(max_result_bytes=512),
+    )
+    record_started = policy.record_execution_started
+
+    def mutate_execution_options(*args, **kwargs) -> None:
+        record_started(*args, **kwargs)
+        monkeypatch.setenv("SENTINEL_TEST_VALUE", "after-admission")
+        worker._limits = WorkerLimits(max_result_bytes=128)
+
+    monkeypatch.setattr(policy, "record_execution_started", mutate_execution_options)
+    result = execute(
+        worker,
+        "tests.execution.worker_fixtures:read_environment",
+        "SENTINEL_TEST_VALUE",
+    )
+
+    assert result == "before-admission"
+
+
+def test_worker_policy_audits_admission_start_and_outcome() -> None:
+    audit = InMemoryActionAuditRecorder()
+    policy = policy_for(worker_rule(), audit_recorder=audit)
+    worker = make_worker(action_policy=policy)
+
+    assert execute(worker, "tests.execution.worker_fixtures:add", 2, 3) == 5
+
+    assert [event.phase for event in audit.events] == [
+        "authorized",
+        "admission_authorized",
+        "execution_started",
+        "completed",
+    ]
+@pytest.mark.skipif(os.name != "nt", reason="Windows Job Object integration test")
+def test_windows_job_enforces_active_process_limit_and_kills_children(
+    tmp_path,
+) -> None:
+    import ctypes
+    from ctypes import wintypes
+
+    pid_file = tmp_path / "windows-job-child-pids.txt"
+
+    count = execute(
+        make_worker(),
+        "tests.execution.worker_fixtures:spawn_children_until_job_limit",
+        str(pid_file),
+        20,
+    )
+
+    # The worker itself occupies one of the 16 permitted process slots.
+    assert count == 15
+
+    pids = [int(value) for value in pid_file.read_text().splitlines()]
+    assert len(pids) == count
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.OpenProcess.argtypes = [
+        wintypes.DWORD, wintypes.BOOL, wintypes.DWORD
+    ]
+    kernel32.WaitForSingleObject.restype = wintypes.DWORD
+    kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+
+    for pid in pids:
+        handle = kernel32.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
+        if not handle:
+            error_code = ctypes.get_last_error()
+            assert error_code == 87, (
+                f"OpenProcess failed unexpectedly for child PID {pid}: "
+                f"Windows error {error_code}"
+            )
+            continue
+
+        try:
+            result = kernel32.WaitForSingleObject(handle, 10_000)
+            assert result == 0, (
+                f"Child process {pid} did not terminate; wait result={result}"
+            )
+        finally:
+            kernel32.CloseHandle(handle)

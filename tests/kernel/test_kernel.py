@@ -107,6 +107,20 @@ def test_shutdown_stops_services() -> None:
     assert application.stopped
 
 
+def test_kernel_can_boot_again_after_full_shutdown() -> None:
+    kernel = Kernel()
+    service = DummyService("restartable")
+    kernel.register(service)
+
+    kernel.boot()
+    kernel.shutdown()
+    kernel.boot()
+
+    assert kernel.running("restartable")
+
+    kernel.shutdown()
+
+
 def test_services_returns_registered_services() -> None:
     kernel = Kernel()
 
@@ -879,3 +893,26 @@ def test_concurrent_kernel_shutdown_is_serialized() -> None:
     assert service.shutdown_calls == 1
     assert not kernel.running("counting")
     assert errors == []
+
+
+def test_registration_binding_failure_rolls_back_registry_and_authority() -> None:
+    class BindFailure(Service):
+        def __init__(self) -> None:
+            super().__init__("bind-failure")
+
+        def _bind_lifecycle_authority(self, authority: object) -> None:
+            super()._bind_lifecycle_authority(authority)
+            raise RuntimeError("binding failed")
+
+        def initialize(self) -> None:
+            pass
+
+        def shutdown(self) -> None:
+            pass
+
+    service = BindFailure()
+    kernel = Kernel()
+    with pytest.raises(RuntimeError, match="binding failed"):
+        kernel.register(service)
+    assert len(kernel) == 0
+    assert service._lifecycle_owner is None

@@ -344,6 +344,13 @@ class SystemFactory:
                     "approval provider."
                 )
 
+        if (
+            self._approval_verifier is not None
+            and action_policy is not None
+            and action_policy.approval_verifier is not self._approval_verifier
+        ):
+            raise ValueError("approval_verifier must be the policy's verifier.")
+
         ssl_context: ssl.SSLContext | None = None
         if infrastructure_configuration is not None:
             tls_enabled = infrastructure_configuration.get(
@@ -363,11 +370,17 @@ class SystemFactory:
                     keyfile=keyfile,
                 )
 
+        runtime_approval_verifier = (
+            action_policy.approval_verifier
+            if action_policy is not None
+            else approval_verifier
+        )
+
         application = Application(
             configuration=infrastructure_configuration,
             security_service=security_service,
             action_policy=action_policy,
-            approval_verifier=approval_verifier,
+            approval_verifier=runtime_approval_verifier,
             task_operations=self._task_operations,
             max_active_tasks=max_active_tasks,
         )

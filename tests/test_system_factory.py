@@ -1362,8 +1362,53 @@ def test_production_factory_accepts_injected_low_risk_policy(
     assert factory.action_policy is not None
     assert factory.action_policy.rules == (injected_rule,)
     assert factory.approval_service is not None
+    assert factory.approval_service is not policy.approval_verifier
     assert system.runtime.action_policy is policy
     assert system.runtime.approval_verifier is policy.approval_verifier
+
+
+def test_production_factory_rejects_explicit_mismatched_low_risk_provider(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("SENTINEL_ADMIN_USERNAME", "operator")
+    monkeypatch.setenv("SENTINEL_ADMIN_SECRET", "test-only-secret")
+
+    audit_database = tmp_path / "audit.sqlite3"
+    security = SecurityService()
+
+    policy_recorder = SQLiteActionAuditRecorder(audit_database)
+    policy = ActionPolicy(
+        security.security_manager,
+        (
+            ActionRule(
+                action_type=ActionType.TASK,
+                operation="task:injected-low-risk",
+                risk=ActionRisk.LOW,
+            ),
+        ),
+        audit_recorder=policy_recorder,
+    )
+
+    explicit_recorder = SQLiteActionAuditRecorder(audit_database)
+    explicit_approval_verifier = SQLiteApprovalService(
+        audit_database,
+        security.security_manager,
+        explicit_recorder,
+    )
+
+    factory = SystemFactory(
+        production_security_configuration(audit_database),
+        security_service=security,
+        action_policy=policy,
+        approval_verifier=explicit_approval_verifier,
+    )
+
+    with pytest.raises(
+        ValueError,
+        match="approval_verifier must be the policy's verifier",
+    ):
+        factory.create()
 
 
 def test_production_factory_accepts_injected_high_risk_policy_provider(

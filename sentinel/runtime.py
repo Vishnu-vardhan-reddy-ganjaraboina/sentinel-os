@@ -34,6 +34,7 @@ from sentinel.knowledge.sentence_transformer_embeddings import (
     SentenceTransformerEmbeddingProvider,
 )
 from sentinel.knowledge.vector_store import InMemoryVectorStore, VectorStore
+from sentinel.memory.access import MemoryAccessMode
 from sentinel.memory.runtime import MemoryRuntimeService
 from sentinel.memory.service import MemoryService
 from sentinel.orchestration.runtime import OrchestrationRuntimeService
@@ -85,6 +86,7 @@ class Runtime:
         services: tuple[Service, ...],
         *,
         security_service: SecurityService | None = None,
+        security_manager: SecurityManager | None = None,
         action_policy: ActionPolicy | None = None,
         approval_verifier: ApprovalVerifier | None = None,
     ) -> None:
@@ -122,8 +124,32 @@ class Runtime:
         ):
             raise ValueError("Runtime and ActionPolicy approval providers differ.")
 
+        if security_manager is not None and not isinstance(
+            security_manager, SecurityManager
+        ):
+            raise TypeError("security_manager must be a SecurityManager or None.")
+        if (
+            security_manager is not None
+            and security_service is not None
+            and security_service.security_manager is not security_manager
+        ):
+            raise ValueError("Runtime security services must share one manager.")
+        if (
+            security_manager is not None
+            and action_policy is not None
+            and action_policy.security is not security_manager
+        ):
+            raise ValueError("Runtime security manager and ActionPolicy differ.")
+
         self._services = services
         self._security_service = security_service
+        self._security_manager = (
+            security_manager
+            if security_manager is not None
+            else security_service.security_manager
+            if security_service is not None
+            else None if action_policy is None else action_policy.security
+        )
         self._identity_resolver = (
             None
             if security_service is None
@@ -147,11 +173,7 @@ class Runtime:
     @property
     def security_manager(self) -> SecurityManager | None:
         """Return the manager shared by policy and identity services."""
-        if self._security_service is not None:
-            return self._security_service.security_manager
-        if self._action_policy is not None:
-            return self._action_policy.security
-        return None
+        return self._security_manager
 
     @property
     def identity_resolver(self) -> AuthenticatedIdentityResolver | None:
@@ -331,6 +353,7 @@ class RuntimeComposer:
         isolated_worker: IsolatedWorker | None = None,
         task_operations: tuple[TaskOperation, ...] = (),
         memory: MemoryService | None = None,
+        memory_access_mode: MemoryAccessMode = MemoryAccessMode.SECURE,
         knowledge: KnowledgeService | None = None,
         knowledge_vector_store: VectorStore | None = None,
         configuration: Configuration | None = None,
@@ -358,7 +381,7 @@ class RuntimeComposer:
             if action_policy is not None
             else security_service.security_manager
             if security_service is not None
-            else None
+            else SecurityManager()
         )
         if action_policy is not None and self._security is not action_policy.security:
             raise ValueError("action_policy must use the runtime SecurityManager.")
@@ -393,7 +416,10 @@ class RuntimeComposer:
         ):
             raise ValueError("isolated_worker must use the runtime ActionPolicy.")
         self._isolated_worker = isolated_worker
+        if not isinstance(memory_access_mode, MemoryAccessMode):
+            raise TypeError("memory_access_mode must be a MemoryAccessMode.")
         self._memory = memory
+        self._memory_access_mode = memory_access_mode
         self._knowledge = knowledge
         self._knowledge_vector_store = knowledge_vector_store
         self._configuration = configuration
@@ -406,7 +432,12 @@ class RuntimeComposer:
         The returned Runtime contains the shared Memory and Knowledge
         dependencies used by the core runtime services.
         """
-        shared_memory = self._memory if self._memory is not None else MemoryService()
+        shared_memory = (
+            self._memory
+            if self._memory is not None
+            else MemoryService(access_mode=self._memory_access_mode)
+        )
+        shared_memory._configure_access_mode(self._memory_access_mode)
 
         resolved_vector_store = (
             self._knowledge_vector_store
@@ -477,6 +508,9 @@ class RuntimeComposer:
                 action_policy=self._action_policy,
                 memory=shared_memory,
                 knowledge=shared_knowledge,
+                require_session=(
+                    self._memory_access_mode is MemoryAccessMode.SECURE
+                ),
             ),
             MemoryRuntimeService(
                 memory=shared_memory,
@@ -596,6 +630,7 @@ class RuntimeComposer:
         return Runtime(
             services,
             security_service=self._security_service,
+            security_manager=self._security,
             action_policy=self._action_policy,
             approval_verifier=self._approval_verifier,
         )

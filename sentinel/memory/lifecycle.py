@@ -29,7 +29,7 @@ class MemoryLifecycle:
     """Explicit maintenance operations; no implicit background scheduler."""
 
     _SCHEMA_KEY = "sentinel:memory:schema_version"
-    CURRENT_SCHEMA_VERSION = 1
+    CURRENT_SCHEMA_VERSION = 2
 
     def __init__(self, store: PersistentMemoryStore) -> None:
         self.store = store
@@ -38,7 +38,7 @@ class MemoryLifecycle:
         backend = self.store.backend
         with backend.atomic():
             if not backend.exists(self._SCHEMA_KEY):
-                backend.set(self._SCHEMA_KEY, str(self.CURRENT_SCHEMA_VERSION))
+                backend.set(self._SCHEMA_KEY, "1")
             raw_version = backend.get(self._SCHEMA_KEY)
             try:
                 version = int(raw_version)
@@ -48,7 +48,26 @@ class MemoryLifecycle:
                 ) from exc
             if version > self.CURRENT_SCHEMA_VERSION or version < 1:
                 raise RuntimeError(f"Unsupported memory schema version: {version!r}")
-            backend.set(self._SCHEMA_KEY, str(self.CURRENT_SCHEMA_VERSION))
+
+        # Version 2 adds explicit ownership metadata. BaseMemoryEntry.from_dict
+        # maps ownerless records to SYSTEM/LEGACY. Rewriting through the store
+        # preserves the configured storage adapter (including encryption).
+        # Each upsert is idempotent, so an interrupted migration can be retried.
+        if version < 2:
+            list_all = getattr(self.store, "list_all", None)
+            entries = list_all() if callable(list_all) else self.store.list()
+            upsert = getattr(self.store, "upsert", None)
+            if not callable(upsert):
+                raise RuntimeError(
+                    "Memory schema migration requires a store with upsert()."
+                )
+            for entry in entries:
+                upsert(entry)
+
+            # Publish the new version only after every record was rewritten.
+            # A failure leaves version 1 so the idempotent migration can retry.
+            with backend.atomic():
+                backend.set(self._SCHEMA_KEY, "2")
         return self.CURRENT_SCHEMA_VERSION
 
     def apply_retention(
@@ -60,7 +79,8 @@ class MemoryLifecycle:
         if current.tzinfo is None:
             raise ValueError("now must be timezone-aware")
         removed = 0
-        for entry in self.store.list():
+        list_all = getattr(self.store, "list_all", self.store.list)
+        for entry in list_all():
             age = current - entry.created_at
             status_age = current - entry.status_changed_at
             status = str(getattr(entry.status, "value", entry.status)).lower()
@@ -72,7 +92,7 @@ class MemoryLifecycle:
             if status == "deleted" and policy.purge_deleted_after is not None:
                 purge = purge or status_age >= policy.purge_deleted_after
             if purge:
-                self.store.remove(entry.id)
+                self.store.remove(entry.id, owner_id=entry.owner_id)
                 removed += 1
         return removed
 

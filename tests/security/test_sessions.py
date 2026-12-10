@@ -100,3 +100,34 @@ def test_session_for_unregistered_identity_is_rejected() -> None:
 
     with pytest.raises(PermissionError, match="not registered"):
         security.create_session_for_identity(identity)
+
+
+def test_active_session_check_rejects_revoked_and_forged_snapshots() -> None:
+    from sentinel.security.session import SecuritySession
+
+    security, identity, credentials = create_security()
+    session = security.create_session(credentials)
+    assert session is not None
+    assert security.is_active_session(session) is True
+
+    forged = SecuritySession(
+        session_id=session.session_id,
+        identity=SecurityIdentity(identity.id, identity.name, set(identity.roles)),
+        issued_at=session.issued_at,
+        expires_at=session.expires_at,
+        token=session.token,
+    )
+    assert security.is_active_session(forged) is False
+
+    assert security.revoke_session(session.token) is True
+    assert security.is_active_session(session) is False
+
+
+def test_active_session_check_rejects_unregistered_identity() -> None:
+    security, identity, credentials = create_security()
+    session = security.create_session(credentials)
+    assert session is not None
+
+    security.unregister_identity(identity.id, credentials.username)
+
+    assert security.is_active_session(session) is False

@@ -88,7 +88,10 @@ class DefaultIntentResolver(IntentResolver):
 
         resolved_context = deepcopy(context)
         capability_id: str | None = None
-        arguments: dict[str, Any] = {}
+        supplied_arguments = resolved_context.get("capability_arguments", {})
+        if not isinstance(supplied_arguments, dict):
+            raise TypeError("context capability_arguments must be a dictionary.")
+        arguments: dict[str, Any] = deepcopy(supplied_arguments)
 
         if self._discovery is not None and self._capabilities is not None:
             result = self._discovery.discover(input)
@@ -122,6 +125,11 @@ class DefaultIntentResolver(IntentResolver):
                         arguments,
                     )
                     if missing:
+                        # Validate supplied fields while deferring only the
+                        # required-field check until the caller can clarify.
+                        partial_schema = deepcopy(capability.input_schema)
+                        partial_schema.pop("required", None)
+                        validate_capability_arguments(partial_schema, arguments)
                         capability_id = candidate.capability_id
                         discovery_info["capability_id"] = capability_id
                         discovery_info["missing_required_arguments"] = missing

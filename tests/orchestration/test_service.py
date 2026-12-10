@@ -204,3 +204,19 @@ def test_execute_capability_without_identity() -> None:
 
     with pytest.raises(AuthorizationError):
         service.execute(request)
+
+
+def test_service_execute_goal_is_available_through_public_api() -> None:
+    service = OrchestrationService()
+
+    result = service.execute_goal(
+        request_id="service.goal.forward",
+        input="summarize my request",
+        context={"source": "service-test"},
+    )
+
+    assert result.success is True
+    assert result.request_id == "service.goal.forward"
+    assert isinstance(result.data, dict)
+    assert result.data["request"] == "summarize my request"
+    assert result.data["context"]["data"]["source"] == "service-test"

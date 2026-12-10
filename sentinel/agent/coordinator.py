@@ -1,4 +1,4 @@
-﻿"""Bounded lifecycle coordinator for Sentinel Agent Core."""
+"""Bounded lifecycle coordinator for Sentinel Agent Core."""
 
 from __future__ import annotations
 
@@ -21,6 +21,7 @@ from sentinel.agent.contracts import (
 )
 from sentinel.agent.execution_adapter import AgentExecutionAdapter
 from sentinel.agent.lifecycle import PreGrantCorrelation
+from sentinel.security.action_policy import ActionApproval
 from sentinel.security.identity import SecurityIdentity
 
 Planner = Callable[
@@ -70,6 +71,7 @@ class AgentCoordinator:
         *,
         limits: AgentLimits | None = None,
         identity: SecurityIdentity | None = None,
+        action_approval: ActionApproval | None = None,
         context: Mapping[str, object] | None = None,
         cancellation_event: Event | None = None,
     ) -> AgentRunResult:
@@ -83,6 +85,11 @@ class AgentCoordinator:
 
         if not isinstance(limits, AgentLimits):
             raise TypeError("limits must be AgentLimits")
+
+        if action_approval is not None and not isinstance(
+            action_approval, ActionApproval
+        ):
+            raise TypeError("action_approval must be an ActionApproval or None")
 
         if context is not None and not isinstance(context, Mapping):
             raise TypeError("context must be a mapping")
@@ -295,6 +302,7 @@ class AgentCoordinator:
                         request_id=request_id,
                         identity=identity,
                         context=context,
+                        action_approval=action_approval,
                         pre_grant_correlation=pre_grant_correlation,
                     )
 

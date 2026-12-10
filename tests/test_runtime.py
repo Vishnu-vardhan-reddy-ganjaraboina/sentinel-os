@@ -637,3 +637,91 @@ def test_sync_service_follows_application_lifecycle_and_restarts(
         assert sync.health()["healthy"] is True
     finally:
         application.shutdown()
+
+
+def test_runtime_defaults_to_secure_memory_and_requires_session() -> None:
+    from sentinel.memory.access import MemoryAccessMode
+    from sentinel.orchestration.models import OrchestrationRequest
+    from sentinel.security.exceptions import AuthorizationError
+
+    runtime = RuntimeComposer().compose()
+
+    assert runtime.memory.memory.access_mode is MemoryAccessMode.SECURE
+    with pytest.raises(PermissionError, match="Unscoped system-memory"):
+        runtime.memory.create("system-note", "private")
+    with pytest.raises(AuthorizationError, match="active authenticated session"):
+        runtime.orchestration.execute(
+            OrchestrationRequest(request_id="secure-no-session", input="hello")
+        )
+
+
+
+def test_secure_runtime_rejects_unregistered_identity_with_approval() -> None:
+    from sentinel.orchestration.models import OrchestrationRequest
+    from sentinel.security.action_policy import ActionApproval
+    from sentinel.security.constants import Role
+    from sentinel.security.exceptions import AuthorizationError
+    from sentinel.security.identity import SecurityIdentity
+
+    runtime = RuntimeComposer().compose()
+    unregistered = SecurityIdentity("forged-owner", "Forged Owner", {Role.USER})
+    request = OrchestrationRequest(
+        request_id="secure-forged-identity",
+        input="run capability",
+        context={"capability_id": "system.echo"},
+        action_approval=ActionApproval("untrusted-approval-reference"),
+    )
+
+    with pytest.raises(AuthorizationError, match="active authenticated session"):
+        runtime.orchestration.execute(request, identity=unregistered)
+
+def test_runtime_secure_memory_uses_validated_session() -> None:
+    from sentinel.memory.access import MemoryAccessMode
+    from sentinel.security.constants import Role
+    from sentinel.security.credentials import SecurityCredentials
+    from sentinel.security.identity import SecurityIdentity
+    from sentinel.security.manager import SecurityManager
+
+    security = SecurityManager()
+    credentials = SecurityCredentials("runtime-user", "runtime-secret")
+    identity = SecurityIdentity("runtime-user", "Runtime User", {Role.USER})
+    security.register_identity(identity, credentials)
+    session = security.create_session(credentials)
+    assert session is not None
+
+    runtime = RuntimeComposer(security=security).compose()
+    assert runtime.memory.memory.access_mode is MemoryAccessMode.SECURE
+
+    created = runtime.memory.create_for_session(
+        session, "private-note", {"value": "private"}
+    )
+    assert created.owner_id == "runtime-user"
+    assert runtime.memory.get_for_session(session, "private-note").content == {
+        "value": "private"
+    }
+
+    from sentinel.orchestration.models import OrchestrationRequest
+
+    result = runtime.orchestration.execute(
+        OrchestrationRequest(
+            request_id="secure-session-request",
+            input="hello",
+        ),
+        session=session,
+    )
+    assert result.success is True
+    assert runtime.memory.get_for_session(
+        session, "orchestration:secure-session-request"
+    ).content["success"] is True
+
+
+def test_runtime_local_only_mode_is_explicit_opt_in() -> None:
+    from sentinel.memory.access import MemoryAccessMode
+
+    runtime = RuntimeComposer(
+        memory_access_mode=MemoryAccessMode.LOCAL_ONLY,
+    ).compose()
+
+    assert runtime.memory.memory.access_mode is MemoryAccessMode.LOCAL_ONLY
+    runtime.memory.create("local-note", "local-only")
+    assert runtime.memory.get("local-note").content == "local-only"

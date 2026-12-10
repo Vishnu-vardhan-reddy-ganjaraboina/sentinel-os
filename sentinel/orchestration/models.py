@@ -7,6 +7,7 @@ from __future__ import annotations
 from copy import deepcopy
 from typing import Any
 
+from sentinel.agent.lifecycle import PreGrantCorrelation
 from sentinel.brain.intent import Intent
 from sentinel.orchestration.interfaces import (
     OrchestrationRequest as OrchestrationRequestInterface,
@@ -14,7 +15,6 @@ from sentinel.orchestration.interfaces import (
 from sentinel.orchestration.interfaces import (
     OrchestrationResult as OrchestrationResultInterface,
 )
-from sentinel.agent.lifecycle import PreGrantCorrelation
 from sentinel.security.action_policy import ActionApproval
 
 

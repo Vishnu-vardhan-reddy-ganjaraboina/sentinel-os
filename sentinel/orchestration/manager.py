@@ -10,11 +10,14 @@ from typing import Any
 
 from sentinel.brain.intent_resolver import DefaultIntentResolver
 from sentinel.brain.manager import BrainManager
+from sentinel.capabilities.capability import BaseCapability
 from sentinel.capabilities.manager import CapabilityManager
+from sentinel.capabilities.metadata import CapabilityMetadata
 from sentinel.capabilities.validation import (
     CapabilityArgumentValidationError,
 )
 from sentinel.knowledge.knowledge_service import KnowledgeService
+from sentinel.memory.access import MemoryAccessMode
 from sentinel.memory.service import MemoryService
 from sentinel.orchestration.exceptions import (
     OrchestrationExecutionError,
@@ -36,6 +39,7 @@ from sentinel.security.action_policy import (
 from sentinel.security.exceptions import AuthorizationError
 from sentinel.security.identity import SecurityIdentity
 from sentinel.security.manager import SecurityManager
+from sentinel.security.session import SecuritySession
 
 
 class OrchestrationManager:
@@ -58,7 +62,11 @@ class OrchestrationManager:
         memory: MemoryService | None = None,
         knowledge: KnowledgeService | None = None,
         action_policy: ActionPolicy | None = None,
+        require_session: bool = False,
     ) -> None:
+        if not isinstance(require_session, bool):
+            raise TypeError("require_session must be a boolean.")
+        self._require_session = require_session
         self._handler = handler
 
         self._state_lock = RLock()
@@ -114,6 +122,9 @@ class OrchestrationManager:
             if memory is not None
             else MemoryService()
         )
+        # Bind injected memory to the same authority used for capability
+        # authorization. This is trusted composition, not request input.
+        self._memory.bind_security_manager(self._security)
 
         self._knowledge = knowledge
 
@@ -134,6 +145,18 @@ class OrchestrationManager:
     def capabilities(self) -> CapabilityManager:
         """Return the capability manager."""
         return self._capabilities
+
+    def register_capability(self, capability: BaseCapability) -> None:
+        """Register a capability through the orchestration boundary."""
+        self._capabilities.register(capability)
+
+    def unregister_capability(self, capability_id: str) -> None:
+        """Unregister a capability by its stable identifier."""
+        self._capabilities.unregister(capability_id)
+
+    def list_capabilities(self) -> list[CapabilityMetadata]:
+        """Return detached capability metadata snapshots."""
+        return self._capabilities.list()
 
 
     @property
@@ -156,6 +179,7 @@ class OrchestrationManager:
         request: OrchestrationRequest,
         *,
         identity: SecurityIdentity | None = None,
+        session: SecuritySession | None = None,
     ) -> OrchestrationResult:
         """
         Execute an orchestration request.
@@ -164,6 +188,33 @@ class OrchestrationManager:
         may execute concurrently.
         """
         self._validate(request)
+        if self._require_session and session is None:
+            candidate_identity = identity if identity is not None else self._identity
+            approved_internal_execution = (
+                candidate_identity is not None
+                and self._security.is_registered_identity(candidate_identity)
+                and isinstance(request.action_approval, ActionApproval)
+                and isinstance(request.context.get("capability_id"), str)
+                and self._action_policy is not None
+                and self.handler is None
+            )
+            if not approved_internal_execution:
+                raise AuthorizationError(
+                    "An active authenticated session is required unless a "
+                    "registered identity executes an explicitly approved "
+                    "internal capability."
+                )
+            identity = candidate_identity
+        if session is not None:
+            if not self._security.is_active_session(session):
+                raise AuthorizationError(
+                    "The orchestration session is invalid or revoked."
+                )
+            if identity is not None and identity is not session.identity:
+                raise AuthorizationError(
+                    "Identity does not match the authenticated session."
+                )
+            identity = session.identity
         request_id = request.id
 
         request_lock = self._acquire_request_lock(request_id)
@@ -178,6 +229,7 @@ class OrchestrationManager:
                     result = self._execute_with_brain(
                         request,
                         identity=(identity if identity is not None else self._identity),
+                        session=session,
                     )
 
             except AuthorizationError:
@@ -197,7 +249,7 @@ class OrchestrationManager:
                 data=result,
             )
 
-            self._persist_result(orchestration_result)
+            self._persist_result(orchestration_result, session=session)
 
             return orchestration_result
 
@@ -212,6 +264,7 @@ class OrchestrationManager:
         *,
         action_approval: ActionApproval | None = None,
         identity: SecurityIdentity | None = None,
+        session: SecuritySession | None = None,
     ) -> OrchestrationResult:
         """
         Resolve a user goal into an Intent and execute it.
@@ -247,7 +300,7 @@ class OrchestrationManager:
             action_approval=action_approval,
         )
 
-        return self.execute(request, identity=identity)
+        return self.execute(request, identity=identity, session=session)
     def can_execute(
         self,
         request: OrchestrationRequest,
@@ -337,6 +390,7 @@ class OrchestrationManager:
         request: OrchestrationRequest,
         *,
         identity: SecurityIdentity | None,
+        session: SecuritySession | None = None,
     ) -> dict[str, Any]:
         """
         Execute a request through the Brain subsystem.
@@ -345,9 +399,16 @@ class OrchestrationManager:
         shared services and made available to the Brain through
         the execution context.
         """
-        memories = self._memory.search(
-            str(request.input),
-        )
+        if session is not None:
+            memories = self._memory.search_for_session(
+                session, str(request.input)
+            )
+        elif self._memory.access_mode is MemoryAccessMode.SECURE:
+            # Approved identity-only capability execution is deliberately
+            # memory-blind: identity is not a substitute for a live session.
+            memories = []
+        else:
+            memories = self._memory.search(str(request.input))
 
         memory_context = [
             memory.to_dict()
@@ -555,16 +616,26 @@ class OrchestrationManager:
     def _persist_result(
         self,
         result: OrchestrationResult,
+        *,
+        session: SecuritySession | None = None,
     ) -> None:
         """
         Persist a successful orchestration result in shared Memory.
         """
         memory_id = f"orchestration:{result.request_id}"
 
-        self._memory.upsert(
-            memory_id=memory_id,
-            content=result.to_dict(),
-        )
+        if session is not None:
+            self._memory.upsert_for_session(
+                session, memory_id=memory_id, content=result.to_dict()
+            )
+        elif self._memory.access_mode is not MemoryAccessMode.SECURE:
+            self._memory.upsert(
+                memory_id=memory_id,
+                content=result.to_dict(),
+            )
+        # In secure mode, identity-only approved internal execution is not
+        # persisted to shared system memory. A live session is required for
+        # user-scoped persistence.
 
     def _validate(
         self,

@@ -24,6 +24,7 @@ from sentinel.kernel.service_state import ServiceState
 from sentinel.knowledge.knowledge_service import KnowledgeService
 from sentinel.knowledge.runtime import KnowledgeRuntimeService
 from sentinel.knowledge.vector_store import VectorStore
+from sentinel.memory.access import MemoryAccessMode
 from sentinel.memory.runtime import MemoryRuntimeService
 from sentinel.memory.service import MemoryService
 from sentinel.orchestration.runtime import OrchestrationRuntimeService
@@ -119,6 +120,7 @@ class Application:
         isolated_worker: IsolatedWorker | None = None,
         task_operations: tuple[TaskOperation, ...] = (),
         memory: MemoryService | None = None,
+        memory_access_mode: MemoryAccessMode = MemoryAccessMode.SECURE,
         knowledge: KnowledgeService | None = None,
         knowledge_vector_store: VectorStore | None = None,
         configuration: Configuration | None = None,
@@ -144,6 +146,7 @@ class Application:
                 isolated_worker=isolated_worker,
                 task_operations=task_operations,
                 memory=memory,
+                memory_access_mode=memory_access_mode,
                 knowledge=knowledge,
                 knowledge_vector_store=knowledge_vector_store,
                 configuration=configuration,

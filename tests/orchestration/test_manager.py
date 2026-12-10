@@ -1182,3 +1182,70 @@ def test_failed_handler_releases_request_lock() -> None:
     assert result.data == "recovered"
     assert calls == 2
     assert manager._request_locks == {}
+
+
+def test_session_scoped_orchestration_persists_memory_per_user():
+    security = SecurityManager()
+    credentials_a = SecurityCredentials("memory-a", "secret-a")
+    credentials_b = SecurityCredentials("memory-b", "secret-b")
+    identity_a = SecurityIdentity("memory-a", "Memory A", {Role.USER})
+    identity_b = SecurityIdentity("memory-b", "Memory B", {Role.USER})
+    security.register_identity(identity_a, credentials_a)
+    security.register_identity(identity_b, credentials_b)
+    session_a = security.create_session(credentials_a)
+    session_b = security.create_session(credentials_b)
+    assert session_a is not None and session_b is not None
+
+    manager = OrchestrationManager(
+        handler=lambda request: {"input": request.input}, security=security
+    )
+    request_a = OrchestrationRequest(request_id="same-request", input="private A")
+    request_b = OrchestrationRequest(request_id="same-request", input="private B")
+    manager.execute(request_a, session=session_a)
+    manager.execute(request_b, session=session_b)
+
+    assert (
+        manager.memory.get_for_session(
+            session_a, "orchestration:same-request"
+        ).content["data"]
+        == {"input": "private A"}
+    )
+    assert (
+        manager.memory.get_for_session(
+            session_b, "orchestration:same-request"
+        ).content["data"]
+        == {"input": "private B"}
+    )
+    assert manager.memory.search_for_session(session_a, "private B") == []
+
+
+def test_session_scoped_orchestration_rejects_revoked_session():
+    security = SecurityManager()
+    credentials = SecurityCredentials("revoked-memory", "secret")
+    identity = SecurityIdentity("revoked-memory", "Revoked Memory", {Role.USER})
+    security.register_identity(identity, credentials)
+    session = security.create_session(credentials)
+    assert session is not None
+    manager = OrchestrationManager(
+        handler=lambda request: "should not run", security=security
+    )
+    security.revoke_session(session.token)
+    with pytest.raises(AuthorizationError, match="invalid or revoked"):
+        manager.execute(
+            OrchestrationRequest(request_id="revoked-request", input="hello"),
+            session=session,
+        )
+
+
+
+def test_manager_additive_capability_api_returns_metadata() -> None:
+    manager = OrchestrationManager()
+    capability = EchoCapability()
+
+    manager.register_capability(capability)
+    metadata = manager.list_capabilities()
+
+    assert [item.capability_id for item in metadata] == ["system.echo"]
+    assert not hasattr(metadata[0], "run")
+    manager.unregister_capability("system.echo")
+    assert manager.list_capabilities() == []

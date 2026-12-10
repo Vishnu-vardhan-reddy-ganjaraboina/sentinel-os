@@ -13,6 +13,7 @@ from sentinel.agent.coordinator import AgentCoordinator
 from sentinel.agent.execution_adapter import AgentExecutionAdapter
 from sentinel.orchestration.models import OrchestrationResult
 from sentinel.orchestration.service import OrchestrationService
+from sentinel.security.action_policy import ActionApproval
 
 
 def build_coordinator(
@@ -710,3 +711,46 @@ def test_coordinator_propagates_pre_grant_correlation_per_step():
     assert first.request_id != second.request_id
     assert first.request_id.startswith("agent.")
     assert second.request_id.startswith("agent.")
+
+
+def test_coordinator_propagates_external_action_approval() -> None:
+    goal = make_goal()
+    service = OrchestrationService()
+    captured = {}
+
+    def fake_execute(request, *, identity=None):
+        captured["request"] = request
+        return OrchestrationResult(
+            request_id=request.id,
+            success=True,
+            data={"accepted": True},
+        )
+
+    service.execute = fake_execute
+    adapter = AgentExecutionAdapter(service)
+    coordinator = AgentCoordinator(
+        adapter,
+        lambda goal, observations, iteration: make_plan(goal, iteration),
+        achieved_evaluation,
+    )
+    approval = ActionApproval("externally-issued-approval")
+
+    result = coordinator.run(goal, action_approval=approval)
+
+    assert result.state is AgentState.COMPLETED
+    assert captured["request"].action_approval is approval
+
+
+def test_coordinator_rejects_invalid_action_approval() -> None:
+    goal = make_goal()
+    coordinator = build_coordinator(
+        planner=lambda goal, observations, iteration: make_plan(goal, iteration),
+        evaluator=achieved_evaluation,
+    )
+
+    try:
+        coordinator.run(goal, action_approval="agent-must-not-invent-approval")
+    except TypeError as exc:
+        assert "ActionApproval" in str(exc)
+    else:
+        raise AssertionError("Expected invalid approval to be rejected")

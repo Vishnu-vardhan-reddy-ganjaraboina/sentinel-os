@@ -7,7 +7,9 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any
 
+from sentinel.capabilities.capability import BaseCapability
 from sentinel.capabilities.manager import CapabilityManager
+from sentinel.capabilities.metadata import CapabilityMetadata
 from sentinel.knowledge.knowledge_service import KnowledgeService
 from sentinel.memory.service import MemoryService
 from sentinel.orchestration.manager import OrchestrationManager
@@ -15,9 +17,10 @@ from sentinel.orchestration.models import (
     OrchestrationRequest,
     OrchestrationResult,
 )
-from sentinel.security.action_policy import ActionPolicy
+from sentinel.security.action_policy import ActionApproval, ActionPolicy
 from sentinel.security.identity import SecurityIdentity
 from sentinel.security.manager import SecurityManager
+from sentinel.security.session import SecuritySession
 
 
 class OrchestrationService:
@@ -35,6 +38,7 @@ class OrchestrationService:
         memory: MemoryService | None = None,
         knowledge: KnowledgeService | None = None,
         action_policy: ActionPolicy | None = None,
+        require_session: bool = False,
     ) -> None:
         self._manager = (
             manager
@@ -47,6 +51,7 @@ class OrchestrationService:
                 memory=memory,
                 knowledge=knowledge,
                 action_policy=action_policy,
+                require_session=require_session,
             )
         )
 
@@ -59,6 +64,18 @@ class OrchestrationService:
     def capabilities(self) -> CapabilityManager:
         """Return the capability manager."""
         return self._manager.capabilities
+
+    def register_capability(self, capability: BaseCapability) -> None:
+        """Register a capability through the public service API."""
+        self._manager.register_capability(capability)
+
+    def unregister_capability(self, capability_id: str) -> None:
+        """Unregister a capability through the public service API."""
+        self._manager.unregister_capability(capability_id)
+
+    def list_capabilities(self) -> list[CapabilityMetadata]:
+        """Return detached capability metadata snapshots."""
+        return self._manager.list_capabilities()
 
 
     @property
@@ -81,9 +98,30 @@ class OrchestrationService:
         request: OrchestrationRequest,
         *,
         identity: SecurityIdentity | None = None,
+        session: SecuritySession | None = None,
     ) -> OrchestrationResult:
         """Execute an orchestration request."""
-        return self._manager.execute(request, identity=identity)
+        return self._manager.execute(request, identity=identity, session=session)
+
+    def execute_goal(
+        self,
+        request_id: str,
+        input: str,
+        context: dict[str, Any] | None = None,
+        *,
+        action_approval: ActionApproval | None = None,
+        identity: SecurityIdentity | None = None,
+        session: SecuritySession | None = None,
+    ) -> OrchestrationResult:
+        """Resolve and execute a goal through the existing secure pipeline."""
+        return self._manager.execute_goal(
+            request_id,
+            input,
+            context,
+            action_approval=action_approval,
+            identity=identity,
+            session=session,
+        )
 
     def can_execute(
         self,

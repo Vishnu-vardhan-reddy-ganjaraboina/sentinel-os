@@ -340,3 +340,45 @@ def test_execute_goal_rejects_invalid_context() -> None:
             input="hello",
             context=[],  # type: ignore[arg-type]
         )
+
+
+def test_execute_goal_executes_after_required_arguments_are_supplied() -> None:
+    capabilities = CapabilityManager()
+    capability = RequiredArgumentCapability()
+    capabilities.register(capability)
+    security, identity = create_authorized_security()
+    action_policy = ActionPolicy(
+        security,
+        (
+            ActionRule(
+                ActionType.CAPABILITY,
+                "capability:database.query",
+                risk=ActionRisk.LOW,
+                resource_prefix="capability:database.query@",
+            ),
+        ),
+        audit_recorder=InMemoryActionAuditRecorder(),
+    )
+    manager = OrchestrationManager(
+        capabilities=capabilities,
+        security=security,
+        identity=identity,
+        action_policy=action_policy,
+    )
+
+    result = manager.execute_goal(
+        request_id="req.goal.clarification.completed",
+        input="database query",
+        context={"capability_arguments": {"table": "schools"}},
+    )
+
+    assert result.success is True
+    assert capability.run_called is True
+    assert isinstance(result.data, dict)
+    assert result.data["capability_results"] == [
+        {
+            "step": 1,
+            "capability_id": "database.query",
+            "result": {"table": "schools"},
+        }
+    ]

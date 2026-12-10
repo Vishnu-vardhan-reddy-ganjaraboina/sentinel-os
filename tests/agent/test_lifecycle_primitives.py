@@ -1,6 +1,10 @@
 import pytest
+
 from sentinel.agent.lifecycle import (
-    AuditLifecycle, DispatchCorrelation, ExecutionLifecycle, LifecycleEvidence,
+    AuditLifecycle,
+    DispatchCorrelation,
+    ExecutionLifecycle,
+    LifecycleEvidence,
     classify_boundary_exception,
 )
 
@@ -24,14 +28,26 @@ def test_evidence_is_immutable_and_serializable():
 
 
 def test_exception_before_callback_is_not_started():
-    assert classify_boundary_exception(callback_started=False, callback_returned=False) is ExecutionLifecycle.NOT_STARTED
+    assert (
+        classify_boundary_exception(
+            callback_started=False, callback_returned=False
+        )
+        is ExecutionLifecycle.NOT_STARTED
+    )
 
 
 def test_exception_after_start_is_ambiguous_not_failed_or_retryable():
-    assert classify_boundary_exception(callback_started=True, callback_returned=False) is ExecutionLifecycle.AMBIGUOUS
+    assert (
+        classify_boundary_exception(
+            callback_started=True, callback_returned=False
+        )
+        is ExecutionLifecycle.AMBIGUOUS
+    )
 
 
 def test_returned_callback_is_completed_even_if_audit_fails_later():
-    ev = LifecycleEvidence(correlation(), ExecutionLifecycle.COMPLETED, AuditLifecycle.FAILED)
+    ev = LifecycleEvidence(
+        correlation(), ExecutionLifecycle.COMPLETED, AuditLifecycle.FAILED
+    )
     assert ev.execution is ExecutionLifecycle.COMPLETED
     assert ev.audit is AuditLifecycle.FAILED

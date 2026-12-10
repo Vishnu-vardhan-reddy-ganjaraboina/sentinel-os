@@ -88,7 +88,9 @@ class LifecycleEvidence:
         }
 
 
-def classify_boundary_exception(*, callback_started: bool, callback_returned: bool) -> ExecutionLifecycle:
+def classify_boundary_exception(
+    *, callback_started: bool, callback_returned: bool
+) -> ExecutionLifecycle:
     """Fail closed: exception evidence alone never implies no side effects."""
     if callback_returned:
         return ExecutionLifecycle.COMPLETED

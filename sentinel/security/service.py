@@ -255,6 +255,14 @@ class SecurityService:
             return None
         return session
 
+    def is_active_session(self, session: SecuritySession) -> bool:
+        """Check that a previously issued session remains active.
+
+        This is intended for trusted in-process policy gates. External request
+        boundaries should resolve the presented bearer token instead.
+        """
+        return self._manager.is_active_session(session)
+
     def revoke_session(self, token: str) -> bool:
         """Revoke a bearer token during logout."""
         session = self._manager.resolve_session(token)

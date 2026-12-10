@@ -228,3 +228,46 @@ def test_concurrent_get_does_not_overwrite_another_store_update(
     finally:
         first_backend.close()
         second_backend.close()
+
+
+def test_persistent_store_uses_distinct_owner_namespaces(tmp_path):
+    store, backend = make_store(tmp_path)
+    manager = MemoryManager(store=store)
+    manager.create("shared-id", "owner one", owner_id="owner-one")
+    manager.create("shared-id", "owner two", owner_id="owner-two")
+
+    assert manager.get("shared-id", owner_id="owner-one").content == "owner one"
+    assert manager.get("shared-id", owner_id="owner-two").content == "owner two"
+    assert manager.list(owner_id="owner-one")[0].content == "owner one"
+    assert manager.list() == []
+    backend.close()
+
+
+def test_persistent_owner_clear_does_not_remove_other_namespaces(tmp_path):
+    store, backend = make_store(tmp_path)
+    manager = MemoryManager(store=store)
+    manager.create("system", "system data")
+    manager.create("same", "A", owner_id="owner-a")
+    manager.create("same", "B", owner_id="owner-b")
+
+    manager.clear(owner_id="owner-a")
+
+    assert manager.get("system").content == "system data"
+    assert manager.get("same", owner_id="owner-b").content == "B"
+    assert manager.list(owner_id="owner-a") == []
+    backend.close()
+
+
+def test_persistent_owner_namespace_survives_reopen(tmp_path):
+    store, backend = make_store(tmp_path)
+    manager = MemoryManager(store=store)
+    manager.create("profile", {"language": "te"}, owner_id="owner-with:delimiter")
+    backend.close()
+
+    reopened_backend = SQLiteBackend(tmp_path / "sentinel-memory.sqlite3")
+    reopened = MemoryManager(store=PersistentMemoryStore(reopened_backend))
+    assert (
+        reopened.get("profile", owner_id="owner-with:delimiter").content
+        == {"language": "te"}
+    )
+    reopened_backend.close()

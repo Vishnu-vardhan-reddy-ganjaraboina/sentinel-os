@@ -160,6 +160,17 @@ class SecurityManager:
                 identity._release_registration(self._registration_token)
             self._revoke_identity_sessions_locked(identity_id)
 
+    def is_registered_identity(self, identity: SecurityIdentity) -> bool:
+        """Return whether this exact identity object is currently registered.
+
+        Public identity IDs are not proof of authentication. This check uses
+        object identity so a caller cannot forge an identity with a copied ID.
+        """
+        if not isinstance(identity, SecurityIdentity):
+            return False
+        with self._lock:
+            return self._identities.get(identity.id) is identity
+
     def get_identity(
         self,
         identity_id: str,
@@ -278,6 +289,23 @@ class SecurityManager:
                 expires_at=record.expires_at,
                 token=token,
             )
+
+    def is_active_session(self, session: SecuritySession) -> bool:
+        """Return whether this session snapshot still represents an active session.
+
+        Session dataclass equality intentionally excludes bearer tokens and
+        identity objects, so security checks must compare those fields
+        explicitly rather than relying on value equality.
+        """
+        if not isinstance(session, SecuritySession):
+            return False
+        resolved = self.resolve_session(session.token)
+        return bool(
+            resolved is not None
+            and resolved.session_id == session.session_id
+            and resolved.identity is session.identity
+            and hmac.compare_digest(resolved.token, session.token)
+        )
 
     def consume_expired_session(self, token: str) -> SecuritySession | None:
         """Return one expired-session view for audit attribution, if valid."""

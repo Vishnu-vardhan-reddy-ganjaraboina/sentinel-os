@@ -9,6 +9,7 @@ from sentinel.agent.contracts import AgentStep
 from sentinel.agent.lifecycle import PreGrantCorrelation
 from sentinel.orchestration.models import OrchestrationRequest, OrchestrationResult
 from sentinel.orchestration.service import OrchestrationService
+from sentinel.security.action_policy import ActionApproval
 from sentinel.security.identity import SecurityIdentity
 
 
@@ -32,7 +33,7 @@ class AgentExecutionAdapter:
         request_id: str,
         identity: SecurityIdentity | None = None,
         context: Mapping[str, Any] | None = None,
-        action_approval: Any = None,
+        action_approval: ActionApproval | None = None,
         pre_grant_correlation: PreGrantCorrelation | None = None,
     ) -> OrchestrationResult:
         """Dispatch one validated Agent step and verify its result envelope."""

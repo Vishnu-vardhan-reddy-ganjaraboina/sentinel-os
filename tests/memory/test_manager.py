@@ -7,6 +7,11 @@ import pytest
 from sentinel.memory.constants import MemoryStatus, MemoryType
 from sentinel.memory.exceptions import MemoryAlreadyExistsError
 from sentinel.memory.manager import MemoryManager
+from sentinel.memory.ownership import (
+    SYSTEM_OWNER_ID,
+    MemoryOwnershipStatus,
+    MemoryOwnerType,
+)
 
 
 def test_create() -> None:
@@ -296,3 +301,27 @@ def test_concurrent_archive_and_delete_are_safe() -> None:
         MemoryStatus.ARCHIVED,
         MemoryStatus.DELETED,
     }
+
+
+def test_manager_created_entries_are_assigned_system_records() -> None:
+    manager = MemoryManager()
+
+    created = manager.create("memory.system", "runtime state")
+    updated = manager.upsert("memory.system.upsert", "runtime state")
+
+    for entry in (created, updated):
+        assert entry.owner_id == SYSTEM_OWNER_ID
+        assert entry.owner_type is MemoryOwnerType.SYSTEM
+        assert entry.ownership_status is MemoryOwnershipStatus.ASSIGNED
+
+
+def test_user_scope_fails_closed_for_legacy_unscoped_store() -> None:
+    from sentinel.memory.memory import MemoryStore
+
+    manager = MemoryManager(store=MemoryStore())
+
+    with pytest.raises(TypeError, match="does not support owner-scoped access"):
+        manager.create("private", "secret", owner_id="user-a")
+
+    with pytest.raises(TypeError, match="does not support owner-scoped access"):
+        manager.upsert("private", "secret", owner_id="user-a")

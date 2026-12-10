@@ -13,6 +13,13 @@ from sentinel.capabilities.manager import CapabilityManager
 from sentinel.capabilities.metadata import CapabilityMetadata
 from sentinel.orchestration.exceptions import OrchestrationExecutionError
 from sentinel.orchestration.manager import OrchestrationManager
+from sentinel.security.action_policy import (
+    ActionPolicy,
+    ActionRisk,
+    ActionRule,
+    ActionType,
+    InMemoryActionAuditRecorder,
+)
 from sentinel.security.constants import Permission, Role
 from sentinel.security.credentials import SecurityCredentials
 from sentinel.security.exceptions import AuthorizationError
@@ -95,6 +102,18 @@ def make_manager(
         capabilities=capabilities,
         security=security,
         identity=identity,
+        action_policy=ActionPolicy(
+            security,
+            (
+                ActionRule(
+                    ActionType.CAPABILITY,
+                    "capability:test.validation",
+                    risk=ActionRisk.LOW,
+                    resource_prefix="capability:test.validation@",
+                ),
+            ),
+            audit_recorder=InMemoryActionAuditRecorder(),
+        ),
     )
 
 
@@ -159,15 +178,16 @@ def test_capability_disabled_during_authorization() -> None:
         authorized=True,
     )
 
-    original_authorize = manager._authorize_capability
+    action_policy = manager._action_policy
+    assert action_policy is not None
+    original_authorize = action_policy.authorize
 
-    def disable_after_authorization_check(
-        capability_id: str,
-    ) -> None:
-        original_authorize(capability_id)
+    def disable_after_authorization_check(*args, **kwargs):
+        result = original_authorize(*args, **kwargs)
         capability.disable()
+        return result
 
-    manager._authorize_capability = disable_after_authorization_check
+    action_policy.authorize = disable_after_authorization_check
 
     with pytest.raises(OrchestrationExecutionError):
         manager.execute_goal(
@@ -271,18 +291,17 @@ def test_replacement_after_validation_never_executes_replacement(
 
     capabilities = manager._capabilities
 
-    original_admit_instance = capabilities._admit_instance
+    registry = capabilities.registry
+    original_issue_grant = registry._issue_dispatch_grant
 
-    def replace_before_admission(
-        capability: ValidationTestCapability,
-    ) -> Any:
+    def replace_before_admission(capability, arguments_json):
         capabilities.unregister(capability.id)
         capabilities.register(replacement)
-        return original_admit_instance(capability)
+        return original_issue_grant(capability, arguments_json)
 
     monkeypatch.setattr(
-        capabilities,
-        "_admit_instance",
+        registry,
+        "_issue_dispatch_grant",
         replace_before_admission,
     )
     with pytest.raises(OrchestrationExecutionError):

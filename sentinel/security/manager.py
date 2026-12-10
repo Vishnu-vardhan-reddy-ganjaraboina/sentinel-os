@@ -1,8 +1,16 @@
 from __future__ import annotations
 
+import hashlib
+import hmac
+import math
+import secrets
+import time
 from collections.abc import Callable, Iterable
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from threading import RLock
 from typing import TypeVar
+from uuid import uuid4
 
 from sentinel.security.authenticator import (
     SecurityAuthenticator,
@@ -12,8 +20,19 @@ from sentinel.security.authorizer import SecurityAuthorizer
 from sentinel.security.constants import Permission, Role
 from sentinel.security.credentials import SecurityCredentials
 from sentinel.security.identity import SecurityIdentity
+from sentinel.security.session import SecuritySession
 
 _T = TypeVar("_T")
+_MAX_SESSION_SECONDS = 86_400
+
+
+@dataclass(frozen=True, slots=True)
+class _SessionRecord:
+    token_digest: bytes
+    identity: SecurityIdentity
+    issued_at: datetime
+    expires_at: datetime
+    deadline: float
 
 
 class SecurityManager:
@@ -24,6 +43,8 @@ class SecurityManager:
         self._authorizer = SecurityAuthorizer()
         self._identities: dict[str, SecurityIdentity] = {}
         self._identity_ids_by_username: dict[str, str] = {}
+        self._sessions: dict[str, _SessionRecord] = {}
+        self._expired_sessions: dict[str, _SessionRecord] = {}
         self._lock = RLock()
         self._generation = 0
         self._registration_token = object()
@@ -137,6 +158,18 @@ class SecurityManager:
             identity = self._identities.pop(identity_id, None)
             if identity is not None:
                 identity._release_registration(self._registration_token)
+            self._revoke_identity_sessions_locked(identity_id)
+
+    def is_registered_identity(self, identity: SecurityIdentity) -> bool:
+        """Return whether this exact identity object is currently registered.
+
+        Public identity IDs are not proof of authentication. This check uses
+        object identity so a caller cannot forge an identity with a copied ID.
+        """
+        if not isinstance(identity, SecurityIdentity):
+            return False
+        with self._lock:
+            return self._identities.get(identity.id) is identity
 
     def get_identity(
         self,
@@ -179,6 +212,165 @@ class SecurityManager:
                 return None
 
             return self._identities.get(identity_id)
+
+    def create_session(
+        self,
+        credentials: SecurityCredentials,
+        *,
+        ttl_seconds: float = 3600,
+    ) -> SecuritySession | None:
+        """Authenticate credentials and issue an in-memory bearer session."""
+        identity = self.authenticate_identity(credentials)
+        if identity is None:
+            return None
+        return self.create_session_for_identity(identity, ttl_seconds=ttl_seconds)
+
+    def create_session_for_identity(
+        self,
+        identity: SecurityIdentity,
+        *,
+        ttl_seconds: float = 3600,
+    ) -> SecuritySession:
+        """Issue a session after trusted request authentication."""
+        ttl = _validate_session_ttl(ttl_seconds)
+        if not isinstance(identity, SecurityIdentity):
+            raise TypeError("identity must be a SecurityIdentity.")
+        issued_at = datetime.now(UTC)
+        expires_at = issued_at + timedelta(seconds=ttl)
+        session_id = uuid4().hex
+        token = f"{session_id}.{secrets.token_urlsafe(32)}"
+        record = _SessionRecord(
+            token_digest=hashlib.sha256(token.encode("ascii")).digest(),
+            identity=identity,
+            issued_at=issued_at,
+            expires_at=expires_at,
+            deadline=time.monotonic() + ttl,
+        )
+        with self._lock:
+            self._expire_sessions_locked()
+            if self._identities.get(identity.id) is not identity:
+                raise PermissionError("Identity is not registered.")
+            self._sessions[session_id] = record
+        return SecuritySession(
+            session_id=session_id,
+            identity=identity,
+            issued_at=issued_at,
+            expires_at=expires_at,
+            token=token,
+        )
+
+    def resolve_session(self, token: str) -> SecuritySession | None:
+        """Resolve an unexpired session token to its registered identity."""
+        session_id, separator, _secret = token.partition(".") if isinstance(
+            token,
+            str,
+        ) else ("", "", "")
+        if not separator or not session_id or not _secret:
+            return None
+        try:
+            candidate = hashlib.sha256(token.encode("ascii")).digest()
+        except UnicodeEncodeError:
+            return None
+        with self._lock:
+            self._expire_sessions_locked()
+            record = self._sessions.get(session_id)
+            if record is None or not hmac.compare_digest(
+                candidate,
+                record.token_digest,
+            ):
+                return None
+            if self._identities.get(record.identity.id) is not record.identity:
+                self._sessions.pop(session_id, None)
+                return None
+            return SecuritySession(
+                session_id=session_id,
+                identity=record.identity,
+                issued_at=record.issued_at,
+                expires_at=record.expires_at,
+                token=token,
+            )
+
+    def is_active_session(self, session: SecuritySession) -> bool:
+        """Return whether this session snapshot still represents an active session.
+
+        Session dataclass equality intentionally excludes bearer tokens and
+        identity objects, so security checks must compare those fields
+        explicitly rather than relying on value equality.
+        """
+        if not isinstance(session, SecuritySession):
+            return False
+        resolved = self.resolve_session(session.token)
+        return bool(
+            resolved is not None
+            and resolved.session_id == session.session_id
+            and resolved.identity is session.identity
+            and hmac.compare_digest(resolved.token, session.token)
+        )
+
+    def consume_expired_session(self, token: str) -> SecuritySession | None:
+        """Return one expired-session view for audit attribution, if valid."""
+        if not isinstance(token, str):
+            return None
+        session_id, separator, secret = token.partition(".")
+        if not separator or not session_id or not secret:
+            return None
+        try:
+            candidate = hashlib.sha256(token.encode("ascii")).digest()
+        except UnicodeEncodeError:
+            return None
+        with self._lock:
+            self._expire_sessions_locked()
+            record = self._expired_sessions.pop(session_id, None)
+            if record is None or not hmac.compare_digest(
+                candidate,
+                record.token_digest,
+            ):
+                return None
+            return SecuritySession(
+                session_id=session_id,
+                identity=record.identity,
+                issued_at=record.issued_at,
+                expires_at=record.expires_at,
+                token=token,
+            )
+
+    def revoke_session(self, token: str) -> bool:
+        """Revoke a bearer session using its complete secret token."""
+        if not isinstance(token, str):
+            return False
+        session_id, separator, _secret = token.partition(".")
+        if not separator or not session_id or not _secret:
+            return False
+        try:
+            candidate = hashlib.sha256(token.encode("ascii")).digest()
+        except UnicodeEncodeError:
+            return False
+        with self._lock:
+            record = self._sessions.get(session_id)
+            if record is None or not hmac.compare_digest(
+                candidate,
+                record.token_digest,
+            ):
+                return False
+            del self._sessions[session_id]
+            return True
+
+    def revoke_session_for_identity(
+        self,
+        identity: SecurityIdentity,
+        session_id: str,
+    ) -> bool:
+        """Revoke one session only when it belongs to the authenticated owner."""
+        with self._lock:
+            record = self._sessions.get(session_id)
+            if (
+                record is None
+                or record.identity is not identity
+                or self._identities.get(identity.id) is not identity
+            ):
+                return False
+            del self._sessions[session_id]
+            return True
 
     def authorize(
         self,
@@ -280,9 +472,54 @@ class SecurityManager:
 
             self._identities.clear()
             self._identity_ids_by_username.clear()
+            self._sessions.clear()
+            self._expired_sessions.clear()
             self._authenticator.clear()
             self._authorizer.clear()
+
+    def _expire_sessions_locked(self) -> None:
+        now = time.monotonic()
+        expired = [
+            session_id
+            for session_id, record in self._sessions.items()
+            if record.deadline <= now
+        ]
+        for session_id in expired:
+            record = self._sessions.pop(session_id, None)
+            if record is not None:
+                self._expired_sessions[session_id] = record
+        while len(self._expired_sessions) > 1024:
+            self._expired_sessions.pop(next(iter(self._expired_sessions)))
+
+    def _revoke_identity_sessions_locked(self, identity_id: str) -> None:
+        expired = [
+            session_id
+            for session_id, record in self._sessions.items()
+            if record.identity.id == identity_id
+        ]
+        for session_id in expired:
+            self._sessions.pop(session_id, None)
+        for session_id, record in tuple(self._expired_sessions.items()):
+            if record.identity.id == identity_id:
+                self._expired_sessions.pop(session_id, None)
 
     def __len__(self) -> int:
         with self._lock:
             return len(self._identities)
+
+
+def _validate_session_ttl(ttl_seconds: float) -> float:
+    if isinstance(ttl_seconds, bool) or not isinstance(
+        ttl_seconds,
+        (int, float),
+    ):
+        raise TypeError("ttl_seconds must be a number.")
+    try:
+        valid = math.isfinite(ttl_seconds) and 0 < ttl_seconds <= _MAX_SESSION_SECONDS
+    except OverflowError:
+        valid = False
+    if not valid:
+        raise ValueError(
+            f"ttl_seconds must be positive and no greater than {_MAX_SESSION_SECONDS}."
+        )
+    return float(ttl_seconds)

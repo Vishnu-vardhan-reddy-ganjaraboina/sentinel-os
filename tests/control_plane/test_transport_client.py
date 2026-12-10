@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import socket
+from types import TracebackType
+from typing import Literal, cast
 
 import pytest
 
@@ -19,10 +21,15 @@ class FakeSocket:
         self.sent: bytes | None = None
         self.timeout: float | None = None
 
-    def __enter__(self):
+    def __enter__(self) -> FakeSocket:
         return self
 
-    def __exit__(self, exc_type, exc, traceback):
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> Literal[False]:
         return False
 
     def settimeout(self, timeout: float) -> None:
@@ -68,7 +75,7 @@ def test_client_rejects_invalid_port_type() -> None:
     with pytest.raises(TypeError):
         ControlPlaneTransportClient(
             host="127.0.0.1",
-            port="12345",
+            port=cast(int, "12345"),
         )
 
 
@@ -120,10 +127,10 @@ def test_client_rejects_invalid_request() -> None:
     )
 
     with pytest.raises(TypeError):
-        client.execute("invalid")
+        client.execute(cast(ControlRequest, "invalid"))
 
 
-def test_client_executes_request(monkeypatch) -> None:
+def test_client_executes_request(monkeypatch: pytest.MonkeyPatch) -> None:
     expected = ControlResult(
         success=True,
         command=KernelCommand.SYSTEM_HEALTH.value,
@@ -134,7 +141,10 @@ def test_client_executes_request(monkeypatch) -> None:
         ControlPlaneProtocol.encode_response(expected)
     )
 
-    def fake_create_connection(address, timeout):
+    def fake_create_connection(
+        address: tuple[str, int],
+        timeout: float,
+    ) -> FakeSocket:
         assert address == ("127.0.0.1", 12345)
         assert timeout == 5.0
         return fake_socket
@@ -163,8 +173,13 @@ def test_client_executes_request(monkeypatch) -> None:
     assert decoded_request == make_request()
 
 
-def test_client_converts_connection_errors(monkeypatch) -> None:
-    def fail_connection(address, timeout):
+def test_client_converts_connection_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fail_connection(
+        address: tuple[str, int],
+        timeout: float,
+    ) -> FakeSocket:
         raise OSError("connection refused")
 
     monkeypatch.setattr(
@@ -182,7 +197,9 @@ def test_client_converts_connection_errors(monkeypatch) -> None:
         client.execute(make_request())
 
 
-def test_client_propagates_protocol_errors(monkeypatch) -> None:
+def test_client_propagates_protocol_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     fake_socket = FakeSocket(b"invalid-json\n")
 
     monkeypatch.setattr(
@@ -200,7 +217,9 @@ def test_client_propagates_protocol_errors(monkeypatch) -> None:
         client.execute(make_request())
 
 
-def test_client_rejects_empty_response(monkeypatch) -> None:
+def test_client_rejects_empty_response(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     fake_socket = FakeSocket(b"")
 
     monkeypatch.setattr(
@@ -218,7 +237,9 @@ def test_client_rejects_empty_response(monkeypatch) -> None:
         client.execute(make_request())
 
 
-def test_client_rejects_oversized_response(monkeypatch) -> None:
+def test_client_rejects_oversized_response(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     oversized = b"x" * (
         ControlPlaneTransportClient.MAX_RESPONSE_SIZE + 1
     )
@@ -239,7 +260,7 @@ def test_client_rejects_oversized_response(monkeypatch) -> None:
     with pytest.raises(ControlProtocolError):
         client.execute(make_request())
 
-def test_client_rejects_credentials_without_tls():
+def test_client_rejects_credentials_without_tls() -> None:
     import pytest
 
     from sentinel.security.credentials import SecurityCredentials
@@ -252,7 +273,7 @@ def test_client_rejects_credentials_without_tls():
         )
 
 
-def test_client_accepts_tls_context_and_credentials():
+def test_client_accepts_tls_context_and_credentials() -> None:
     import ssl
 
     from sentinel.security.credentials import SecurityCredentials
@@ -269,7 +290,7 @@ def test_client_accepts_tls_context_and_credentials():
     assert client.host == "127.0.0.1"
     assert client.port == 12345
 
-def test_client_rejects_tls_context_without_certificate_verification():
+def test_client_rejects_tls_context_without_certificate_verification() -> None:
     import ssl
 
     import pytest
@@ -286,7 +307,7 @@ def test_client_rejects_tls_context_without_certificate_verification():
         )
 
 
-def test_client_rejects_tls_context_without_hostname_verification():
+def test_client_rejects_tls_context_without_hostname_verification() -> None:
     import ssl
 
     import pytest

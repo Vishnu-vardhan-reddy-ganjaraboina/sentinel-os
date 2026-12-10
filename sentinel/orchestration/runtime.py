@@ -6,7 +6,9 @@ from __future__ import annotations
 
 from threading import RLock
 
+from sentinel.capabilities.capability import BaseCapability
 from sentinel.capabilities.manager import CapabilityManager
+from sentinel.capabilities.metadata import CapabilityMetadata
 from sentinel.kernel.service import Service
 from sentinel.knowledge.knowledge_service import KnowledgeService
 from sentinel.memory.service import MemoryService
@@ -15,8 +17,10 @@ from sentinel.orchestration.models import (
     OrchestrationResult,
 )
 from sentinel.orchestration.service import OrchestrationService
+from sentinel.security.action_policy import ActionApproval, ActionPolicy
 from sentinel.security.identity import SecurityIdentity
 from sentinel.security.manager import SecurityManager
+from sentinel.security.session import SecuritySession
 
 
 class OrchestrationRuntimeService(Service):
@@ -36,6 +40,8 @@ class OrchestrationRuntimeService(Service):
         identity: SecurityIdentity | None = None,
         memory: MemoryService | None = None,
         knowledge: KnowledgeService | None = None,
+        action_policy: ActionPolicy | None = None,
+        require_session: bool = False,
     ) -> None:
         super().__init__(
             "orchestration",
@@ -51,6 +57,8 @@ class OrchestrationRuntimeService(Service):
                 identity=identity,
                 memory=memory,
                 knowledge=knowledge,
+                action_policy=action_policy,
+                require_session=require_session,
             )
         )
 
@@ -66,6 +74,18 @@ class OrchestrationRuntimeService(Service):
     def capabilities(self) -> CapabilityManager:
         """Return the capability manager."""
         return self._orchestration.capabilities
+
+    def register_capability(self, capability: BaseCapability) -> None:
+        """Register a capability through the runtime service API."""
+        self._orchestration.register_capability(capability)
+
+    def unregister_capability(self, capability_id: str) -> None:
+        """Unregister a capability through the runtime service API."""
+        self._orchestration.unregister_capability(capability_id)
+
+    def list_capabilities(self) -> list[CapabilityMetadata]:
+        """Return detached capability metadata snapshots."""
+        return self._orchestration.list_capabilities()
 
 
     @property
@@ -86,6 +106,9 @@ class OrchestrationRuntimeService(Service):
     def execute(
         self,
         request: OrchestrationRequest,
+        *,
+        identity: SecurityIdentity | None = None,
+        session: SecuritySession | None = None,
     ) -> OrchestrationResult:
         """
         Execute an orchestration request.
@@ -94,7 +117,27 @@ class OrchestrationRuntimeService(Service):
         actual request execution remains delegated to the orchestration
         service.
         """
-        return self._orchestration.execute(request)
+        return self._orchestration.execute(request, identity=identity, session=session)
+
+    def execute_goal(
+        self,
+        request_id: str,
+        input: str,
+        context: dict[str, object] | None = None,
+        *,
+        action_approval: ActionApproval | None = None,
+        identity: SecurityIdentity | None = None,
+        session: SecuritySession | None = None,
+    ) -> OrchestrationResult:
+        """Resolve and execute a goal through the secure orchestration service."""
+        return self._orchestration.execute_goal(
+            request_id,
+            input,
+            context,
+            action_approval=action_approval,
+            identity=identity,
+            session=session,
+        )
 
     def can_execute(
         self,

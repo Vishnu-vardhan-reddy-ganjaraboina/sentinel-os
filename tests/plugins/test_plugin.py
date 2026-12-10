@@ -34,13 +34,13 @@ def test_lifecycle():
     assert plugin.state == PluginState.LOADED
 
     plugin.enable()
-    assert plugin.state == PluginState.ENABLED
+    assert plugin.state.value == PluginState.ENABLED.value
 
     plugin.disable()
-    assert plugin.state == PluginState.DISABLED
+    assert plugin.state.value == PluginState.DISABLED.value
 
     plugin.unload()
-    assert plugin.state == PluginState.UNLOADED
+    assert plugin.state.value == PluginState.UNLOADED.value
 
 
 def test_to_dict():
@@ -88,7 +88,7 @@ def test_invalid_type():
     with pytest.raises(TypeError):
         SentinelPlugin(
             "plugin",
-            plugin_type="USER",
+            plugin_type="USER",  # type: ignore[arg-type]
         )
 
 
@@ -239,7 +239,7 @@ def test_concurrent_enable_only_one_transition_succeeds() -> None:
 
     assert successes == 1
     assert failures == 19
-    assert plugin.state == PluginState.ENABLED
+    assert plugin.state.value == PluginState.ENABLED.value
 
 
 def test_concurrent_disable_only_one_transition_succeeds() -> None:
@@ -279,7 +279,7 @@ def test_concurrent_disable_only_one_transition_succeeds() -> None:
 
     assert successes == 1
     assert failures == 19
-    assert plugin.state == PluginState.DISABLED
+    assert plugin.state.value == PluginState.DISABLED.value
 
 
 def test_concurrent_unload_only_one_transition_succeeds() -> None:
@@ -318,4 +318,4 @@ def test_concurrent_unload_only_one_transition_succeeds() -> None:
 
     assert successes == 1
     assert failures == 19
-    assert plugin.state == PluginState.UNLOADED
+    assert plugin.state.value == PluginState.UNLOADED.value

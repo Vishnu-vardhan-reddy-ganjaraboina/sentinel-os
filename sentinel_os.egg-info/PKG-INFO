@@ -7,11 +7,19 @@ License-Expression: MIT
 Requires-Python: >=3.13
 Description-Content-Type: text/markdown
 License-File: LICENSE
+Requires-Dist: jsonschema<5,>=4.23
+Requires-Dist: PyYAML>=6.0
+Requires-Dist: cryptography>=45.0
+Requires-Dist: keyring<26,>=25.7
+Provides-Extra: semantic
+Requires-Dist: sentence-transformers<6,>=5; extra == "semantic"
 Provides-Extra: dev
 Requires-Dist: pytest>=9.0; extra == "dev"
 Requires-Dist: pytest-cov>=7.0; extra == "dev"
 Requires-Dist: ruff>=0.12; extra == "dev"
 Requires-Dist: mypy>=1.17; extra == "dev"
+Requires-Dist: types-jsonschema>=4.25; extra == "dev"
+Requires-Dist: types-PyYAML>=6.0; extra == "dev"
 Dynamic: license-file
 
 # Sentinel OS
@@ -94,6 +102,11 @@ The Brain remains the center of the platform while AI models act only as reasoni
 
 ---
 
+## Knowledge Embeddings
+
+Optional local multilingual semantic embeddings can be enabled using the
+[Knowledge Embeddings guide](docs/knowledge-embeddings.md).
+
 ## License
 
-To be determined.
+Sentinel OS is licensed under the [MIT License](LICENSE).

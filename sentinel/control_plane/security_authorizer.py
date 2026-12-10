@@ -4,6 +4,7 @@ from sentinel.security.constants import Permission
 from sentinel.security.credentials import SecurityCredentials
 from sentinel.security.identity import SecurityIdentity
 from sentinel.security.service import SecurityService
+from sentinel.security.session import SecuritySession
 
 from .context import ControlContext
 from .permissions import ControlPermission
@@ -30,6 +31,7 @@ class SecurityControlAuthorizer:
     _PERMISSION_MAP = {
         ControlPermission.READ: Permission.READ,
         ControlPermission.CONTROL: Permission.EXECUTE,
+        ControlPermission.APPROVE: Permission.APPROVE,
     }
 
     def __init__(self, security: SecurityService) -> None:
@@ -54,9 +56,26 @@ class SecurityControlAuthorizer:
     def authenticate_identity(
         self,
         credentials: SecurityCredentials,
+        *,
+        correlation_id: str | None = None,
     ) -> SecurityIdentity | None:
         """Authenticate credentials and return the registered identity."""
-        return self._security.authenticate_identity(credentials)
+        return self._security.authenticate_identity(
+            credentials,
+            correlation_id=correlation_id,
+        )
+
+    def authenticate_session(
+        self,
+        token: str,
+        *,
+        correlation_id: str | None = None,
+    ) -> SecuritySession | None:
+        """Resolve a non-revoked bearer session."""
+        return self._security.resolve_session(
+            token,
+            correlation_id=correlation_id,
+        )
 
     def is_allowed(
         self,
@@ -66,9 +85,12 @@ class SecurityControlAuthorizer:
         """Resolve the caller identity and check the required permission."""
         security_permission = self.map_permission(permission)
 
-        identity = self._security.get_identity(context.caller_id)
-
-        if identity is None:
+        identity = context.authenticated_identity
+        if (
+            identity is None
+            or context.caller_id != identity.id
+            or self._security.get_identity(identity.id) is not identity
+        ):
             return False
 
         return self._security.authorize(

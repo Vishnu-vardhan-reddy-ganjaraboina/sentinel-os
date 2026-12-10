@@ -192,3 +192,44 @@ def test_result_to_dict_is_isolated() -> None:
     serialized["data"]["nested"]["value"] = 99
 
     assert result.data["nested"]["value"] == 1
+def test_request_preserves_pre_grant_metadata_separately():
+    from sentinel.agent.lifecycle import PreGrantCorrelation
+
+    metadata = PreGrantCorrelation(
+        goal_id="goal-1",
+        plan_id="plan-1",
+        step_id="step-1",
+        attempt_id="attempt-1",
+        request_id="request-1",
+        capability_id="system.echo",
+    )
+
+    context = {"source": "agent"}
+
+    request = OrchestrationRequest(
+        request_id="request-1",
+        input="Execute test",
+        context=context,
+        metadata=metadata,
+    )
+
+    context["source"] = "modified"
+
+    assert request.metadata is metadata
+    assert request.context == {"source": "agent"}
+    assert request.id == metadata.request_id
+    assert request.input == "Execute test"
+    assert request.metadata.goal_id == "goal-1"
+    assert "goal_id" not in request.context
+    assert "attempt_id" not in request.context
+
+
+def test_request_rejects_invalid_pre_grant_metadata():
+    import pytest
+
+    with pytest.raises(TypeError, match="metadata must be a PreGrantCorrelation"):
+        OrchestrationRequest(
+            request_id="req.1",
+            input="hello",
+            metadata="invalid",  # type: ignore[arg-type]
+        )

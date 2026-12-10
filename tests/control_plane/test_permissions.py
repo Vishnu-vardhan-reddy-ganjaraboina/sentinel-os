@@ -12,4 +12,5 @@ def test_control_permission_order_is_stable() -> None:
     assert list(ControlPermission) == [
         ControlPermission.READ,
         ControlPermission.CONTROL,
+        ControlPermission.APPROVE,
     ]

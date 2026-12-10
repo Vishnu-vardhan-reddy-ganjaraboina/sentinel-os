@@ -5,6 +5,7 @@ from sentinel.control_plane.controller import KernelController
 from sentinel.control_plane.permissions import ControlPermission
 from sentinel.control_plane.request import ControlRequest
 from sentinel.control_plane.service import ControlPlane
+from sentinel.kernel.service_state import ServiceState
 
 
 class FakeTarget:
@@ -14,7 +15,7 @@ class FakeTarget:
     def service_names(self) -> tuple[str, ...]:
         return ("memory", "execution")
 
-    def service_state(self, name: str):
+    def service_state(self, name: str) -> ServiceState:
         raise NotImplementedError
 
     def start_service(self, name: str) -> None:
@@ -26,7 +27,7 @@ class FakeTarget:
     def restart_service(self, name: str) -> None:
         raise NotImplementedError
 
-    def health(self):
+    def health(self) -> dict[str, object]:
         return {
             "healthy": True,
             "services": {},
@@ -113,6 +114,7 @@ def test_control_plane_preserves_authorization() -> None:
     )
 
     assert result.success is False
+    assert result.error is not None
     assert "permission" in result.error.lower()
 
 
@@ -173,6 +175,7 @@ def test_control_plane_request_context_controls_authorization() -> None:
     result = control_plane.execute_request(request)
 
     assert result.success is False
+    assert result.error is not None
     assert "permission" in result.error.lower()
 
 def test_control_plane_executes_system_status() -> None:

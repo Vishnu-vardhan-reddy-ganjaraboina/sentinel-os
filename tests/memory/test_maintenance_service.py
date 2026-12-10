@@ -1,0 +1,219 @@
+from __future__ import annotations
+
+import sqlite3
+
+import pytest
+
+from sentinel.memory import (
+    BaseMemoryEntry,
+    MemoryMaintenanceAuthorizer,
+    MemoryMaintenanceOperation,
+    MemoryMaintenanceService,
+    PersistentMemoryStore,
+)
+from sentinel.security.action_policy import (
+    ActionPolicy,
+    ActionRisk,
+    ActionRule,
+    ActionType,
+    InMemoryActionAuditRecorder,
+)
+from sentinel.security.constants import Permission, Role
+from sentinel.security.credentials import SecurityCredentials
+from sentinel.security.identity import SecurityIdentity
+from sentinel.security.manager import SecurityManager
+from sentinel.storage.backends.sqlite import SQLiteBackend
+
+
+def _service(*, risk: ActionRisk = ActionRisk.LOW):
+    security = SecurityManager()
+    security.grant(Role.ADMIN, {Permission.CONFIGURE, Permission.DELETE})
+    identity = SecurityIdentity("maintenance-admin", "Maintenance Admin", {Role.ADMIN})
+    credentials = SecurityCredentials("maintenance-admin", "maintenance-secret")
+    security.register_identity(identity, credentials)
+    session = security.create_session(credentials)
+    assert session is not None
+    audit = InMemoryActionAuditRecorder()
+    rules = tuple(
+        ActionRule(
+            action_type=ActionType.WORKFLOW,
+            operation=operation.policy_operation,
+            risk=risk,
+            permission=(
+                Permission.DELETE
+                if operation is MemoryMaintenanceOperation.CLEAR_SYSTEM
+                else Permission.CONFIGURE
+            ),
+            resource_prefix="memory:",
+        )
+        for operation in MemoryMaintenanceOperation
+    )
+    policy = ActionPolicy(security, rules, audit_recorder=audit)
+    authorizer = MemoryMaintenanceAuthorizer(policy)
+    return security, identity, session, audit, MemoryMaintenanceService(authorizer)
+
+
+def _database(path):
+    backend = SQLiteBackend(path)
+    PersistentMemoryStore(backend).add(
+        BaseMemoryEntry("record-1", {"message": "maintenance-test"}, ttl=None)
+    )
+    backend.close()
+
+
+def test_backup_and_restore_are_authorized_audited_and_non_overwriting(tmp_path):
+    _security, identity, session, audit, service = _service()
+    source = tmp_path / "source.db"
+    backup = tmp_path / "backup.db"
+    restored = tmp_path / "restored.db"
+    _database(source)
+
+    assert service.backup_database(session, source, backup) == backup
+    assert service.restore_database(session, backup, restored) == restored
+
+    restored_backend = SQLiteBackend(restored)
+    assert PersistentMemoryStore(restored_backend).get("record-1").content == {
+        "message": "maintenance-test"
+    }
+    restored_backend.close()
+
+    assert [event.phase for event in audit.events if event.allowed] == [
+        "authorized",
+        "completed",
+        "authorized",
+        "completed",
+    ]
+    assert all(event.principal_id == identity.id for event in audit.events)
+    assert all(str(source) not in (event.resource or "") for event in audit.events)
+
+    with pytest.raises(FileExistsError):
+        service.backup_database(session, source, backup)
+
+
+def test_backup_failure_is_audited_without_publishing_destination(tmp_path):
+    _security, _identity, session, audit, service = _service()
+    source = tmp_path / "not-sqlite.db"
+    source.write_bytes(b"not a database")
+    destination = tmp_path / "backup.db"
+
+    with pytest.raises(sqlite3.DatabaseError):
+        service.backup_database(session, source, destination)
+
+    assert not destination.exists()
+    assert audit.events[-1].phase == "failed"
+    assert audit.events[-1].allowed is True
+
+
+def test_restore_rejects_corrupt_backup_and_preserves_destination(tmp_path):
+    _security, _identity, session, audit, service = _service()
+    backup = tmp_path / "corrupt.db"
+    destination = tmp_path / "existing.db"
+    backup.write_bytes(b"corrupt")
+    destination.write_bytes(b"preserve-me")
+
+    with pytest.raises(sqlite3.DatabaseError):
+        service.restore_database(session, backup, destination)
+
+    assert destination.read_bytes() == b"preserve-me"
+    assert audit.events[-1].phase == "failed"
+
+
+def test_restore_never_overwrites_existing_destination(tmp_path):
+    _security, _identity, session, audit, service = _service()
+    backup = tmp_path / "backup.db"
+    destination = tmp_path / "existing.db"
+    _database(backup)
+    destination.write_bytes(b"preserve-me")
+
+    with pytest.raises(FileExistsError):
+        service.restore_database(session, backup, destination)
+
+    assert destination.read_bytes() == b"preserve-me"
+    assert audit.events[-1].phase == "failed"
+
+
+def test_high_risk_restore_requires_approval_before_side_effect(tmp_path):
+    _security, _identity, session, audit, service = _service(risk=ActionRisk.HIGH)
+    backup = tmp_path / "backup.db"
+    destination = tmp_path / "restored.db"
+    _database(backup)
+
+    with pytest.raises(PermissionError, match="Explicit action approval"):
+        service.restore_database(session, backup, destination)
+
+    assert not destination.exists()
+    assert audit.events[-1].allowed is False
+
+
+def test_compaction_is_authorized_audited_and_preserves_storage(tmp_path):
+    _security, identity, session, audit, service = _service()
+    database = tmp_path / "compact.db"
+    _database(database)
+
+    service.compact_database(session, database)
+
+    check = SQLiteBackend(database)
+    assert PersistentMemoryStore(check).exists("record-1")
+    check.close()
+    assert audit.events[-2].phase == "authorized"
+    assert audit.events[-1].phase == "completed"
+    assert audit.events[-1].principal_id == identity.id
+
+
+def test_schema_migration_is_authorized_and_audited(tmp_path):
+    _security, identity, session, audit, service = _service()
+    backend = SQLiteBackend(tmp_path / "migration.db")
+    store = PersistentMemoryStore(backend)
+    store.add(BaseMemoryEntry("legacy", {"value": "preserved"}, ttl=None))
+
+    assert service.migrate_schema(session, store) == 2
+    assert store.get("legacy").content == {"value": "preserved"}
+    assert backend.get("sentinel:memory:schema_version") == "2"
+    assert audit.events[-2].phase == "authorized"
+    assert audit.events[-1].phase == "completed"
+    assert audit.events[-1].principal_id == identity.id
+    backend.close()
+
+
+def test_retention_is_authorized_audited_and_counts_removed_records(tmp_path):
+    from datetime import UTC, datetime, timedelta
+
+    from sentinel.memory import RetentionPolicy
+
+    _security, identity, session, audit, service = _service()
+    backend = SQLiteBackend(tmp_path / "retention.db")
+    store = PersistentMemoryStore(backend)
+    old = BaseMemoryEntry("old-retention", "stale", ttl=None)
+    old._created_at = datetime.now(UTC) - timedelta(days=45)
+    store.add(old)
+    store.add(BaseMemoryEntry("keep-retention", "fresh", ttl=None))
+
+    removed = service.apply_retention(
+        session,
+        store,
+        RetentionPolicy(
+            max_age=timedelta(days=30),
+            purge_archived_after=None,
+            purge_deleted_after=None,
+        ),
+    )
+
+    assert removed == 1
+    assert not store.exists("old-retention")
+    assert store.exists("keep-retention")
+    assert audit.events[-2].phase == "authorized"
+    assert audit.events[-1].phase == "completed"
+    assert audit.events[-1].principal_id == identity.id
+    backend.close()
+
+
+def test_compaction_failure_records_failed_outcome(tmp_path):
+    _security, _identity, session, audit, service = _service()
+    database = tmp_path / "invalid.db"
+    database.write_bytes(b"not a sqlite database")
+
+    with pytest.raises(sqlite3.DatabaseError):
+        service.compact_database(session, database)
+
+    assert audit.events[-1].phase == "failed"
+    assert audit.events[-1].allowed is True

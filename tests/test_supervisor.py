@@ -10,7 +10,11 @@ from sentinel.boot import BootManager
 from sentinel.control import ControlEndpointRegistry
 from sentinel.kernel.kernel import Kernel
 from sentinel.kernel.service import Service
-from sentinel.process import ProcessHost
+from sentinel.process import (
+    ProcessHost,
+    ProcessShutdownError,
+    ProcessState,
+)
 from sentinel.supervisor import (
     RestartPolicy,
     Supervisor,
@@ -721,6 +725,61 @@ def test_monitor_repr_not_required() -> None:
 
     assert "SupervisorMonitor" in type(monitor).__name__
 
+def test_supervisor_monitor_continues_after_repeated_automatic_restarts(
+    tmp_path: Path,
+) -> None:
+    process = make_process(tmp_path=tmp_path)
+    supervisor = Supervisor(
+        process,
+        policy=RestartPolicy(
+            enabled=True,
+            max_restarts=2,
+            backoff_seconds=0,
+        ),
+        monitor_interval=0.01,
+    )
+
+    try:
+        supervisor.start()
+
+        process.stop()
+
+        first_deadline = time.monotonic() + 2.0
+        while (
+            supervisor.restart_count < 1
+            and time.monotonic() < first_deadline
+        ):
+            time.sleep(0.01)
+
+        assert supervisor.restart_count == 1
+        assert supervisor.state == SupervisorState.RUNNING
+        assert process.running is True
+        assert supervisor.monitor.running is True
+
+        process.stop()
+
+        second_deadline = time.monotonic() + 2.0
+        while (
+            supervisor.restart_count < 2
+            and time.monotonic() < second_deadline
+        ):
+            time.sleep(0.01)
+
+        assert supervisor.restart_count == 2
+        assert supervisor.state == SupervisorState.RUNNING
+        assert process.running is True
+        assert supervisor.monitor.running is True
+
+    finally:
+        if supervisor.state == SupervisorState.RUNNING:
+            supervisor.stop()
+        else:
+            supervisor.monitor.stop()
+
+            if process.running:
+                process.stop()
+
+
 def test_supervisor_automatic_restart_respects_backoff(monkeypatch, tmp_path):
     process = make_process(tmp_path=tmp_path)
     policy = RestartPolicy(
@@ -1172,3 +1231,118 @@ def test_automatic_restart_rollback_failure_is_preserved(
 
         if process.running:
             process.stop()
+
+def test_failed_process_shutdown_leaves_supervisor_failed(
+    tmp_path: Path,
+) -> None:
+    process = make_process(
+        tmp_path=tmp_path,
+        fail_shutdown=True,
+    )
+    supervisor = Supervisor(
+        process,
+        policy=RestartPolicy(
+            enabled=True,
+            max_restarts=3,
+            backoff_seconds=0,
+        ),
+        monitor_interval=0.01,
+    )
+
+    try:
+        supervisor.start()
+
+        with pytest.raises(ProcessShutdownError):
+            process.stop()
+
+        deadline = time.monotonic() + 2.0
+        while (
+            supervisor.state != SupervisorState.FAILED
+            and time.monotonic() < deadline
+        ):
+            time.sleep(0.01)
+
+        assert process.state == ProcessState.FAILED
+        assert supervisor.state == SupervisorState.FAILED
+        assert supervisor.running is False
+        assert supervisor.restart_count == 0
+
+        recovery_error = supervisor.health()["last_recovery_error"]
+
+        assert recovery_error == {
+            "type": "ProcessStateError",
+            "message": "Sentinel process is in a failed state.",
+        }
+    finally:
+        supervisor.monitor.stop()
+
+def test_supervisor_stop_is_rejected_during_automatic_restart(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    process = make_process(tmp_path=tmp_path)
+    supervisor = Supervisor(
+        process,
+        policy=RestartPolicy(
+            enabled=True,
+            max_restarts=2,
+            backoff_seconds=0,
+        ),
+        monitor_interval=0.01,
+    )
+
+    recovery_entered = Event()
+    release_recovery = Event()
+
+    def wait_for_recovery() -> None:
+        recovery_entered.set()
+        if not release_recovery.wait(timeout=3.0):
+            raise TimeoutError("Test did not release automatic recovery.")
+
+    monkeypatch.setattr(
+        supervisor,
+        "_wait_for_backoff",
+        wait_for_recovery,
+    )
+
+    try:
+        supervisor.start()
+        process.stop()
+
+        assert recovery_entered.wait(timeout=2.0)
+        assert supervisor.health()["state"] == SupervisorState.RESTARTING.value
+
+        with pytest.raises(
+            SupervisorStateError,
+            match="not running",
+        ):
+            supervisor.stop()
+
+        release_recovery.set()
+
+        deadline = time.monotonic() + 3.0
+        while (
+            supervisor.state != SupervisorState.RUNNING
+            or supervisor.restart_count != 1
+        ) and time.monotonic() < deadline:
+            time.sleep(0.01)
+
+        assert supervisor.state == SupervisorState.RUNNING
+        assert supervisor.restart_count == 1
+        assert process.running is True
+        assert supervisor.monitor.running is True
+
+        supervisor.stop()
+
+        assert supervisor.health()["state"] == SupervisorState.STOPPED.value
+        assert process.running is False
+    finally:
+        release_recovery.set()
+
+        if supervisor.state == SupervisorState.RUNNING:
+            supervisor.stop()
+        else:
+            supervisor.monitor.stop()
+
+            if process.running:
+                process.stop()

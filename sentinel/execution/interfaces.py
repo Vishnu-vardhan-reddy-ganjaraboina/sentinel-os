@@ -9,6 +9,8 @@ from collections.abc import Callable
 from typing import Any
 
 from sentinel.execution.task import Task
+from sentinel.security.action_policy import ActionApproval
+from sentinel.security.identity import SecurityIdentity
 
 
 class Executor(ABC):
@@ -24,6 +26,8 @@ class Executor(ABC):
         self,
         callback: Callable[..., Any],
         *args: Any,
+        identity: SecurityIdentity | None = None,
+        approval: ActionApproval | None = None,
         **kwargs: Any,
     ) -> str:
         """
@@ -39,6 +43,9 @@ class Executor(ABC):
     def execute(
         self,
         task: Task,
+        *,
+        identity: SecurityIdentity | None = None,
+        approval: ActionApproval | None = None,
     ) -> Any:
         """
         Execute a task immediately and return its result.
@@ -48,6 +55,8 @@ class Executor(ABC):
     def cancel(
         self,
         task_id: str,
+        *,
+        identity: SecurityIdentity,
     ) -> bool:
         """
         Cancel a submitted task.
@@ -62,6 +71,8 @@ class Executor(ABC):
     def is_running(
         self,
         task_id: str,
+        *,
+        identity: SecurityIdentity,
     ) -> bool:
         """
         Return whether a task is currently running.

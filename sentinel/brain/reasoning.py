@@ -19,12 +19,21 @@ class ReasoningEvidence:
 
 
 @dataclass(frozen=True, slots=True)
+class ModelUsage:
+    provider: str
+    model: str
+    prompt_tokens: int | None = None
+    completion_tokens: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class ReasoningResult:
     answer: str
     steps: tuple[str, ...]
     assumptions: tuple[str, ...]
     evidence: tuple[ReasoningEvidence, ...]
     requires_confirmation: bool
+    usage: ModelUsage | None = None
 
 
 class ReasoningProvider(ABC):
@@ -101,6 +110,7 @@ class EvidenceGroundedReasoner:
         steps = raw.get("steps", [])
         assumptions = raw.get("assumptions", [])
         confirmation = raw.get("requires_confirmation", False)
+        usage_data = raw.get("usage")
         if not isinstance(answer, str) or not answer.strip():
             raise ValueError("reasoning provider returned an invalid answer")
         if not isinstance(steps, list) or any(
@@ -113,10 +123,34 @@ class EvidenceGroundedReasoner:
             raise ValueError("reasoning assumptions must be a list of strings")
         if not isinstance(confirmation, bool):
             raise ValueError("requires_confirmation must be a boolean")
+        usage = _validate_usage(usage_data)
         return ReasoningResult(
             answer.strip(),
             tuple(steps),
             tuple(assumptions),
             tuple(evidence),
             confirmation,
+            usage,
         )
+
+
+def _validate_usage(value: Any) -> ModelUsage | None:
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        raise ValueError("provider usage metadata must be an object")
+    provider = value.get("provider")
+    model = value.get("model")
+    if not isinstance(provider, str) or not provider:
+        raise ValueError("provider usage metadata has an invalid provider")
+    if not isinstance(model, str) or not model:
+        raise ValueError("provider usage metadata has an invalid model")
+    counts: list[int | None] = []
+    for key in ("prompt_tokens", "completion_tokens"):
+        count = value.get(key)
+        if count is not None and (
+            isinstance(count, bool) or not isinstance(count, int) or count < 0
+        ):
+            raise ValueError(f"provider usage field {key} must be non-negative")
+        counts.append(count)
+    return ModelUsage(provider, model, counts[0], counts[1])

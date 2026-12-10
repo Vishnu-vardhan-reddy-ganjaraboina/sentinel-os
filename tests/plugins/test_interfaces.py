@@ -140,14 +140,14 @@ def test_loader():
 
 def test_plugin_is_abstract():
     with pytest.raises(TypeError):
-        Plugin()
+        Plugin()  # type: ignore[abstract]
 
 
 def test_registry_is_abstract():
     with pytest.raises(TypeError):
-        PluginRegistry()
+        PluginRegistry()  # type: ignore[abstract]
 
 
 def test_loader_is_abstract():
     with pytest.raises(TypeError):
-        PluginLoader()
+        PluginLoader()  # type: ignore[abstract]

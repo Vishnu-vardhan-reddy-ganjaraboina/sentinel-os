@@ -1,6 +1,7 @@
 import sqlite3
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import cast
 
 import pytest
 
@@ -370,11 +371,11 @@ def test_concurrent_append_and_query_are_safe(
                 for index in range(event_count)
             ]
 
-            for future in append_futures:
-                future.result()
+            for append_future in append_futures:
+                append_future.result()
 
-            for future in query_futures:
-                future.result()
+            for query_future in query_futures:
+                query_future.result()
 
         assert len(store.events()) == event_count
     finally:
@@ -528,7 +529,7 @@ def test_append_rejects_non_string_audit_data_keys(
         caller_type="user",
         command="service.status",
         success=True,
-        data={1: "value"},
+        data=cast(dict[str, str], {1: "value"}),
     )
 
     with pytest.raises(TypeError):

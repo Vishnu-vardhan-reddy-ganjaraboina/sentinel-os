@@ -10,7 +10,7 @@ from sentinel.control_plane.request import ControlRequest
 from sentinel.control_plane.service import ControlPlane
 from sentinel.control_plane.transport_client import ControlPlaneTransportClient
 from sentinel.control_plane.transport_server import ControlPlaneTransportServer
-from sentinel.kernel.lifecycle import ServiceState
+from sentinel.kernel.service_state import ServiceState
 
 
 class FakeTarget:
@@ -34,7 +34,7 @@ class FakeTarget:
     def restart_service(self, name: str) -> None:
         self.restarted.append(name)
 
-    def health(self):
+    def health(self) -> dict[str, object]:
         return {
             "healthy": True,
             "services": 2,
@@ -42,18 +42,26 @@ class FakeTarget:
 
 
 class TestAuthorizer:
-    def is_allowed(self, context, permission) -> bool:
+    def is_allowed(
+        self,
+        context: ControlContext,
+        permission: ControlPermission,
+    ) -> bool:
         return permission in {
             ControlPermission.READ,
             ControlPermission.CONTROL,
         }
 
-    def require(self, context, permission) -> None:
+    def require(
+        self,
+        context: ControlContext,
+        permission: ControlPermission,
+    ) -> None:
         if not self.is_allowed(context, permission):
             raise PermissionError("permission denied")
 
 
-def create_system():
+def create_system() -> tuple[FakeTarget, ControlPlaneTransportServer]:
     target = FakeTarget()
 
     controller = KernelController(
@@ -122,7 +130,7 @@ def test_client_to_server_control_plane_round_trip() -> None:
         server.stop()
 
 
-def test_client_can_control_service_through_control_plane() -> None:
+def test_unauthenticated_client_cannot_control_service() -> None:
     target, server = create_system()
 
     server.start()
@@ -148,9 +156,9 @@ def test_client_can_control_service_through_control_plane() -> None:
 
         result = client.execute(request)
 
-        assert result.success is True
-        assert result.command == KernelCommand.SERVICE_START.value
-        assert target.started == ["alpha"]
+        assert result.success is False
+        assert "Authentication is required" in (result.error or "")
+        assert target.started == []
 
     finally:
         server.stop()

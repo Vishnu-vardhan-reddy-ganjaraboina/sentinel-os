@@ -6,7 +6,7 @@ from collections.abc import Callable, Generator
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from threading import Event, Thread
+from threading import Barrier, Event, Thread
 
 import pytest
 
@@ -166,6 +166,99 @@ def _spec(*, steps: tuple[WorkflowStep, ...] | None = None) -> WorkflowSpec:
         "1",
         steps or (WorkflowStep("first", "secure-effect", input_snapshot),),
     )
+
+
+def test_workflow_definition_binding_is_atomic_across_runtime_instances(
+    secure_runtime: SecureRuntimeFixture,
+) -> None:
+    application = secure_runtime.application
+    policy = application.action_policy
+    resolver = application.identity_resolver
+    assert policy is not None
+    assert resolver is not None
+
+    execution = application.runtime.execution
+    first_service = application.workflows
+    second_service = SecureWorkflowRuntimeService(
+        execution,
+        secure_runtime.security,
+        policy,
+        resolver.resolve,
+        secure_runtime.database,
+    )
+
+    first_spec = _spec()
+    second_spec = _spec(
+        steps=(
+            WorkflowStep(
+                "alternate",
+                "secure-effect",
+                TaskInput(
+                    b'{"args":["effect"],"kwargs":{},"metadata":{}}'
+                ),
+            ),
+        )
+    )
+    assert first_spec.fingerprint != second_spec.fingerprint
+
+    barrier = Barrier(2)
+
+    def bind(
+        item: tuple[SecureWorkflowRuntimeService, WorkflowSpec],
+    ) -> bool:
+        service, spec = item
+        barrier.wait(timeout=5)
+        try:
+            service._persist_spec_if_compatible(secure_runtime.owner, spec)
+        except ValueError:
+            return False
+        return True
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        results = list(
+            executor.map(
+                bind,
+                (
+                    (first_service, first_spec),
+                    (second_service, second_spec),
+                ),
+            )
+        )
+
+    assert sum(results) == 1
+
+    with sqlite3.connect(secure_runtime.database) as connection:
+        row = connection.execute(
+            "SELECT owner_id, fingerprint FROM secure_workflows "
+            "WHERE workflow_id=? AND version=?",
+            (first_spec.workflow_id, first_spec.version),
+        ).fetchone()
+
+    assert row is not None
+    assert row[0] == secure_runtime.owner.id
+    assert row[1] in {
+        first_spec.fingerprint,
+        second_spec.fingerprint,
+    }
+
+    winner_index = results.index(True)
+    loser_index = 1 - winner_index
+    services = (first_service, second_service)
+    specs = (first_spec, second_spec)
+
+    services[winner_index].register(
+        secure_runtime.session.token,
+        specs[winner_index],
+    )
+
+    with pytest.raises(ValueError):
+        services[loser_index].register(
+            secure_runtime.session.token,
+            specs[loser_index],
+        )
+
+    key = (first_spec.workflow_id, first_spec.version)
+    assert key not in services[loser_index]._specs
 
 
 def test_secure_workflow_rejects_callback_payloads_and_scopes_state(
@@ -623,3 +716,66 @@ def test_scheduler_waits_for_current_occurrence_approval(
         )
     assert completed[0].status == WorkflowRunStatus.COMPLETED.value
     assert secure_runtime.calls == ["effect"]
+
+def test_workflow_registration_recovers_after_audit_failure(
+    secure_runtime: SecureRuntimeFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = secure_runtime.application.workflows
+    spec = _spec()
+    key = (spec.workflow_id, spec.version)
+
+    original_record = secure_runtime.audit.record
+
+    def fail_lifecycle_audit(event: object) -> None:
+        if getattr(event, "operation", None) == "workflow.registered":
+            raise RuntimeError("simulated lifecycle audit failure")
+        original_record(event)
+
+    monkeypatch.setattr(
+        secure_runtime.audit,
+        "record",
+        fail_lifecycle_audit,
+    )
+
+    with pytest.raises(RuntimeError, match="simulated lifecycle audit failure"):
+        service.register(secure_runtime.session.token, spec)
+
+    assert key not in service._specs
+
+    with sqlite3.connect(secure_runtime.database) as connection:
+        persisted = connection.execute(
+            "SELECT owner_id, fingerprint FROM secure_workflows "
+            "WHERE workflow_id=? AND version=?",
+            key,
+        ).fetchone()
+        history_count = connection.execute(
+            "SELECT COUNT(*) FROM workflow_history "
+            "WHERE owner_id=? AND operation=? AND resource=?",
+            (
+                secure_runtime.owner.id,
+                "workflow.registered",
+                f"workflow:{spec.workflow_id}@{spec.version}",
+            ),
+        ).fetchone()[0]
+
+    assert persisted == (secure_runtime.owner.id, spec.fingerprint)
+    assert history_count == 0
+
+    monkeypatch.setattr(secure_runtime.audit, "record", original_record)
+
+    assert service.register(secure_runtime.session.token, spec) == spec.fingerprint
+    assert service._specs[key] == (secure_runtime.owner.id, spec)
+
+    with sqlite3.connect(secure_runtime.database) as connection:
+        history_count = connection.execute(
+            "SELECT COUNT(*) FROM workflow_history "
+            "WHERE owner_id=? AND operation=? AND resource=?",
+            (
+                secure_runtime.owner.id,
+                "workflow.registered",
+                f"workflow:{spec.workflow_id}@{spec.version}",
+            ),
+        ).fetchone()[0]
+
+    assert history_count == 1

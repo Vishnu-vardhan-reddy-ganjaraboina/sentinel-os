@@ -266,18 +266,13 @@ class SecureWorkflowRuntimeService(Service):
                 existing = self._specs.get(key)
                 if existing is not None and existing != (owner, spec):
                     raise ValueError("workflow ID and version are already bound.")
-                persisted = self._persisted_spec_owner(*key)
-                if persisted is not None and persisted != (owner, spec.fingerprint):
-                    raise ValueError(
-                        "workflow does not match its persisted definition."
-                    )
+                self._persist_spec_if_compatible(identity, spec)
                 self._record_event(
                     identity,
                     "workflow.registered",
                     f"workflow:{spec.workflow_id}@{spec.version}",
                     spec.fingerprint,
                 )
-                self._save_spec(identity, spec)
                 self._specs[key] = (owner, spec)
 
         self._policy_required().authorize_and_admit(
@@ -830,27 +825,54 @@ class SecureWorkflowRuntimeService(Service):
             raise RuntimeError("durable workflow storage is not configured.")
         return sqlite3.connect(self._database, timeout=10)
 
-    def _persisted_spec_owner(
-        self, workflow_id: str, version: str
-    ) -> tuple[str, str] | None:
+    def _persist_spec_if_compatible(
+        self, identity: SecurityIdentity, spec: WorkflowSpec
+    ) -> None:
+        """Atomically bind an immutable workflow definition in durable storage."""
         if self._database is None:
             raise RuntimeError("durable workflow storage is not configured.")
-        with self._connect() as connection:
+
+        connection = self._connect()
+        try:
+            connection.execute("BEGIN IMMEDIATE")
             row = connection.execute(
                 "SELECT owner_id, fingerprint FROM secure_workflows "
                 "WHERE workflow_id=? AND version=?",
-                (workflow_id, version),
+                (spec.workflow_id, spec.version),
             ).fetchone()
-        return None if row is None else (str(row[0]), str(row[1]))
 
-    def _save_spec(self, identity: SecurityIdentity, spec: WorkflowSpec) -> None:
-        with self._connect() as connection:
-            connection.execute(
-                "INSERT INTO secure_workflows VALUES (?, ?, ?, ?, ?) "
-                "ON CONFLICT(workflow_id, version) "
-                "DO UPDATE SET updated_at=excluded.updated_at",
-                (spec.workflow_id, spec.version, identity.id, spec.fingerprint, _now()),
-            )
+            expected = (identity.id, spec.fingerprint)
+
+            if row is None:
+                connection.execute(
+                    "INSERT INTO secure_workflows "
+                    "(workflow_id, version, owner_id, fingerprint, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    (
+                        spec.workflow_id,
+                        spec.version,
+                        identity.id,
+                        spec.fingerprint,
+                        _now(),
+                    ),
+                )
+            elif (str(row[0]), str(row[1])) != expected:
+                raise ValueError(
+                    "workflow does not match its persisted definition."
+                )
+            else:
+                connection.execute(
+                    "UPDATE secure_workflows SET updated_at=? "
+                    "WHERE workflow_id=? AND version=?",
+                    (_now(), spec.workflow_id, spec.version),
+                )
+
+            connection.commit()
+        except BaseException:
+            connection.rollback()
+            raise
+        finally:
+            connection.close()
 
     def _save_run(self, run: WorkflowRun) -> None:
         with self._connect() as connection:

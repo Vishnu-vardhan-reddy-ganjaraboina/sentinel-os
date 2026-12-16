@@ -4,7 +4,9 @@ Production SQLite storage backend for Sentinel OS.
 
 from __future__ import annotations
 
+import os
 import sqlite3
+import stat
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -39,6 +41,7 @@ class SQLiteBackend(StorageBackend):
     ) -> None:
         self._database = Path(database).expanduser().resolve()
         self._connection: sqlite3.Connection | None = None
+        self._connection_identity: tuple[int, int] | None = None
 
         with _DATABASE_LOCKS_GUARD:
             self._lock = _DATABASE_LOCKS.setdefault(
@@ -56,6 +59,39 @@ class SQLiteBackend(StorageBackend):
 
         self.connect()
 
+    def _precreate_database_file(self) -> tuple[int, int]:
+        """Open the resolved target without following a final-component symlink."""
+        nofollow = getattr(os, "O_NOFOLLOW", 0)
+        try:
+            created = False
+            try:
+                descriptor = os.open(
+                    self._database,
+                    os.O_CREAT | os.O_EXCL | os.O_RDWR | nofollow,
+                    0o600,
+                )
+                created = True
+            except FileExistsError:
+                descriptor = os.open(self._database, os.O_RDONLY | nofollow)
+            try:
+                if created:
+                    os.fsync(descriptor)
+
+                file_stat = os.fstat(descriptor)
+                if not stat.S_ISREG(file_stat.st_mode):
+                    raise StorageConnectionError(
+                        "SQLite database target must be a regular file."
+                    )
+                return file_stat.st_dev, file_stat.st_ino
+            finally:
+                os.close(descriptor)
+        except StorageConnectionError:
+            raise
+        except OSError as exc:
+            raise StorageConnectionError(
+                "SQLite database file could not be opened safely."
+            ) from exc
+
     def connect(self) -> None:
         """
         Establish the SQLite connection and initialize the schema.
@@ -65,8 +101,8 @@ class SQLiteBackend(StorageBackend):
                 return
 
             connection: sqlite3.Connection | None = None
-
             try:
+                identity_before = self._precreate_database_file()
                 connection = sqlite3.connect(
                     self._database,
                     check_same_thread=False,
@@ -86,10 +122,16 @@ class SQLiteBackend(StorageBackend):
                 )
 
                 connection.commit()
+                identity_after = self._filesystem_identity()
+                if identity_before is not None and identity_after != identity_before:
+                    raise StorageConnectionError(
+                        'SQLite database path changed while connecting.'
+                    )
                 self._connection = connection
+                self._connection_identity = identity_after
                 self._transaction_depth = 0
 
-            except sqlite3.Error as exc:
+            except (sqlite3.Error, StorageConnectionError) as exc:
                 if connection is not None:
                     try:
                         connection.close()
@@ -121,6 +163,7 @@ class SQLiteBackend(StorageBackend):
                 ) from exc
             finally:
                 self._connection = None
+                self._connection_identity = None
 
     def close(self) -> None:
         """
@@ -308,6 +351,36 @@ class SQLiteBackend(StorageBackend):
                     f"Failed to list storage keys: {exc}"
                 ) from exc
 
+    def _filesystem_identity(self) -> tuple[int, int] | None:
+        'Return the current database file identity, if it exists.'
+        try:
+            stat = self._database.stat()
+        except FileNotFoundError:
+            return None
+        return stat.st_dev, stat.st_ino
+
+    def maintenance_identity(self) -> str:
+        'Return the identity of the currently connected database target.'
+        with self._lock:
+            self._ensure_connected()
+            current = self._filesystem_identity()
+            if (
+                current is None
+                or self._connection_identity is None
+                or current != self._connection_identity
+            ):
+                raise StorageConnectionError(
+                    'SQLite database path no longer identifies the connected target.'
+                )
+            return f"{self._database}\\0{current[0]}\\0{current[1]}"
+
+    @contextmanager
+    def maintenance_guard(self) -> Iterator[str]:
+        'Hold the backend RLock while validating and using the database target.'
+        with self._lock:
+            identity = self.maintenance_identity()
+            yield identity
+
     @contextmanager
     def atomic(self) -> Iterator[None]:
         """Execute operations in a shared, nested SQLite transaction."""
@@ -317,7 +390,7 @@ class SQLiteBackend(StorageBackend):
 
             if outermost:
                 try:
-                    connection.execute("BEGIN")
+                    connection.execute("BEGIN IMMEDIATE")
                 except sqlite3.Error as exc:
                     raise StorageWriteError(
                         f"Failed to begin transaction: {exc}"

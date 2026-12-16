@@ -329,3 +329,54 @@ def test_len_returns_number_of_stored_values(
     assert len(backend) == 1
 
     backend.disconnect()
+
+
+def test_new_database_file_is_precreated_with_stable_identity(tmp_path: Path) -> None:
+    database = tmp_path / "new-database.sqlite3"
+    backend = SQLiteBackend(database)
+    try:
+        assert database.is_file()
+        assert backend.maintenance_identity().startswith(str(database.resolve()))
+    finally:
+        backend.close()
+
+
+def test_connect_closes_connection_when_database_identity_changes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sqlite3
+
+    real_connect = sqlite3.connect
+    opened_connections: list[sqlite3.Connection] = []
+
+    def tracked_connect(*args, **kwargs):
+        connection = real_connect(*args, **kwargs)
+        opened_connections.append(connection)
+        return connection
+
+    monkeypatch.setattr(
+        "sentinel.storage.backends.sqlite.sqlite3.connect",
+        tracked_connect,
+    )
+    monkeypatch.setattr(
+        SQLiteBackend,
+        "_precreate_database_file",
+        lambda self: (1, 1),
+    )
+    monkeypatch.setattr(
+        SQLiteBackend,
+        "_filesystem_identity",
+        lambda self: (1, 2),
+    )
+
+    with pytest.raises(
+        StorageConnectionError,
+        match="path changed while connecting",
+    ):
+        SQLiteBackend(tmp_path / "identity-change.sqlite3")
+
+    assert len(opened_connections) == 1
+
+    with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+        opened_connections[0].execute("SELECT 1")

@@ -281,3 +281,116 @@ def test_authentication_derivation_runs_outside_credential_lock(
 
     assert not thread.is_alive()
     assert result == [True]
+
+
+def test_authentication_derivations_respect_concurrency_limit(
+    monkeypatch,
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import BoundedSemaphore, Event, Lock
+
+    authenticator = SecurityAuthenticator()
+    authenticator.register(SecurityCredentials("admin", "password123"))
+    authenticator._authentication_slots = BoundedSemaphore(2)
+
+    original_derive = SecurityAuthenticator._derive
+    both_started = Event()
+    release_derivations = Event()
+    state_lock = Lock()
+    active = 0
+    maximum_active = 0
+
+    def blocked_derive(secret, salt):
+        nonlocal active, maximum_active
+
+        with state_lock:
+            active += 1
+            maximum_active = max(maximum_active, active)
+            if active == 2:
+                both_started.set()
+
+        try:
+            assert release_derivations.wait(timeout=10)
+            return original_derive(secret, salt)
+        finally:
+            with state_lock:
+                active -= 1
+
+    monkeypatch.setattr(
+        SecurityAuthenticator,
+        "_derive",
+        staticmethod(blocked_derive),
+    )
+
+    credentials = SecurityCredentials("admin", "password123")
+
+    with ThreadPoolExecutor(max_workers=3) as executor:
+        first = executor.submit(authenticator.authenticate, credentials)
+        second = executor.submit(authenticator.authenticate, credentials)
+
+        try:
+            assert both_started.wait(timeout=10)
+
+            third = executor.submit(
+                authenticator.authenticate,
+                credentials,
+            )
+            assert third.result(timeout=2) is False
+        finally:
+            release_derivations.set()
+
+        assert first.result(timeout=10) is True
+        assert second.result(timeout=10) is True
+
+    assert maximum_active == 2
+
+
+def test_saturated_authentication_rejects_known_and_unknown_users(
+    monkeypatch,
+) -> None:
+    from threading import BoundedSemaphore
+
+    authenticator = SecurityAuthenticator()
+    authenticator.register(SecurityCredentials("admin", "password123"))
+    authenticator._authentication_slots = BoundedSemaphore(1)
+
+    calls = []
+
+    def unexpected_derive(secret, salt):
+        calls.append((secret, salt))
+        raise AssertionError("Derivation must not run when capacity is full.")
+
+    monkeypatch.setattr(
+        SecurityAuthenticator,
+        "_derive",
+        staticmethod(unexpected_derive),
+    )
+
+    assert authenticator._authentication_slots.acquire(blocking=False)
+
+    try:
+        assert authenticator.authenticate(
+            SecurityCredentials("admin", "password123")
+        ) is False
+
+        assert authenticator.authenticate(
+            SecurityCredentials("unknown", "password123")
+        ) is False
+
+        assert calls == []
+    finally:
+        authenticator._authentication_slots.release()
+
+
+def test_registration_is_not_limited_by_authentication_capacity() -> None:
+    authenticator = SecurityAuthenticator()
+
+    assert authenticator._authentication_slots.acquire(blocking=False)
+
+    try:
+        authenticator.register(
+            SecurityCredentials("new-user", "new-password")
+        )
+        assert authenticator.exists("new-user") is True
+    finally:
+        authenticator._authentication_slots.release()

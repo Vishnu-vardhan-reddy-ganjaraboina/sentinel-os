@@ -51,6 +51,8 @@ class SQLiteBackend(StorageBackend):
 
         self._serializer = JsonSerializer()
         self._transaction_depth = 0
+        self._transaction_rollback_error: sqlite3.Error | None = None
+        self._connection_poisoned = False
 
         self._database.parent.mkdir(
             parents=True,
@@ -130,6 +132,8 @@ class SQLiteBackend(StorageBackend):
                 self._connection = connection
                 self._connection_identity = identity_after
                 self._transaction_depth = 0
+                self._transaction_rollback_error = None
+                self._connection_poisoned = False
 
             except (sqlite3.Error, StorageConnectionError) as exc:
                 if connection is not None:
@@ -164,6 +168,8 @@ class SQLiteBackend(StorageBackend):
             finally:
                 self._connection = None
                 self._connection_identity = None
+                self._transaction_rollback_error = None
+                self._connection_poisoned = False
 
     def close(self) -> None:
         """
@@ -239,6 +245,7 @@ class SQLiteBackend(StorageBackend):
 
         with self._lock:
             connection = self._ensure_connected()
+            self._ensure_transaction_usable()
 
             try:
                 connection.execute(
@@ -275,6 +282,7 @@ class SQLiteBackend(StorageBackend):
 
         with self._lock:
             connection = self._ensure_connected()
+            self._ensure_transaction_usable()
 
             try:
                 cursor = connection.execute(
@@ -290,9 +298,9 @@ class SQLiteBackend(StorageBackend):
                 if self._transaction_depth == 0:
                     connection.commit()
 
-            except StorageKeyNotFoundError:
+            except StorageKeyNotFoundError as exc:
                 if self._transaction_depth == 0:
-                    connection.rollback()
+                    self._rollback_safely(connection, exc)
                 raise
 
             except sqlite3.Error as exc:
@@ -312,6 +320,7 @@ class SQLiteBackend(StorageBackend):
         """
         with self._lock:
             connection = self._ensure_connected()
+            self._ensure_transaction_usable()
 
             try:
                 connection.execute("DELETE FROM storage")
@@ -387,13 +396,26 @@ class SQLiteBackend(StorageBackend):
         with self._lock:
             connection = self._ensure_connected()
             outermost = self._transaction_depth == 0
+            savepoint = f"sentinel_atomic_{self._transaction_depth}"
 
             if outermost:
+                self._transaction_rollback_error = None
+
                 try:
                     connection.execute("BEGIN IMMEDIATE")
                 except sqlite3.Error as exc:
                     raise StorageWriteError(
                         f"Failed to begin transaction: {exc}"
+                    ) from exc
+            else:
+                self._ensure_transaction_usable()
+
+                try:
+                    connection.execute(f"SAVEPOINT {savepoint}")
+                except sqlite3.Error as exc:
+                    self._mark_transaction_rollback_only(exc)
+                    raise StorageWriteError(
+                        f"Failed to begin nested transaction: {exc}"
                     ) from exc
 
             self._transaction_depth += 1
@@ -404,20 +426,89 @@ class SQLiteBackend(StorageBackend):
                 self._transaction_depth -= 1
 
                 if outermost:
-                    self._rollback_safely(connection, exc)
+                    try:
+                        connection.rollback()
+                    except sqlite3.Error as rollback_error:
+                        self._connection_poisoned = True
+                        exc.add_note(
+                            f"SQLite transaction rollback failed: "
+                            f"{rollback_error}"
+                        )
+                    finally:
+                        self._transaction_rollback_error = None
+                else:
+                    try:
+                        connection.execute(
+                            f"ROLLBACK TO SAVEPOINT {savepoint}"
+                        )
+                    except sqlite3.Error as rollback_error:
+                        self._mark_transaction_rollback_only(
+                            rollback_error
+                        )
+                        exc.add_note(
+                            f"SQLite nested transaction rollback failed: "
+                            f"{rollback_error}"
+                        )
+
+                    try:
+                        connection.execute(
+                            f"RELEASE SAVEPOINT {savepoint}"
+                        )
+                    except sqlite3.Error as release_error:
+                        self._mark_transaction_rollback_only(
+                            release_error
+                        )
+                        exc.add_note(
+                            f"SQLite nested savepoint release failed: "
+                            f"{release_error}"
+                        )
 
                 raise
             else:
                 self._transaction_depth -= 1
 
                 if outermost:
+                    transaction_error = self._transaction_rollback_error
+                    self._transaction_rollback_error = None
+
+                    if transaction_error is not None:
+                        try:
+                            connection.rollback()
+                        except sqlite3.Error as exc:
+                            self._connection_poisoned = True
+                            raise StorageWriteError(
+                                "Transaction was rollback-only and "
+                                f"the outer rollback failed: {exc}"
+                            ) from exc
+
+                        raise StorageWriteError(
+                            "Transaction was rolled back because a "
+                            "nested savepoint operation failed."
+                        ) from transaction_error
+
                     try:
                         connection.commit()
                     except sqlite3.Error as exc:
-                        # A rollback failure must remain visible to the caller.
-                        connection.rollback()
+                        # Preserve the rollback error if rollback also fails.
+                        try:
+                            connection.rollback()
+                        except sqlite3.Error:
+                            self._connection_poisoned = True
+                            raise
+
                         raise StorageWriteError(
                             f"Failed to commit transaction: {exc}"
+                        ) from exc
+                else:
+                    try:
+                        connection.execute(
+                            f"RELEASE SAVEPOINT {savepoint}"
+                        )
+                    except sqlite3.Error as exc:
+                        self._mark_transaction_rollback_only(exc)
+                        raise StorageWriteError(
+                            "Failed to release nested transaction "
+                            f"savepoint: {exc}"
                         ) from exc
 
     def save(
@@ -455,8 +546,8 @@ class SQLiteBackend(StorageBackend):
                     f"Failed to count storage values: {exc}"
                 ) from exc
 
-    @staticmethod
     def _rollback_safely(
+        self,
         connection: sqlite3.Connection,
         original_error: BaseException,
     ) -> None:
@@ -464,9 +555,26 @@ class SQLiteBackend(StorageBackend):
         try:
             connection.rollback()
         except sqlite3.Error as rollback_error:
+            self._connection_poisoned = True
             original_error.add_note(
                 f"SQLite rollback failed: {rollback_error}"
             )
+
+    def _mark_transaction_rollback_only(
+        self,
+        error: sqlite3.Error,
+    ) -> None:
+        """Prevent an outer transaction from committing after savepoint failure."""
+        if self._transaction_rollback_error is None:
+            self._transaction_rollback_error = error
+
+    def _ensure_transaction_usable(self) -> None:
+        """Reject writes while the current transaction is rollback-only."""
+        if self._transaction_rollback_error is not None:
+            raise StorageWriteError(
+                "Transaction is rollback-only because a nested "
+                "savepoint operation failed."
+            ) from self._transaction_rollback_error
 
     def _ensure_connected(self) -> sqlite3.Connection:
         """
@@ -475,6 +583,12 @@ class SQLiteBackend(StorageBackend):
         if self._connection is None:
             raise StorageConnectionError(
                 "SQLite backend is not connected."
+            )
+
+        if self._connection_poisoned:
+            raise StorageConnectionError(
+                "SQLite connection is unusable after a failed rollback. "
+                "Close and reconnect the backend before using it."
             )
 
         return self._connection

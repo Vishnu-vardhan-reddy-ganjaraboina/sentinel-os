@@ -17,6 +17,7 @@ from sentinel.boot.exceptions import (
 from sentinel.boot.profile import BootProfile
 from sentinel.boot.result import BootResult
 from sentinel.boot.system_factory import SystemFactory
+from sentinel.security.action_policy import ActionPolicy, ApprovalVerifier
 from sentinel.security.service import SecurityService
 from sentinel.system import System
 
@@ -82,6 +83,8 @@ class BootManager:
         profile: BootProfile | None = None,
         *,
         security_service: SecurityService | None = None,
+        action_policy: ActionPolicy | None = None,
+        approval_verifier: ApprovalVerifier | None = None,
     ) -> BootManager:
         """
         Compose a System from boot configuration and return a BootManager.
@@ -105,6 +108,8 @@ class BootManager:
         factory = SystemFactory(
             configuration,
             security_service=security_service,
+            action_policy=action_policy,
+            approval_verifier=approval_verifier,
         )
         system = factory.create()
 

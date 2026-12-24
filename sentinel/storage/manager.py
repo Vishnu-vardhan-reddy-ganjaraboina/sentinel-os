@@ -4,6 +4,7 @@ Storage manager for Sentinel OS.
 
 from __future__ import annotations
 
+from contextlib import AbstractContextManager
 from typing import Any
 
 from sentinel.storage.interfaces import StorageBackend
@@ -43,3 +44,14 @@ class StorageManager:
     def exists(self, key: str) -> bool:
         """Return whether a key exists."""
         return self._backend.exists(key)
+    def keys(self) -> list[str]:
+        """Return all keys from the configured backend."""
+        return self._backend.keys()
+
+    def atomic(self) -> AbstractContextManager[None]:
+        """Return the backend's atomic transaction context.
+
+        Raises NotImplementedError when the backend does not support
+        atomic multi-operation transactions.
+        """
+        return self._backend.atomic()

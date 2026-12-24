@@ -8,6 +8,7 @@ from sentinel.voice.interfaces import (
     SpeechSynthesizer,
 )
 from sentinel.voice.providers import Pyttsx3Output, Pyttsx3Synthesizer, VoskRecognizer
+from sentinel.voice.router import VoiceRouter
 
 __all__ = [
     "SpeechOutput",
@@ -17,6 +18,7 @@ __all__ = [
     "VoskRecognizer",
     "Pyttsx3Synthesizer",
     "Pyttsx3Output",
+    "VoiceRouter",
     "normalize_transcript",
     "to_speech_text",
 ]

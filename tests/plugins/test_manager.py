@@ -10,6 +10,7 @@ from sentinel.plugins.exceptions import (
     PluginRegistrationError,
     PluginUnloadError,
 )
+from sentinel.plugins.interfaces import Plugin
 from sentinel.plugins.loader import SentinelPluginLoader
 from sentinel.plugins.manager import PluginManager
 from sentinel.plugins.plugin import SentinelPlugin
@@ -55,13 +56,13 @@ def test_lifecycle():
     assert plugin.state == PluginState.LOADED
 
     manager.enable("sample")
-    assert plugin.state == PluginState.ENABLED
+    assert plugin.state.value == PluginState.ENABLED.value
 
     manager.disable("sample")
-    assert plugin.state == PluginState.DISABLED
+    assert plugin.state.value == PluginState.DISABLED.value
 
     manager.unload("sample")
-    assert plugin.state == PluginState.UNLOADED
+    assert plugin.state.value == PluginState.UNLOADED.value
 
 
 def test_plugins():
@@ -124,7 +125,7 @@ def test_clear_unloads_loaded_plugin() -> None:
 
     manager.clear()
 
-    assert plugin.state == PluginState.UNLOADED
+    assert plugin.state.value == PluginState.UNLOADED.value
     assert len(manager) == 0
 
 
@@ -138,7 +139,7 @@ def test_clear_disables_and_unloads_enabled_plugin() -> None:
 
     manager.clear()
 
-    assert plugin.state == PluginState.UNLOADED
+    assert plugin.state.value == PluginState.UNLOADED.value
     assert len(manager) == 0
 
 
@@ -184,7 +185,7 @@ def test_clear_removes_successfully_cleaned_plugins() -> None:
 
     manager.clear()
 
-    assert plugin.state == PluginState.UNLOADED
+    assert plugin.state.value == PluginState.UNLOADED.value
     assert len(manager) == 0
 
 
@@ -199,7 +200,7 @@ def test_clear_unloads_disabled_plugin() -> None:
 
     manager.clear()
 
-    assert plugin.state == PluginState.UNLOADED
+    assert plugin.state.value == PluginState.UNLOADED.value
     assert len(manager) == 0
 
 
@@ -225,7 +226,7 @@ def test_clear_removes_already_unloaded_plugin() -> None:
 
     manager.clear()
 
-    assert plugin.state == PluginState.UNLOADED
+    assert plugin.state.value == PluginState.UNLOADED.value
     assert len(manager) == 0
 
 
@@ -288,7 +289,7 @@ class BlockingLoader(SentinelPluginLoader):
         self.load_started = threading.Event()
         self.allow_load = threading.Event()
 
-    def load(self, plugin: SentinelPlugin) -> None:
+    def load(self, plugin: Plugin) -> None:
         self.load_started.set()
 
         if not self.allow_load.wait(timeout=5):

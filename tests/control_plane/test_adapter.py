@@ -12,8 +12,7 @@ class StubService(Service):
         name: str,
         dependencies: tuple[str, ...] = (),
     ) -> None:
-        self._name = name
-        self._dependencies = dependencies
+        super().__init__(name, dependencies)
         self.initialized = False
 
     @property

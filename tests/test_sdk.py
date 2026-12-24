@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from sentinel import Application
 from sentinel.knowledge.document import Document
+from sentinel.memory import MemoryAccessMode
 from sentinel.orchestration.models import OrchestrationRequest
 
 
@@ -25,7 +26,7 @@ def test_sdk_application_lifecycle() -> None:
 
 
 def test_sdk_memory_workflow() -> None:
-    with Application() as application:
+    with Application(memory_access_mode=MemoryAccessMode.LOCAL_ONLY) as application:
         entry = application.memory.create(
             "sdk-memory",
             "Sentinel SDK test memory",

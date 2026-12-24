@@ -1,5 +1,7 @@
 from datetime import timedelta
 
+import pytest
+
 from sentinel.memory.constants import MemoryType
 from sentinel.memory.manager import MemoryManager
 from sentinel.memory.service import MemoryService
@@ -137,3 +139,101 @@ def test_len() -> None:
     service.create("memory.1", "hello")
 
     assert len(service) == 1
+
+
+def test_session_scoped_memory_isolated_between_users():
+    from sentinel.memory.exceptions import MemoryNotFoundError
+    from sentinel.security.constants import Role
+    from sentinel.security.credentials import SecurityCredentials
+    from sentinel.security.identity import SecurityIdentity
+    from sentinel.security.service import SecurityService
+
+    security = SecurityService()
+    credentials_a = SecurityCredentials("user-a", "user-a-secret")
+    credentials_b = SecurityCredentials("user-b", "user-b-secret")
+    security.register_identity(
+        SecurityIdentity("user-a", "User A", {Role.USER}), credentials_a
+    )
+    security.register_identity(
+        SecurityIdentity("user-b", "User B", {Role.USER}), credentials_b
+    )
+    session_a = security.create_session(credentials_a)
+    session_b = security.create_session(credentials_b)
+    assert session_a is not None and session_b is not None
+    service = MemoryService.with_security_manager(security)
+
+    service.create_for_session(session_a, "same-id", "private A")
+    service.create_for_session(session_b, "same-id", "private B")
+
+    assert service.get_for_session(session_a, "same-id").content == "private A"
+    assert service.get_for_session(session_b, "same-id").content == "private B"
+    assert [
+        entry.content
+        for entry in service.search_for_session(session_a, "private")
+    ] == ["private A"]
+    assert len(service.list_for_session(session_b)) == 1
+
+    service.remove_for_session(session_a, "same-id")
+    with pytest.raises(MemoryNotFoundError):
+        service.get_for_session(session_a, "same-id")
+    assert service.get_for_session(session_b, "same-id").content == "private B"
+
+
+def test_session_scoped_memory_rejects_revoked_session():
+    from sentinel.security.constants import Role
+    from sentinel.security.credentials import SecurityCredentials
+    from sentinel.security.identity import SecurityIdentity
+    from sentinel.security.service import SecurityService
+
+    security = SecurityService()
+    identity = SecurityIdentity("revoked-user", "Revoked", {Role.USER})
+    credentials = SecurityCredentials("revoked-user", "revoked-secret")
+    security.register_identity(identity, credentials)
+    session = security.create_session(credentials)
+    assert session is not None
+    service = MemoryService.with_security_manager(security)
+    service.create_for_session(session, "private", "secret")
+    security.revoke_session(session.token)
+
+    with pytest.raises(PermissionError, match="invalid or revoked"):
+        service.get_for_session(session, "private")
+
+
+def test_session_bound_service_does_not_expose_raw_manager():
+    from sentinel.security.constants import Role
+    from sentinel.security.credentials import SecurityCredentials
+    from sentinel.security.identity import SecurityIdentity
+    from sentinel.security.service import SecurityService
+
+    security = SecurityService()
+    credentials = SecurityCredentials("private-manager-user", "secret")
+    security.register_identity(
+        SecurityIdentity("private-manager-user", "Private Manager", {Role.USER}),
+        credentials,
+    )
+    service = MemoryService.with_security_manager(security)
+    with pytest.raises(PermissionError, match="raw memory manager"):
+        _ = service.manager
+
+
+def test_secure_mode_rejects_unscoped_system_memory_operations() -> None:
+    from sentinel.memory.access import MemoryAccessMode
+
+    service = MemoryService(access_mode=MemoryAccessMode.SECURE)
+
+    with pytest.raises(PermissionError, match="Unscoped system-memory"):
+        service.create("system-note", "not available")
+    with pytest.raises(PermissionError, match="Unscoped system-memory"):
+        service.list()
+    with pytest.raises(PermissionError, match="Unscoped system-memory"):
+        len(service)
+    with pytest.raises(PermissionError, match="raw memory manager"):
+        _ = service.manager
+
+
+def test_secure_memory_mode_cannot_be_downgraded() -> None:
+    from sentinel.memory.access import MemoryAccessMode
+
+    service = MemoryService(access_mode=MemoryAccessMode.SECURE)
+    with pytest.raises(ValueError, match="cannot be downgraded"):
+        service._configure_access_mode(MemoryAccessMode.LOCAL_ONLY)

@@ -1,13 +1,16 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 
 import json
 import select
 import socket
 import ssl
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from socket import socket as Socket
 from types import SimpleNamespace
+from typing import cast
 
 import pytest
 
@@ -20,7 +23,7 @@ from sentinel.control_plane.result import ControlResult
 from sentinel.control_plane.service import ControlPlane
 from sentinel.control_plane.transport import ControlPlaneProtocol
 from sentinel.control_plane.transport_server import ControlPlaneTransportServer
-from sentinel.kernel.lifecycle import ServiceState
+from sentinel.kernel.service_state import ServiceState
 
 
 class FakeTarget:
@@ -39,18 +42,26 @@ class FakeTarget:
     def restart_service(self, name: str) -> None:
         pass
 
-    def health(self):
+    def health(self) -> dict[str, object]:
         return {"healthy": True}
 
 
 class FakeAuthorizer:
-    def is_allowed(self, context, permission) -> bool:
+    def is_allowed(
+        self,
+        context: ControlContext,
+        permission: ControlPermission,
+    ) -> bool:
         return permission in {
             ControlPermission.READ,
             ControlPermission.CONTROL,
         }
 
-    def require(self, context, permission) -> None:
+    def require(
+        self,
+        context: ControlContext,
+        permission: ControlPermission,
+    ) -> None:
         if not self.is_allowed(context, permission):
             raise PermissionError("denied")
 
@@ -285,6 +296,7 @@ def test_server_rejects_eof_without_newline() -> None:
         result = ControlPlaneProtocol.decode_response(data)
 
         assert result.success is False
+        assert result.error is not None
         assert "newline-terminated" in result.error.lower()
     finally:
         server.stop()
@@ -520,7 +532,7 @@ def test_server_rejects_invalid_max_active_workers(limit: object) -> None:
     with pytest.raises(ValueError, match="max_active_workers"):
         ControlPlaneTransportServer(
             control_plane=base_server.control_plane,
-            max_active_workers=limit,
+            max_active_workers=cast(int, limit),
         )
 
 
@@ -530,7 +542,9 @@ def test_server_exposes_max_active_workers() -> None:
     assert server.max_active_workers == 8
 
 
-def test_server_enforces_worker_limit_and_recovers_capacity() -> None:
+def test_server_enforces_worker_limit_and_recovers_capacity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     import threading
 
     server = create_server(max_active_workers=1)
@@ -544,7 +558,7 @@ def test_server_enforces_worker_limit_and_recovers_capacity() -> None:
             raise TimeoutError("Test request release timed out.")
         return original_execute(request)
 
-    server.control_plane.execute_request = blocked_execute
+    monkeypatch.setattr(server.control_plane, "execute_request", blocked_execute)
     server.start()
     first_connection = None
 
@@ -595,7 +609,7 @@ def test_server_enforces_worker_limit_and_recovers_capacity() -> None:
             time.sleep(0.01)
         assert not server._worker_threads, "Worker slot was not released."
 
-        server.control_plane.execute_request = original_execute
+        monkeypatch.setattr(server.control_plane, "execute_request", original_execute)
         recovered = send_request(server, request)
         assert recovered.success is True
     finally:
@@ -603,7 +617,11 @@ def test_server_enforces_worker_limit_and_recovers_capacity() -> None:
         if first_connection is not None:
             first_connection.close()
         server.stop()
-        server.control_plane.execute_request = original_execute
+        monkeypatch.setattr(
+            server.control_plane,
+            "execute_request",
+            original_execute,
+        )
 
 
 def test_server_rejects_invalid_listen_backlog() -> None:
@@ -633,7 +651,7 @@ def test_server_rejects_invalid_connection_rate_limit(limit: object) -> None:
             control_plane=base_server.control_plane,
             host="127.0.0.1",
             port=0,
-            max_connections_per_minute=limit,
+            max_connections_per_minute=cast(int, limit),
         )
 
 
@@ -771,7 +789,7 @@ def test_server_rejects_invalid_global_connection_rate_limit(
     ):
         ControlPlaneTransportServer(
             control_plane=base_server.control_plane,
-            max_total_connections_per_minute=limit,
+            max_total_connections_per_minute=cast(int, limit),
         )
 
 
@@ -864,6 +882,40 @@ def test_server_stop_is_idempotent() -> None:
     server.stop()
 
     assert server.running is False
+
+
+def test_server_repeatedly_stops_while_accept_is_idle(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    server = create_server()
+    accept_started = threading.Event()
+    class ObservedSocket(Socket):
+        def accept(self) -> tuple[Socket, tuple[str, int]]:
+            accept_started.set()
+            return cast(
+                tuple[Socket, tuple[str, int]],
+                super().accept(),
+            )
+
+    monkeypatch.setattr(socket, "socket", ObservedSocket)
+
+    for _ in range(5):
+        accept_started.clear()
+        server.start()
+        assert accept_started.wait(timeout=2.0), (
+            "Listener did not enter accept()."
+        )
+        listener = server._socket
+        listener_thread = server._thread
+
+        assert listener is not None
+        assert listener_thread is not None
+
+        server.stop()
+
+        assert not listener_thread.is_alive()
+        assert listener.fileno() == -1
+        assert server._socket is None
 
 
 def test_server_handles_concurrent_stop_calls() -> None:
@@ -1003,14 +1055,20 @@ def test_rate_limited_tls_connection_is_closed_before_handshake() -> None:
         server.stop()
 
 
-def test_unexpected_exception_is_not_exposed_to_client() -> None:
+def test_unexpected_exception_is_not_exposed_to_client(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     server = create_server()
     original_execute = server.control_plane.execute_request
 
     def raise_internal_error(request: ControlRequest) -> ControlResult:
         raise RuntimeError("internal-secret-database-detail")
 
-    server.control_plane.execute_request = raise_internal_error
+    monkeypatch.setattr(
+        server.control_plane,
+        "execute_request",
+        raise_internal_error,
+    )
     request = ControlRequest(
         command=KernelCommand.SYSTEM_HEALTH,
         context=ControlContext(
@@ -1029,7 +1087,11 @@ def test_unexpected_exception_is_not_exposed_to_client() -> None:
         assert result.error is not None
         assert "internal-secret-database-detail" not in result.error
     finally:
-        server.control_plane.execute_request = original_execute
+        monkeypatch.setattr(
+            server.control_plane,
+            "execute_request",
+            original_execute,
+        )
         server.stop()
 
 
@@ -1076,7 +1138,9 @@ def test_stalled_client_does_not_delay_healthy_client() -> None:
 
 
 
-def test_server_rejects_restart_while_worker_is_alive() -> None:
+def test_server_rejects_restart_while_worker_is_alive(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     import threading
 
     server = create_server()
@@ -1090,7 +1154,7 @@ def test_server_rejects_restart_while_worker_is_alive() -> None:
             raise TimeoutError("Test request release timed out.")
         return original_execute(request)
 
-    server.control_plane.execute_request = blocked_execute
+    monkeypatch.setattr(server.control_plane, "execute_request", blocked_execute)
     server.start()
     connection = None
 
@@ -1133,7 +1197,7 @@ def test_server_rejects_restart_while_worker_is_alive() -> None:
         if connection is not None:
             connection.close()
         server.stop()
-        server.control_plane.execute_request = original_execute
+        monkeypatch.setattr(server.control_plane, "execute_request", original_execute)
 
 def test_invalid_tls_handshake_does_not_prevent_healthy_client() -> None:
     server = create_tls_server()

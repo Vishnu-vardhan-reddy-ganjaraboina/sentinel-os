@@ -14,6 +14,7 @@ from collections import deque
 from sentinel.control.exceptions import ControlProtocolError
 from sentinel.control_plane.callers import ControlCallerType
 from sentinel.control_plane.context import ControlContext
+from sentinel.control_plane.policy import ControlPolicy
 from sentinel.control_plane.request import ControlRequest
 from sentinel.control_plane.result import ControlResult
 from sentinel.control_plane.security_authorizer import SecurityControlAuthorizer
@@ -222,16 +223,9 @@ class ControlPlaneTransportServer:
 
             self._stop_event.set()
             server_socket = self._socket
-            self._socket = None
             active_connections = tuple(self._active_connections)
             listener_thread = self._thread
             worker_threads = tuple(self._worker_threads)
-
-        if server_socket is not None:
-            try:
-                server_socket.close()
-            except OSError:
-                pass
 
         for connection in active_connections:
             try:
@@ -255,6 +249,8 @@ class ControlPlaneTransportServer:
             if listener_thread is not None and not listener_thread.is_alive():
                 if self._thread is listener_thread:
                     self._thread = None
+                if self._socket is server_socket:
+                    self._socket = None
 
             self._active_connection = next(
                 iter(self._active_connections), None
@@ -270,61 +266,70 @@ class ControlPlaneTransportServer:
         if server_socket is None:
             return
 
-        while not self._stop_event.is_set():
+        try:
+            while not self._stop_event.is_set():
+                try:
+                    connection, address = server_socket.accept()
+                except TimeoutError:
+                    if self._stop_event.is_set():
+                        break
+                    continue
+                except OSError:
+                    if self._stop_event.is_set():
+                        break
+                    continue
+
+                rejected = False
+                stopping = False
+                start_error = False
+
+                # Reserve a worker slot and register the connection atomically.
+                # Starting the thread while holding the lock also prevents stop()
+                # from trying to join a Thread object before it has started.
+                with self._lock:
+                    stopping = self._stop_event.is_set()
+                    if (
+                        not stopping
+                        and len(self._worker_threads) >= self._max_active_workers
+                    ):
+                        rejected = True
+                    elif not stopping:
+                        self._active_connections.add(connection)
+                        if self._active_connection is None:
+                            self._active_connection = connection
+
+                        worker = threading.Thread(
+                            target=self._handle_client,
+                            args=(connection, address),
+                            name="sentinel-control-plane-client",
+                            daemon=True,
+                        )
+                        self._worker_threads.add(worker)
+                        try:
+                            worker.start()
+                        except RuntimeError:
+                            self._worker_threads.discard(worker)
+                            self._active_connections.discard(connection)
+                            if self._active_connection is connection:
+                                self._active_connection = next(
+                                    iter(self._active_connections), None
+                                )
+                            start_error = True
+
+                if stopping:
+                    connection.close()
+                    break
+
+                if rejected or start_error:
+                    connection.close()
+        finally:
             try:
-                connection, address = server_socket.accept()
-            except TimeoutError:
-                if self._stop_event.is_set():
-                    break
-                continue
+                server_socket.close()
             except OSError:
-                if self._stop_event.is_set():
-                    break
-                continue
-
-            rejected = False
-            stopping = False
-            start_error = False
-
-            # Reserve a worker slot and register the connection atomically.
-            # Starting the thread while holding the lock also prevents stop()
-            # from trying to join a Thread object before it has started.
+                pass
             with self._lock:
-                stopping = self._stop_event.is_set()
-                if (
-                    not stopping
-                    and len(self._worker_threads) >= self._max_active_workers
-                ):
-                    rejected = True
-                elif not stopping:
-                    self._active_connections.add(connection)
-                    if self._active_connection is None:
-                        self._active_connection = connection
-
-                    worker = threading.Thread(
-                        target=self._handle_client,
-                        args=(connection, address),
-                        name="sentinel-control-plane-client",
-                        daemon=True,
-                    )
-                    self._worker_threads.add(worker)
-                    try:
-                        worker.start()
-                    except RuntimeError:
-                        self._worker_threads.discard(worker)
-                        self._active_connections.discard(connection)
-                        if self._active_connection is connection:
-                            self._active_connection = next(
-                                iter(self._active_connections), None
-                            )
-                        start_error = True
-
-            if stopping:
-                connection.close()
-                break
-
-            if rejected or start_error:
-                connection.close()
+                if self._socket is server_socket:
+                    self._socket = None
 
     def _handle_client(
         self,
@@ -454,9 +459,11 @@ class ControlPlaneTransportServer:
         try:
             deadline = time.monotonic() + self._message_timeout
             message = self._receive_message(connection, deadline)
-            request, credentials = (
+            request, authentication = (
                 ControlPlaneProtocol.decode_authenticated_request(message)
             )
+
+            unauthenticated_read_only = False
 
             if self._security_backed:
                 authorizer = self._control_plane.controller.authorizer
@@ -467,36 +474,98 @@ class ControlPlaneTransportServer:
                     )
                     return
 
-                if credentials is None:
-                    self._send_protocol_error(
-                        connection,
-                        "Authentication required or invalid credentials.",
+                if authentication is None:
+                    if not ControlPolicy.is_unauthenticated_read_only(
+                        request.command
+                    ):
+                        self._send_protocol_error(
+                            connection,
+                            "Authentication required or invalid credentials.",
+                        )
+                        return
+
+                    # No credentials: only the explicit read-only allowlist.
+                    unauthenticated_read_only = True
+
+                else:
+                    # Supplied credentials must always authenticate successfully.
+                    session_id: str | None = None
+                    if isinstance(authentication, str):
+                        session = authorizer.authenticate_session(
+                            authentication,
+                            correlation_id=request.context.request_id,
+                        )
+                        identity = None if session is None else session.identity
+                        session_id = (
+                            None if session is None else session.session_id
+                        )
+                    else:
+                        identity = authorizer.authenticate_identity(
+                            authentication,
+                            correlation_id=request.context.request_id,
+                        )
+
+                    if identity is None:
+                        self._send_protocol_error(
+                            connection,
+                            "Authentication required or invalid credentials.",
+                        )
+                        return
+
+                    # Never trust caller identity or caller type from the wire.
+                    verified_context = ControlContext(
+                        caller_id=identity.id,
+                        caller_type=ControlCallerType.API,
+                        metadata=request.context.metadata,
+                        authenticated_identity=identity,
+                        request_id=request.context.request_id,
+                        session_id=session_id,
+                    )
+                    request = ControlRequest(
+                        command=request.command,
+                        context=verified_context,
+                        data=request.data,
+                    )
+
+            else:
+                if not ControlPolicy.is_unauthenticated_read_only(
+                    request.command
+                ):
+                    result = ControlResult(
+                        success=False,
+                        command=request.command.value,
+                        error=(
+                            "Authentication is required for this operation."
+                        ),
+                    )
+                    connection.sendall(
+                        ControlPlaneProtocol.encode_response(result)
                     )
                     return
 
-                identity = authorizer.authenticate_identity(credentials)
-                if identity is None:
-                    self._send_protocol_error(
-                        connection,
-                        "Authentication required or invalid credentials.",
-                    )
-                    return
-
-                # Never authorize using caller identity or caller type
-                # supplied by the remote client.
-                verified_context = ControlContext(
-                    caller_id=identity.id,
+                # Non-security-backed servers use the normal controller path.
+                # Replace all remote identity claims with a server-assigned API
+                # identity before executing the explicitly read-only request.
+                readonly_context = ControlContext(
+                    caller_id="unauthenticated-read-only",
                     caller_type=ControlCallerType.API,
                     metadata=request.context.metadata,
+                    request_id=request.context.request_id,
                 )
                 request = ControlRequest(
                     command=request.command,
-                    context=verified_context,
+                    context=readonly_context,
                     data=request.data,
                 )
 
             with self._request_lock:
-                result = self._control_plane.execute_request(request)
+                if self._security_backed and unauthenticated_read_only:
+                    result = (
+                        self._control_plane.controller
+                        .execute_unauthenticated_read_only_request(request)
+                    )
+                else:
+                    result = self._control_plane.execute_request(request)
 
             response = ControlPlaneProtocol.encode_response(result)
             connection.sendall(response)

@@ -4,7 +4,11 @@ import ssl
 import time
 from pathlib import Path
 
-from sentinel.control_plane.audit import InMemoryControlAuditRecorder
+from sentinel.control_plane.audit import (
+    ControlAuditEvent,
+    ControlAuditRecorder,
+    InMemoryControlAuditRecorder,
+)
 from sentinel.control_plane.commands import KernelCommand
 from sentinel.control_plane.context import ControlContext
 from sentinel.control_plane.controller import KernelController
@@ -13,7 +17,7 @@ from sentinel.control_plane.security_authorizer import SecurityControlAuthorizer
 from sentinel.control_plane.service import ControlPlane
 from sentinel.control_plane.transport_client import ControlPlaneTransportClient
 from sentinel.control_plane.transport_server import ControlPlaneTransportServer
-from sentinel.kernel.lifecycle import ServiceState
+from sentinel.kernel.service_state import ServiceState
 from sentinel.security.constants import Permission, Role
 from sentinel.security.credentials import SecurityCredentials
 from sentinel.security.identity import SecurityIdentity
@@ -61,7 +65,7 @@ class FakeTarget:
     def restart_service(self, name: str) -> None:
         pass
 
-    def health(self):
+    def health(self) -> dict[str, object]:
         return {
             "healthy": True,
         }
@@ -173,15 +177,15 @@ def create_server() -> tuple[
 
 
 
-class FailingTransportAuditRecorder:
+class FailingTransportAuditRecorder(ControlAuditRecorder):
     def __init__(self) -> None:
         self.calls = 0
 
     @property
-    def events(self):
+    def events(self) -> tuple[ControlAuditEvent, ...]:
         return ()
 
-    def record(self, event) -> None:
+    def record(self, event: ControlAuditEvent) -> None:
         self.calls += 1
         raise RuntimeError("Audit database unavailable")
 

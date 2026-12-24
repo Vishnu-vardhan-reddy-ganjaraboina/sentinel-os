@@ -16,6 +16,11 @@ from sentinel.memory.constants import (
     MemoryType,
 )
 from sentinel.memory.interfaces import MemoryEntry
+from sentinel.memory.ownership import (
+    SYSTEM_OWNER_ID,
+    MemoryOwnershipStatus,
+    MemoryOwnerType,
+)
 
 
 class BaseMemoryEntry(MemoryEntry):
@@ -34,6 +39,9 @@ class BaseMemoryEntry(MemoryEntry):
         memory_type: MemoryType = MemoryType.WORKING,
         importance: int = DEFAULT_IMPORTANCE,
         ttl: timedelta | None = DEFAULT_TTL,
+        owner_id: str = SYSTEM_OWNER_ID,
+        owner_type: MemoryOwnerType = MemoryOwnerType.SYSTEM,
+        ownership_status: MemoryOwnershipStatus = MemoryOwnershipStatus.LEGACY,
     ) -> None:
         if not isinstance(memory_id, str):
             raise TypeError("memory_id must be a string.")
@@ -57,7 +65,27 @@ class BaseMemoryEntry(MemoryEntry):
         if not isinstance(memory_type, MemoryType):
             raise TypeError("memory_type must be a MemoryType.")
 
+        if not isinstance(owner_id, str) or not owner_id.strip():
+            raise ValueError("owner_id must be a non-empty string.")
+        if not isinstance(owner_type, MemoryOwnerType):
+            raise TypeError("owner_type must be a MemoryOwnerType.")
+        if not isinstance(ownership_status, MemoryOwnershipStatus):
+            raise TypeError(
+                "ownership_status must be a MemoryOwnershipStatus."
+            )
+        if owner_type is MemoryOwnerType.SYSTEM and owner_id != SYSTEM_OWNER_ID:
+            raise ValueError("System memories must use the reserved system owner ID.")
+        if owner_type is MemoryOwnerType.USER and owner_id == SYSTEM_OWNER_ID:
+            raise ValueError("The reserved system owner ID cannot own user memories.")
+        if ownership_status is MemoryOwnershipStatus.LEGACY and (
+            owner_type is not MemoryOwnerType.SYSTEM or owner_id != SYSTEM_OWNER_ID
+        ):
+            raise ValueError("Legacy memories must remain isolated as system-owned.")
+
         self._id = memory_id
+        self._owner_id = owner_id
+        self._owner_type = owner_type
+        self._ownership_status = ownership_status
         self._content = deepcopy(content)
         self._type = memory_type
         self._importance = importance
@@ -75,6 +103,18 @@ class BaseMemoryEntry(MemoryEntry):
     @property
     def id(self) -> str:
         return self._id
+
+    @property
+    def owner_id(self) -> str:
+        return self._owner_id
+
+    @property
+    def owner_type(self) -> MemoryOwnerType:
+        return self._owner_type
+
+    @property
+    def ownership_status(self) -> MemoryOwnershipStatus:
+        return self._ownership_status
 
     @property
     def content(self) -> Any:
@@ -174,11 +214,23 @@ class BaseMemoryEntry(MemoryEntry):
             ):
                 raise ValueError("ttl_seconds must be a non-negative number or None.")
 
+            # Records predating ownership metadata are deliberately isolated
+            # as legacy system-owned data; they are never auto-adopted.
+            owner_id = data.get("owner_id", SYSTEM_OWNER_ID)
+            owner_type = MemoryOwnerType(
+                data.get("owner_type", MemoryOwnerType.SYSTEM.value)
+            )
+            ownership_status = MemoryOwnershipStatus(
+                data.get("ownership_status", MemoryOwnershipStatus.LEGACY.value)
+            )
             entry = cls(
                 memory_id=data["id"],
                 content=data["content"],
                 importance=data["importance"],
                 memory_type=memory_type,
+                owner_id=owner_id,
+                owner_type=owner_type,
+                ownership_status=ownership_status,
                 ttl=(
                     timedelta(seconds=ttl_seconds)
                     if ttl_seconds is not None else None
@@ -206,6 +258,9 @@ class BaseMemoryEntry(MemoryEntry):
         with self._lock:
             return {
                 "id": self._id,
+                "owner_id": self._owner_id,
+                "owner_type": self._owner_type.value,
+                "ownership_status": self._ownership_status.value,
                 "content": deepcopy(self._content),
                 "memory_type": self._type.value,
                 "importance": self._importance,

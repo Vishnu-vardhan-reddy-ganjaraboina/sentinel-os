@@ -20,6 +20,7 @@ from sentinel.control_plane.transport_server import (
 )
 from sentinel.kernel.kernel import Kernel
 from sentinel.platform import Platform
+from sentinel.runtime import Runtime
 
 
 class System:
@@ -42,6 +43,7 @@ class System:
         control_plane: ControlPlane | None = None,
         control_transport: ControlPlaneTransportServer | None = None,
         endpoint_registry: ControlPlaneEndpointRegistry | None = None,
+        runtime: Runtime | None = None,
     ) -> None:
         if not isinstance(kernel, Kernel):
             raise TypeError(
@@ -81,6 +83,15 @@ class System:
                 "endpoint_registry must be a "
                 "ControlPlaneEndpointRegistry instance."
             )
+        if runtime is not None and not isinstance(runtime, Runtime):
+            raise TypeError("runtime must be a Runtime instance or None.")
+        if runtime is not None and any(
+            kernel.get(service.name) is not service
+            for service in runtime.services
+        ):
+            raise ValueError(
+                "System runtime services must be registered in its Kernel."
+            )
 
         if (
             control_transport is not None
@@ -101,6 +112,7 @@ class System:
         self._control_plane = control_plane
         self._control_transport = control_transport
         self._endpoint_registry = endpoint_registry
+        self._runtime = runtime
 
         self._running = False
         self._starting = False
@@ -130,6 +142,11 @@ class System:
         self,
     ) -> ControlPlaneEndpointRegistry | None:
         return self._endpoint_registry
+
+    @property
+    def runtime(self) -> Runtime | None:
+        """Return the runtime graph used to compose this system."""
+        return self._runtime
 
     @property
     def host(self) -> ApplicationHost:

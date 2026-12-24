@@ -1,0 +1,625 @@
+from __future__ import annotations
+
+import sqlite3
+import time
+from collections.abc import Callable, Generator
+from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from threading import Event, Thread
+
+import pytest
+
+from sentinel.application import Application
+from sentinel.automation.secure_runtime import (
+    SecureWorkflowRuntimeService,
+    WorkflowRunStatus,
+    WorkflowSpec,
+    WorkflowStep,
+)
+from sentinel.execution.task import TaskInput
+from sentinel.execution.task_invocation import TaskOperation
+from sentinel.infrastructure.secure_scheduler import SecureSchedulerRuntimeService
+from sentinel.security.action_policy import (
+    ActionPolicy,
+    ActionRisk,
+    ActionRule,
+    ActionType,
+)
+from sentinel.security.approval import SQLiteApprovalService
+from sentinel.security.audit import SQLiteActionAuditRecorder
+from sentinel.security.constants import Permission, Role
+from sentinel.security.credentials import SecurityCredentials
+from sentinel.security.identity import SecurityIdentity
+from sentinel.security.service import SecurityService
+
+
+class SecureRuntimeFixture:
+    def __init__(
+        self, application: Application, database: Path, calls: list[str]
+    ) -> None:
+        self.application = application
+        self.database = database
+        self.calls = calls
+        security = application.security_service
+        assert security is not None
+        self.security = security
+        owner = security.authenticate_identity(
+            SecurityCredentials("workflow-owner", "owner-secret")
+        )
+        approver = security.get_identity("workflow-approver")
+        other = security.get_identity("workflow-other")
+        assert owner is not None
+        assert approver is not None
+        assert other is not None
+        self.owner: SecurityIdentity = owner
+        self.approver: SecurityIdentity = approver
+        self.other: SecurityIdentity = other
+        self.session = security.create_session_for_identity(owner)
+        self.other_session = security.create_session_for_identity(other)
+        approvals = application.approval_verifier
+        audit = application.audit_recorder
+        assert isinstance(approvals, SQLiteApprovalService)
+        assert isinstance(audit, SQLiteActionAuditRecorder)
+        self.approvals: SQLiteApprovalService = approvals
+        self.audit: SQLiteActionAuditRecorder = audit
+
+
+@pytest.fixture
+def secure_runtime(tmp_path: Path) -> Generator[SecureRuntimeFixture]:
+    database = tmp_path / "workflow.sqlite3"
+    audit = SQLiteActionAuditRecorder(database)
+    security = SecurityService(audit_recorder=audit)
+    owner = SecurityIdentity("workflow-owner", "Workflow Owner", {Role.USER})
+    approver = SecurityIdentity("workflow-approver", "Workflow Approver", {Role.ADMIN})
+    other = SecurityIdentity("workflow-other", "Other User", {Role.GUEST})
+    security.register_identity(
+        owner, SecurityCredentials("workflow-owner", "owner-secret")
+    )
+    security.register_identity(
+        approver, SecurityCredentials("workflow-approver", "approver-secret")
+    )
+    security.register_identity(
+        other, SecurityCredentials("workflow-other", "other-secret")
+    )
+    security.grant(Role.USER, (Permission.EXECUTE,))
+    security.grant(Role.ADMIN, (Permission.APPROVE,))
+    approval_service = SQLiteApprovalService(database, security.security_manager, audit)
+    calls: list[str] = []
+
+    def effect(value: str) -> None:
+        calls.append(value)
+
+    rules = (
+        ActionRule(
+            ActionType.TASK,
+            "task:secure-effect@1",
+            risk=ActionRisk.LOW,
+            resource_prefix="task:secure-effect:",
+        ),
+        ActionRule(
+            ActionType.WORKFLOW,
+            "workflow:create@1",
+            risk=ActionRisk.LOW,
+            resource_prefix="workflow:",
+        ),
+        ActionRule(
+            ActionType.WORKFLOW,
+            "workflow:submit@1",
+            risk=ActionRisk.LOW,
+            resource_prefix="workflow:",
+        ),
+        ActionRule(
+            ActionType.WORKFLOW,
+            "workflow:step@1",
+            risk=ActionRisk.LOW,
+            resource_prefix="workflow:",
+        ),
+        ActionRule(
+            ActionType.SCHEDULE,
+            "schedule:create@1",
+            risk=ActionRisk.LOW,
+            resource_prefix="schedule:",
+        ),
+        ActionRule(
+            ActionType.SCHEDULE,
+            "schedule:trigger@1",
+            risk=ActionRisk.LOW,
+            resource_prefix="schedule:",
+        ),
+        ActionRule(
+            ActionType.SCHEDULE,
+            "schedule:rebind@1",
+            risk=ActionRisk.LOW,
+            resource_prefix="schedule:",
+        ),
+        ActionRule(
+            ActionType.SCHEDULE,
+            "schedule:cancel@1",
+            risk=ActionRisk.LOW,
+            resource_prefix="schedule:",
+        ),
+    )
+    policy = ActionPolicy(
+        security.security_manager,
+        rules,
+        audit_recorder=audit,
+        approval_verifier=approval_service,
+    )
+    application = Application(
+        security_service=security,
+        action_policy=policy,
+        approval_verifier=approval_service,
+        task_operations=(TaskOperation("secure-effect", effect),),
+    )
+    fixture = SecureRuntimeFixture(application, database, calls)
+    yield fixture
+    if not application.running:
+        application.start()
+    application.shutdown()
+
+
+def _spec(*, steps: tuple[WorkflowStep, ...] | None = None) -> WorkflowSpec:
+    input_snapshot = TaskInput(b'{"args":["effect"],"kwargs":{},"metadata":{}}')
+    return WorkflowSpec(
+        "secure-workflow",
+        "1",
+        steps or (WorkflowStep("first", "secure-effect", input_snapshot),),
+    )
+
+
+def test_secure_workflow_rejects_callback_payloads_and_scopes_state(
+    secure_runtime: SecureRuntimeFixture,
+) -> None:
+    with pytest.raises(TypeError):
+        WorkflowStep("malicious", callback=lambda: None)  # type: ignore[call-arg]
+
+    service = secure_runtime.application.workflows
+    spec = _spec()
+    service.register(secure_runtime.session.token, spec)
+    run = service.submit(secure_runtime.session.token, spec.workflow_id, spec.version)
+
+    assert run.status is WorkflowRunStatus.COMPLETED
+    assert service.get_run(secure_runtime.session.token, run.run_id) == run
+    assert service.get_run(secure_runtime.other_session.token, run.run_id) is None
+    assert secure_runtime.calls == ["effect"]
+
+
+def test_cancellation_before_dispatch_prevents_any_callback(
+    secure_runtime: SecureRuntimeFixture,
+) -> None:
+    service = secure_runtime.application.workflows
+    spec = _spec()
+    service.register(secure_runtime.session.token, spec)
+    prepared = service.prepare(
+        secure_runtime.session.token,
+        spec.workflow_id,
+        spec.version,
+    )
+
+    assert service.cancel(secure_runtime.session.token, prepared.run_id)
+    assert not service.dispatch(secure_runtime.session.token, prepared.run_id)
+    cancelled = service.wait(secure_runtime.session.token, prepared.run_id)
+    assert cancelled.status is WorkflowRunStatus.CANCELLED
+    assert secure_runtime.calls == []
+
+
+def test_shutdown_cancels_prepared_work_without_waiting_for_worker(
+    secure_runtime: SecureRuntimeFixture,
+) -> None:
+    service = secure_runtime.application.workflows
+    spec = _spec()
+    service.register(secure_runtime.session.token, spec)
+    prepared = service.prepare(
+        secure_runtime.session.token,
+        spec.workflow_id,
+        spec.version,
+    )
+
+    started = time.monotonic()
+    service.shutdown()
+
+    assert time.monotonic() - started < 1
+    cancelled = service.get_run(secure_runtime.session.token, prepared.run_id)
+    assert cancelled is not None
+    assert cancelled.status is WorkflowRunStatus.CANCELLED
+    assert secure_runtime.calls == []
+
+
+def test_concurrent_dispatch_starts_only_one_workflow_worker(
+    secure_runtime: SecureRuntimeFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = secure_runtime.application.workflows
+    spec = _spec()
+    service.register(secure_runtime.session.token, spec)
+    prepared = service.prepare(
+        secure_runtime.session.token,
+        spec.workflow_id,
+        spec.version,
+    )
+    release_worker = Event()
+
+    class GatedThread:
+        def __init__(
+            self,
+            *,
+            target: Callable[..., object],
+            args: tuple[object, ...],
+            name: str,
+            daemon: bool,
+        ) -> None:
+            self._thread = Thread(
+                target=self._run,
+                args=(release_worker, target, args),
+                name=name,
+                daemon=daemon,
+            )
+
+        @staticmethod
+        def _run(
+            gate: Event, target: Callable[..., object], args: tuple[object, ...]
+        ) -> None:
+            gate.wait()
+            target(*args)
+
+        def start(self) -> None:
+            self._thread.start()
+
+    monkeypatch.setattr(
+        "sentinel.automation.secure_runtime.Thread", GatedThread
+    )
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = tuple(
+                pool.map(
+                    lambda _: service.dispatch(
+                        secure_runtime.session.token, prepared.run_id
+                    ),
+                    range(2),
+                )
+            )
+        assert sum(results) == 1
+    finally:
+        release_worker.set()
+
+    completed = service.wait(secure_runtime.session.token, prepared.run_id)
+    assert completed.status is WorkflowRunStatus.COMPLETED
+    assert secure_runtime.calls == ["effect"]
+
+
+def test_high_risk_workflow_waits_for_exact_approval_then_resumes_once(
+    secure_runtime: SecureRuntimeFixture,
+) -> None:
+    policy = secure_runtime.application.action_policy
+    assert policy is not None
+    original = policy.rules
+    high_step_rules = tuple(
+        ActionRule(
+            rule.action_type,
+            rule.operation,
+            risk=(
+                ActionRisk.HIGH if rule.operation == "workflow:step@1" else rule.risk
+            ),
+            resource=rule.resource,
+            resource_prefix=rule.resource_prefix,
+            argument_schema=rule.argument_schema,
+            permission=rule.permission,
+        )
+        for rule in original
+    )
+    replacement = ActionPolicy(
+        secure_runtime.security.security_manager,
+        high_step_rules,
+        audit_recorder=secure_runtime.audit,
+        approval_verifier=secure_runtime.approvals,
+    )
+    # Use the production-composed service's shared dependencies with an
+    # explicit policy that requires approval for the one workflow step.
+    execution = secure_runtime.application.runtime.execution
+    resolver = secure_runtime.application.identity_resolver
+    assert resolver is not None
+    service = SecureWorkflowRuntimeService(
+        execution,
+        secure_runtime.security,
+        replacement,
+        resolver.resolve,
+        secure_runtime.database,
+    )
+    spec = _spec()
+    service.register(secure_runtime.session.token, spec)
+    waiting = service.submit(
+        secure_runtime.session.token, spec.workflow_id, spec.version
+    )
+
+    assert waiting.status is WorkflowRunStatus.WAITING_FOR_APPROVAL
+    assert secure_runtime.calls == []
+    approval = service.request_step_approval(
+        secure_runtime.session.token, spec.workflow_id, spec.version, "first"
+    )
+    request = secure_runtime.approvals.pending_requests(secure_runtime.approver)[0]
+    secure_runtime.approvals.decide(
+        request.approval_id,
+        secure_runtime.approver,
+        approved=True,
+    )
+    completed = service.resume(
+        secure_runtime.session.token,
+        waiting.run_id,
+        approvals={"first": approval},
+    )
+
+    assert completed.status is WorkflowRunStatus.COMPLETED
+    assert secure_runtime.calls == ["effect"]
+    with pytest.raises(ValueError, match="only an approval-waiting"):
+        service.resume(
+            secure_runtime.session.token,
+            waiting.run_id,
+            approvals={"first": approval},
+        )
+
+
+def test_policy_revocation_between_steps_stops_workflow_continuation(
+    secure_runtime: SecureRuntimeFixture,
+) -> None:
+    input_snapshot = TaskInput(b'{"args":["effect"],"kwargs":{},"metadata":{}}')
+    spec = _spec(
+        steps=(
+            WorkflowStep("first", "secure-effect", input_snapshot),
+            WorkflowStep("second", "secure-effect", input_snapshot),
+        )
+    )
+    service = secure_runtime.application.workflows
+    service.register(secure_runtime.session.token, spec)
+
+    def revoke_after_first(value: str) -> None:
+        secure_runtime.calls.append(value)
+        if len(secure_runtime.calls) == 1:
+            secure_runtime.security.revoke(Role.USER, (Permission.EXECUTE,))
+
+    # Operation registrations are immutable, so this test uses a service
+    # built with the revocation callback and the same policy boundary.
+    base_policy = secure_runtime.application.action_policy
+    assert base_policy is not None
+    replacement_app = Application(
+        security_service=secure_runtime.security,
+        action_policy=base_policy,
+        approval_verifier=secure_runtime.approvals,
+        task_operations=(TaskOperation("secure-effect", revoke_after_first),),
+    )
+    replacement = replacement_app.workflows
+    replacement.register(secure_runtime.session.token, spec)
+    run = replacement.submit(
+        secure_runtime.session.token, spec.workflow_id, spec.version
+    )
+
+    assert run.status is WorkflowRunStatus.FAILED
+    assert secure_runtime.calls == ["effect"]
+    replacement_app.start()
+    replacement_app.shutdown()
+
+
+def test_scheduler_claims_one_occurrence_under_concurrent_workers(
+    secure_runtime: SecureRuntimeFixture,
+) -> None:
+    service = secure_runtime.application.workflows
+    spec = _spec()
+    service.register(secure_runtime.session.token, spec)
+    scheduler = secure_runtime.application.scheduler
+    schedule = scheduler.create(
+        secure_runtime.session.token,
+        spec.workflow_id,
+        spec.version,
+        1,
+    )
+    with sqlite3.connect(secure_runtime.database) as connection:
+        connection.execute(
+            "UPDATE secure_schedules SET next_run_at=? WHERE schedule_id=?",
+            (
+                (datetime.now(UTC) - timedelta(milliseconds=500)).isoformat(),
+                schedule.schedule_id,
+            ),
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = tuple(pool.map(lambda _: scheduler.run_due_once(), range(2)))
+
+    occurrences = scheduler.list_occurrences(
+        secure_runtime.session.token,
+        schedule.schedule_id,
+    )
+    deadline = time.monotonic() + 3
+    while occurrences and occurrences[0].status == "running":
+        if time.monotonic() >= deadline:
+            raise AssertionError("concurrent occurrence did not finish")
+        time.sleep(0.01)
+        occurrences = scheduler.list_occurrences(
+            secure_runtime.session.token,
+            schedule.schedule_id,
+        )
+    assert sum(results) == 1
+    assert len(occurrences) == 1
+    assert occurrences[0].status == WorkflowRunStatus.COMPLETED.value
+    assert secure_runtime.calls == ["effect"]
+
+
+def test_schedule_cancel_between_run_binding_and_dispatch_stays_cancelled(
+    secure_runtime: SecureRuntimeFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = secure_runtime.application.workflows
+    spec = _spec()
+    service.register(secure_runtime.session.token, spec)
+    scheduler = secure_runtime.application.scheduler
+    schedule = scheduler.create(
+        secure_runtime.session.token,
+        spec.workflow_id,
+        spec.version,
+        1,
+    )
+    with sqlite3.connect(secure_runtime.database) as connection:
+        connection.execute(
+            "UPDATE secure_schedules SET next_run_at=? WHERE schedule_id=?",
+            (
+                (datetime.now(UTC) - timedelta(milliseconds=500)).isoformat(),
+                schedule.schedule_id,
+            ),
+        )
+
+    dispatch_entered = Event()
+    release_dispatch = Event()
+    original_dispatch = service.dispatch
+
+    def gated_dispatch(session_token: str, run_id: str) -> bool:
+        dispatch_entered.set()
+        assert release_dispatch.wait(3)
+        return original_dispatch(session_token, run_id)
+
+    monkeypatch.setattr(service, "dispatch", gated_dispatch)
+    try:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(scheduler.run_due_once)
+            assert dispatch_entered.wait(3)
+            assert scheduler.cancel(
+                secure_runtime.session.token, schedule.schedule_id
+            )
+            release_dispatch.set()
+            assert future.result(timeout=3) == 1
+    finally:
+        release_dispatch.set()
+
+    occurrences = scheduler.list_occurrences(
+        secure_runtime.session.token,
+        schedule.schedule_id,
+    )
+    assert len(occurrences) == 1
+    assert occurrences[0].status == WorkflowRunStatus.CANCELLED.value
+    assert secure_runtime.calls == []
+
+
+def test_restart_requires_rebinding_schedule_to_fresh_session(
+    secure_runtime: SecureRuntimeFixture,
+) -> None:
+    app = secure_runtime.application
+    spec = _spec()
+    app.workflows.register(secure_runtime.session.token, spec)
+    schedule = app.scheduler.create(
+        secure_runtime.session.token,
+        spec.workflow_id,
+        spec.version,
+        3600,
+    )
+
+    app.start()
+    app.shutdown()
+    app.start()
+    try:
+        recovered = app.scheduler.get(
+            secure_runtime.session.token,
+            schedule.schedule_id,
+        )
+        assert recovered is not None
+        assert recovered.status == "needs_rebind"
+        rebound = app.scheduler.rebind(
+            secure_runtime.session.token,
+            schedule.schedule_id,
+        )
+        assert rebound.status == "active"
+    finally:
+        app.shutdown()
+
+
+def test_scheduler_waits_for_current_occurrence_approval(
+    secure_runtime: SecureRuntimeFixture,
+) -> None:
+    base_policy = secure_runtime.application.action_policy
+    resolver = secure_runtime.application.identity_resolver
+    assert base_policy is not None
+    assert resolver is not None
+    rules = tuple(
+        ActionRule(
+            rule.action_type,
+            rule.operation,
+            risk=(
+                ActionRisk.HIGH
+                if rule.operation == "schedule:trigger@1"
+                else rule.risk
+            ),
+            resource=rule.resource,
+            resource_prefix=rule.resource_prefix,
+            argument_schema=rule.argument_schema,
+            permission=rule.permission,
+        )
+        for rule in base_policy.rules
+    )
+    policy = ActionPolicy(
+        secure_runtime.security.security_manager,
+        rules,
+        audit_recorder=secure_runtime.audit,
+        approval_verifier=secure_runtime.approvals,
+    )
+    scheduler = SecureSchedulerRuntimeService(
+        secure_runtime.application.workflows,
+        secure_runtime.security,
+        policy,
+        secure_runtime.database,
+    )
+    spec = _spec()
+    secure_runtime.application.workflows.register(
+        secure_runtime.session.token, spec
+    )
+    schedule = scheduler.create(
+        secure_runtime.session.token,
+        spec.workflow_id,
+        spec.version,
+        1,
+    )
+    with sqlite3.connect(secure_runtime.database) as connection:
+        connection.execute(
+            "UPDATE secure_schedules SET next_run_at=? WHERE schedule_id=?",
+            (
+                (datetime.now(UTC) - timedelta(milliseconds=500)).isoformat(),
+                schedule.schedule_id,
+            ),
+        )
+
+    assert scheduler.run_due_once() == 1
+    waiting = scheduler.list_occurrences(
+        secure_runtime.session.token,
+        schedule.schedule_id,
+    )
+    assert len(waiting) == 1
+    assert waiting[0].status == "waiting_for_approval"
+    assert secure_runtime.calls == []
+    action = scheduler.occurrence_action(
+        secure_runtime.session.token,
+        waiting[0].occurrence_id,
+    )
+    approval = policy.request_approval(secure_runtime.owner, action)
+    request = secure_runtime.approvals.pending_requests(secure_runtime.approver)[0]
+    secure_runtime.approvals.decide(
+        request.approval_id,
+        secure_runtime.approver,
+        approved=True,
+    )
+    resumed = scheduler.resume_occurrence(
+        secure_runtime.session.token,
+        waiting[0].occurrence_id,
+        approval,
+    )
+    assert resumed.status == "running"
+    deadline = time.monotonic() + 3
+    completed = scheduler.list_occurrences(
+        secure_runtime.session.token,
+        schedule.schedule_id,
+    )
+    while completed[0].status == "running":
+        if time.monotonic() >= deadline:
+            raise AssertionError("approved scheduled occurrence did not complete")
+        time.sleep(0.01)
+        completed = scheduler.list_occurrences(
+            secure_runtime.session.token,
+            schedule.schedule_id,
+        )
+    assert completed[0].status == WorkflowRunStatus.COMPLETED.value
+    assert secure_runtime.calls == ["effect"]

@@ -4,6 +4,8 @@ import ssl
 import time
 from pathlib import Path
 
+import pytest
+
 from sentinel.control_plane.commands import KernelCommand
 from sentinel.control_plane.context import ControlContext
 from sentinel.control_plane.controller import KernelController
@@ -12,7 +14,7 @@ from sentinel.control_plane.security_authorizer import SecurityControlAuthorizer
 from sentinel.control_plane.service import ControlPlane
 from sentinel.control_plane.transport_client import ControlPlaneTransportClient
 from sentinel.control_plane.transport_server import ControlPlaneTransportServer
-from sentinel.kernel.lifecycle import ServiceState
+from sentinel.kernel.service_state import ServiceState
 from sentinel.security.constants import Permission, Role
 from sentinel.security.credentials import SecurityCredentials
 from sentinel.security.identity import SecurityIdentity
@@ -62,7 +64,7 @@ class FakeTarget:
     def restart_service(self, name: str) -> None:
         self.restarted.append(name)
 
-    def health(self):
+    def health(self) -> dict[str, bool]:
         return {"healthy": True}
 
 
@@ -311,11 +313,11 @@ def test_read_only_remote_client_can_read_health() -> None:
         server.stop()
 
 def test_read_only_remote_client_does_not_receive_internal_health_exception(
-    monkeypatch,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     target, server, _security = create_server()
 
-    def fail_health():
+    def fail_health() -> None:
         raise RuntimeError(
             "internal-secret-database-detail"
         )
@@ -433,6 +435,39 @@ def test_remote_client_rejects_invalid_credentials() -> None:
         server.stop()
 
 
+
+def test_invalid_credentials_do_not_fall_back_to_anonymous_read_only_access() -> None:
+    target, server, _security = create_server()
+    server.start()
+
+    try:
+        wait_for_server(server)
+
+        client = ControlPlaneTransportClient(
+            host=server.host,
+            port=server.port,
+            ssl_context=create_client_ssl_context(),
+            credentials=SecurityCredentials(
+                "admin",
+                "incorrect-secret",
+            ),
+        )
+
+        request = ControlRequest(
+            command=KernelCommand.SYSTEM_STATUS,
+            context=ControlContext(
+                caller_id="admin-client",
+                caller_type="api",
+            ),
+            data={},
+        )
+
+        result = client.execute(request)
+
+        assert result.success is False
+        assert target.started == []
+    finally:
+        server.stop()
 def test_remote_client_rejects_untrusted_server_certificate() -> None:
     import pytest
 
@@ -496,5 +531,106 @@ def test_remote_client_rejects_hostname_mismatch() -> None:
 
         with pytest.raises(ControlConnectionError):
             client.execute(request)
+    finally:
+        server.stop()
+
+@pytest.mark.parametrize(
+    ("command", "data"),
+    [
+        (KernelCommand.SYSTEM_STATUS, {}),
+        (KernelCommand.SYSTEM_HEALTH, {}),
+        (KernelCommand.SERVICE_LIST, {}),
+        (KernelCommand.SERVICE_STATUS, {"service": "alpha"}),
+    ],
+)
+def test_security_backed_server_allows_unauthenticated_read_only_commands(
+    command: KernelCommand,
+    data: dict[str, object],
+) -> None:
+    target, server, _security = create_server()
+    server.start()
+
+    try:
+        wait_for_server(server)
+
+        client = ControlPlaneTransportClient(
+            host=server.host,
+            port=server.port,
+            ssl_context=create_client_ssl_context(),
+        )
+
+        request = ControlRequest(
+            command=command,
+            context=ControlContext(
+                caller_id="admin-client",
+                caller_type="automation",
+            ),
+            data=data,
+        )
+
+        result = client.execute(request)
+
+        assert result.success is True
+        assert result.command == command.value
+        assert target.started == []
+        assert target.stopped == []
+        assert target.restarted == []
+
+    finally:
+        server.stop()
+
+
+def test_security_backed_server_rejects_unauthenticated_commands() -> None:
+    target, server, _security = create_server()
+    server.start()
+
+    commands = (
+        KernelCommand.SERVICE_START,
+        KernelCommand.SERVICE_STOP,
+        KernelCommand.SERVICE_RESTART,
+        KernelCommand.SESSION_CREATE,
+        KernelCommand.SESSION_REVOKE,
+        KernelCommand.APPROVAL_LIST,
+        KernelCommand.APPROVAL_GET,
+        KernelCommand.APPROVAL_DECIDE,
+    )
+
+    try:
+        wait_for_server(server)
+
+        client = ControlPlaneTransportClient(
+            host=server.host,
+            port=server.port,
+            ssl_context=create_client_ssl_context(),
+        )
+
+        for command in commands:
+            data: dict[str, object] = {}
+            if command in {
+                KernelCommand.SERVICE_START,
+                KernelCommand.SERVICE_STOP,
+                KernelCommand.SERVICE_RESTART,
+            }:
+                data = {"service": "alpha"}
+
+            request = ControlRequest(
+                command=command,
+                context=ControlContext(
+                    caller_id="admin-client",
+                    caller_type="automation",
+                ),
+                data=data,
+            )
+
+            result = client.execute(request)
+            assert result.success is False, (
+                f"Unauthenticated command was unexpectedly accepted: "
+                f"{command.value}"
+            )
+
+        assert target.started == []
+        assert target.stopped == []
+        assert target.restarted == []
+
     finally:
         server.stop()

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
+from typing import Any, cast
 
 import pytest
 
@@ -10,6 +11,8 @@ from sentinel.control_plane.audit import (
     InMemoryControlAuditRecorder,
     PersistentControlAuditRecorder,
 )
+from sentinel.control_plane.audit_query import ControlAuditQuery
+from sentinel.control_plane.audit_store import ControlAuditStore
 
 
 def test_audit_event_defaults() -> None:
@@ -199,12 +202,24 @@ def test_in_memory_recorder_clear() -> None:
     assert recorder.events == ()
 
 def test_persistent_recorder_uses_store() -> None:
-    class StubStore:
+    class StubStore(ControlAuditStore):
         def __init__(self) -> None:
-            self.events = []
+            self._events: list[ControlAuditEvent] = []
+
+        def events(self) -> tuple[ControlAuditEvent, ...]:
+            return tuple(self._events)
 
         def append(self, event: ControlAuditEvent) -> None:
-            self.events.append(event)
+            self._events.append(event)
+
+        def query(
+            self,
+            query: ControlAuditQuery,
+        ) -> tuple[ControlAuditEvent, ...]:
+            return tuple(
+                event for event in self._events
+                if query.command is None or event.command == query.command
+            )
 
     store = StubStore()
 
@@ -219,13 +234,22 @@ def test_persistent_recorder_uses_store() -> None:
 
     recorder.record(event)
 
-    assert store.events == [event]
+    assert store.events() == (event,)
 
 
 def test_persistent_recorder_rejects_invalid_event() -> None:
-    class StubStore:
+    class StubStore(ControlAuditStore):
         def append(self, event: ControlAuditEvent) -> None:
             pass
+
+        def events(self) -> tuple[ControlAuditEvent, ...]:
+            return ()
+
+        def query(
+            self,
+            query: ControlAuditQuery,
+        ) -> tuple[ControlAuditEvent, ...]:
+            return ()
 
     recorder = PersistentControlAuditRecorder(
         StubStore()
@@ -245,7 +269,7 @@ def test_audit_event_data_cannot_be_mutated() -> None:
     )
 
     with pytest.raises(TypeError):
-        event.data["service"] = "memory"
+        cast(dict[str, Any], event.data)["service"] = "memory"
 
 
 def test_audit_event_nested_data_cannot_be_mutated() -> None:
@@ -258,10 +282,10 @@ def test_audit_event_nested_data_cannot_be_mutated() -> None:
     )
 
     with pytest.raises(TypeError):
-        event.data["metadata"]["role"] = "admin"
+        cast(dict[str, Any], event.data["metadata"])["role"] = "admin"
 
     with pytest.raises(AttributeError):
-        event.data["tags"].append("modified")
+        cast(list[str], event.data["tags"]).append("modified")
 
 
 def _concurrent_audit_event(index: int) -> ControlAuditEvent:
@@ -382,8 +406,8 @@ def test_audit_event_nested_data_is_isolated() -> None:
         data=data,
     )
 
-    data["request"]["service"] = "memory"
-    data["items"].append("three")
+    cast(dict[str, Any], data["request"])["service"] = "memory"
+    cast(list[str], data["items"]).append("three")
 
     assert event.data["request"]["service"] == "execution"
     assert event.data["items"] == ("one", "two")

@@ -23,3 +23,8 @@ control_plane:
     keyfile: secrets/tls/server-key.pem
   authentication:
     enabled: true
+
+# Production startup also requires SENTINEL_ADMIN_USERNAME and
+# SENTINEL_ADMIN_SECRET, plus an explicit security.action_policy.rules list.
+# Add only exact operations/resources that this deployment requires. See
+# docs/architecture/10-security.md for the schema and approval display rules.

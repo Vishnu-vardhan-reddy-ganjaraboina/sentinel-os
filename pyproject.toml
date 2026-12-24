@@ -17,6 +17,7 @@ dependencies = [
     "jsonschema>=4.23,<5",
     "PyYAML>=6.0",
     "cryptography>=45.0",
+    "keyring>=25.7,<26",
 ]
 
 [project.scripts]
@@ -123,7 +124,7 @@ ignore_missing_imports = true
 # -------------------------------------------------------------------
 
 [tool.setuptools]
-include-package-data = true
+include-package-data = false
 
 [tool.setuptools.packages.find]
 include = ["sentinel*"]
@@ -135,4 +136,6 @@ exclude = [
     "logs*",
     "tools*",
     "scripts*",
+    "**.tests",
+    "**.tests.*",
 ]

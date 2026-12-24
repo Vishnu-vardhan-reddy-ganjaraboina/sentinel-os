@@ -1,6 +1,15 @@
+jsonschema<5,>=4.23
+PyYAML>=6.0
+cryptography>=45.0
+keyring<26,>=25.7
 
 [dev]
 pytest>=9.0
 pytest-cov>=7.0
 ruff>=0.12
 mypy>=1.17
+types-jsonschema>=4.25
+types-PyYAML>=6.0
+
+[semantic]
+sentence-transformers<6,>=5

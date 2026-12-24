@@ -4,6 +4,7 @@ Kernel runtime service for the Sentinel Memory subsystem.
 
 from __future__ import annotations
 
+import builtins
 from datetime import timedelta
 from threading import RLock
 from typing import Any
@@ -14,6 +15,7 @@ from sentinel.memory.interfaces import MemoryEntry
 from sentinel.memory.lifecycle import MemoryLifecycle, RetentionPolicy
 from sentinel.memory.persistent_store import PersistentMemoryStore
 from sentinel.memory.service import MemoryService
+from sentinel.security.session import SecuritySession
 
 
 class MemoryRuntimeService(Service):
@@ -141,6 +143,70 @@ class MemoryRuntimeService(Service):
         """Return the number of stored memories."""
         return len(self._memory)
 
+    def create_for_session(
+        self,
+        session: SecuritySession,
+        memory_id: str,
+        content: Any,
+        *,
+        importance: int = 1,
+        memory_type: MemoryType = MemoryType.WORKING,
+        ttl: timedelta | None = None,
+    ) -> MemoryEntry:
+        return self._memory.create_for_session(
+            session, memory_id, content,
+            importance=importance, memory_type=memory_type, ttl=ttl,
+        )
+
+    def upsert_for_session(
+        self,
+        session: SecuritySession,
+        memory_id: str,
+        content: Any,
+        *,
+        importance: int = 1,
+        memory_type: MemoryType = MemoryType.WORKING,
+        ttl: timedelta | None = None,
+    ) -> MemoryEntry:
+        return self._memory.upsert_for_session(
+            session, memory_id, content,
+            importance=importance, memory_type=memory_type, ttl=ttl,
+        )
+
+    def get_for_session(
+        self, session: SecuritySession, memory_id: str
+    ) -> MemoryEntry:
+        return self._memory.get_for_session(session, memory_id)
+
+    def remove_for_session(self, session: SecuritySession, memory_id: str) -> None:
+        self._memory.remove_for_session(session, memory_id)
+
+    def search_for_session(
+        self, session: SecuritySession, keyword: str
+    ) -> builtins.list[MemoryEntry]:
+        return self._memory.search_for_session(session, keyword)
+
+    def exists_for_session(self, session: SecuritySession, memory_id: str) -> bool:
+        return self._memory.exists_for_session(session, memory_id)
+
+    def archive_for_session(
+        self, session: SecuritySession, memory_id: str
+    ) -> MemoryEntry:
+        return self._memory.archive_for_session(session, memory_id)
+
+    def delete_for_session(
+        self, session: SecuritySession, memory_id: str
+    ) -> MemoryEntry:
+        return self._memory.delete_for_session(session, memory_id)
+
+    def list_for_session(
+        self, session: SecuritySession
+    ) -> builtins.list[MemoryEntry]:
+        return self._memory.list_for_session(session)
+
+    def clear_for_session(self, session: SecuritySession) -> None:
+        self._memory.clear_for_session(session)
+
     def initialize(self) -> None:
         """
         Initialize memory resources and apply persistent-store lifecycle tasks.
@@ -154,7 +220,7 @@ class MemoryRuntimeService(Service):
 
             try:
                 self._memory.initialize()
-                store = self._memory.manager.store
+                store = self._memory._trusted_manager().store
                 if isinstance(store, PersistentMemoryStore):
                     lifecycle = MemoryLifecycle(store)
                     lifecycle.migrate()

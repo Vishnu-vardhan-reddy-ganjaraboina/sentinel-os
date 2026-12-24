@@ -11,6 +11,8 @@ from sentinel.plugins.exceptions import PluginCleanupError
 from sentinel.plugins.interfaces import Plugin
 from sentinel.plugins.loader import SentinelPluginLoader
 from sentinel.plugins.registry import SentinelPluginRegistry
+from sentinel.security.action_policy import ActionApproval, ActionOrigin
+from sentinel.security.identity import SecurityIdentity
 
 
 class PluginManager:
@@ -85,35 +87,117 @@ class PluginManager:
         with self._lock:
             return self._registry.get(name)
 
-    def load(self, name: str) -> None:
+    def load(
+        self,
+        name: str,
+        *,
+        identity: SecurityIdentity | None = None,
+        approval: ActionApproval | None = None,
+        origin: ActionOrigin = ActionOrigin.USER,
+    ) -> None:
         with self._lock:
             with self._registry._lifecycle_context():  # noqa: SLF001
                 plugin = self._registry.get(name)
-                self._loader.load(plugin)
+                if (
+                    identity is None
+                    and approval is None
+                    and origin is ActionOrigin.USER
+                ):
+                    self._loader.load(plugin)
+                else:
+                    self._loader.load(
+                        plugin,
+                        identity=identity,
+                        approval=approval,
+                        origin=origin,
+                    )
 
-    def enable(self, name: str) -> None:
+    def enable(
+        self,
+        name: str,
+        *,
+        identity: SecurityIdentity | None = None,
+        approval: ActionApproval | None = None,
+        origin: ActionOrigin = ActionOrigin.USER,
+    ) -> None:
         with self._lock:
             with self._registry._lifecycle_context():  # noqa: SLF001
                 plugin = self._registry.get(name)
-                self._loader.enable(plugin)
+                if (
+                    identity is None
+                    and approval is None
+                    and origin is ActionOrigin.USER
+                ):
+                    self._loader.enable(plugin)
+                else:
+                    self._loader.enable(
+                        plugin,
+                        identity=identity,
+                        approval=approval,
+                        origin=origin,
+                    )
 
-    def disable(self, name: str) -> None:
+    def disable(
+        self,
+        name: str,
+        *,
+        identity: SecurityIdentity | None = None,
+        approval: ActionApproval | None = None,
+        origin: ActionOrigin = ActionOrigin.USER,
+    ) -> None:
         with self._lock:
             with self._registry._lifecycle_context():  # noqa: SLF001
                 plugin = self._registry.get(name)
-                self._loader.disable(plugin)
+                if (
+                    identity is None
+                    and approval is None
+                    and origin is ActionOrigin.USER
+                ):
+                    self._loader.disable(plugin)
+                else:
+                    self._loader.disable(
+                        plugin,
+                        identity=identity,
+                        approval=approval,
+                        origin=origin,
+                    )
 
-    def unload(self, name: str) -> None:
+    def unload(
+        self,
+        name: str,
+        *,
+        identity: SecurityIdentity | None = None,
+        approval: ActionApproval | None = None,
+        origin: ActionOrigin = ActionOrigin.USER,
+    ) -> None:
         with self._lock:
             with self._registry._lifecycle_context():  # noqa: SLF001
                 plugin = self._registry.get(name)
-                self._loader.unload(plugin)
+                if (
+                    identity is None
+                    and approval is None
+                    and origin is ActionOrigin.USER
+                ):
+                    self._loader.unload(plugin)
+                else:
+                    self._loader.unload(
+                        plugin,
+                        identity=identity,
+                        approval=approval,
+                        origin=origin,
+                    )
 
     def plugins(self) -> list[Plugin]:
         with self._lock:
             return self._registry.all()
 
-    def clear(self) -> None:
+    def clear(
+        self,
+        *,
+        identity: SecurityIdentity | None = None,
+        approval: ActionApproval | None = None,
+        origin: ActionOrigin = ActionOrigin.USER,
+    ) -> None:
         """
         Clean up every registered plugin.
 
@@ -133,7 +217,7 @@ class PluginManager:
 
                 for plugin in plugins:
                     try:
-                        self._cleanup_plugin(plugin)
+                        self._cleanup_plugin(plugin, identity, approval, origin)
                     except Exception as exc:
                         failures.append(exc)
                         continue
@@ -161,21 +245,43 @@ class PluginManager:
                         "One or more plugins could not be cleaned up."
                     ) from group
 
-    def _cleanup_plugin(self, plugin: Plugin) -> None:
+    def _cleanup_plugin(
+        self,
+        plugin: Plugin,
+        identity: SecurityIdentity | None,
+        approval: ActionApproval | None,
+        origin: ActionOrigin,
+    ) -> None:
         """
         Clean up one plugin according to its current lifecycle state.
         """
         state = plugin.state
 
         if state == PluginState.ENABLED:
-            self._loader.disable(plugin)
+            if identity is None and approval is None and origin is ActionOrigin.USER:
+                self._loader.disable(plugin)
+            else:
+                self._loader.disable(
+                    plugin,
+                    identity=identity,
+                    approval=approval,
+                    origin=origin,
+                )
             state = plugin.state
 
         if state in {
             PluginState.LOADED,
             PluginState.DISABLED,
         }:
-            self._loader.unload(plugin)
+            if identity is None and approval is None and origin is ActionOrigin.USER:
+                self._loader.unload(plugin)
+            else:
+                self._loader.unload(
+                    plugin,
+                    identity=identity,
+                    approval=approval,
+                    origin=origin,
+                )
 
         elif state in {
             PluginState.REGISTERED,

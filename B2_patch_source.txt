@@ -1,0 +1,4296 @@
+===== B2 PATCH SOURCE CAPTURE =====
+
+===== FILE: .\sentinel\agent\lifecycle.py =====
+"""Trusted execution-lifecycle primitives for Agent dispatch hardening.
+
+This module is deliberately descriptive: it does not authorize actions, grant
+retries, or assert provenance. The caller at a trusted execution boundary must
+construct and validate the correlation record.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from enum import StrEnum
+from typing import Any
+
+
+class ExecutionLifecycle(StrEnum):
+    NOT_STARTED = "not_started"
+    STARTED = "started"
+    COMPLETED = "completed"
+    AMBIGUOUS = "ambiguous"
+
+
+class AuditLifecycle(StrEnum):
+    NOT_ATTEMPTED = "not_attempted"
+    SUCCEEDED = "succeeded"
+    FAILED = "failed"
+
+
+@dataclass(frozen=True, slots=True)
+class PreGrantCorrelation:
+    """Observability-only correlation before a dispatch grant exists."""
+
+    goal_id: str
+    plan_id: str
+    step_id: str
+    attempt_id: str
+    request_id: str
+    capability_id: str
+
+    def __post_init__(self) -> None:
+        for field in self.__dataclass_fields__:
+            value = getattr(self, field)
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(f"{field} must be a non-empty string")
+
+
+@dataclass(frozen=True, slots=True)
+class DispatchCorrelation:
+    goal_id: str
+    plan_id: str
+    step_id: str
+    attempt_id: str
+    request_id: str
+    capability_id: str
+    grant_id: str
+
+    def __post_init__(self) -> None:
+        for field in self.__dataclass_fields__:
+            value = getattr(self, field)
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(f"{field} must be a non-empty string")
+
+
+@dataclass(frozen=True, slots=True)
+class LifecycleEvidence:
+    correlation: DispatchCorrelation
+    execution: ExecutionLifecycle
+    audit: AuditLifecycle = AuditLifecycle.NOT_ATTEMPTED
+    detail: str | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.correlation, DispatchCorrelation):
+            raise TypeError("correlation must be DispatchCorrelation")
+        if not isinstance(self.execution, ExecutionLifecycle):
+            raise TypeError("execution must be ExecutionLifecycle")
+        if not isinstance(self.audit, AuditLifecycle):
+            raise TypeError("audit must be AuditLifecycle")
+        if self.detail is not None and not isinstance(self.detail, str):
+            raise TypeError("detail must be a string or None")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "correlation": {
+                name: getattr(self.correlation, name)
+                for name in self.correlation.__dataclass_fields__
+            },
+            "execution": self.execution.value,
+            "audit": self.audit.value,
+            "detail": self.detail,
+        }
+
+
+def classify_boundary_exception(*, callback_started: bool, callback_returned: bool) -> ExecutionLifecycle:
+    """Fail closed: exception evidence alone never implies no side effects."""
+    if callback_returned:
+        return ExecutionLifecycle.COMPLETED
+    if callback_started:
+        return ExecutionLifecycle.AMBIGUOUS
+    return ExecutionLifecycle.NOT_STARTED
+
+===== FILE: .\sentinel\orchestration\manager.py =====
+"""
+Manager for the Sentinel Orchestration subsystem.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from threading import Lock, RLock
+from typing import Any
+
+from sentinel.brain.intent_resolver import DefaultIntentResolver
+from sentinel.brain.manager import BrainManager
+from sentinel.capabilities.manager import CapabilityManager
+from sentinel.capabilities.validation import (
+    CapabilityArgumentValidationError,
+)
+from sentinel.knowledge.knowledge_service import KnowledgeService
+from sentinel.memory.service import MemoryService
+from sentinel.orchestration.exceptions import (
+    OrchestrationExecutionError,
+    OrchestrationValidationError,
+)
+from sentinel.orchestration.interfaces import (
+    OrchestrationRequest as OrchestrationRequestInterface,
+)
+from sentinel.orchestration.models import (
+    OrchestrationRequest,
+    OrchestrationResult,
+)
+from sentinel.security.action_policy import (
+    ActionApproval,
+    ActionOrigin,
+    ActionPolicy,
+    ActionPolicyError,
+)
+from sentinel.security.exceptions import AuthorizationError
+from sentinel.security.identity import SecurityIdentity
+from sentinel.security.manager import SecurityManager
+
+
+class OrchestrationManager:
+    """
+    High-level manager for orchestration operations.
+
+    The manager validates requests, retrieves relevant Memory and
+    Knowledge context, delegates reasoning to the Brain, authorizes
+    capability execution through Security, executes authorized
+    capabilities, and persists successful results in Memory.
+    """
+
+    def __init__(
+        self,
+        handler: Callable[[OrchestrationRequest], Any] | None = None,
+        brain: BrainManager | None = None,
+        capabilities: CapabilityManager | None = None,
+        security: SecurityManager | None = None,
+        identity: SecurityIdentity | None = None,
+        memory: MemoryService | None = None,
+        knowledge: KnowledgeService | None = None,
+        action_policy: ActionPolicy | None = None,
+    ) -> None:
+        self._handler = handler
+
+        self._state_lock = RLock()
+        self._request_locks: dict[str, tuple[Lock, int]] = {}
+
+        self._capabilities = (
+            capabilities
+            if capabilities is not None
+            else CapabilityManager(action_policy=action_policy)
+        )
+        self._brain = (
+            brain
+            if brain is not None
+            else BrainManager(
+                intent_resolver=DefaultIntentResolver(
+                    capabilities=self._capabilities,
+                )
+            )
+        )
+        effective_policy = (
+            action_policy
+            if action_policy is not None
+            else self._capabilities.action_policy
+        )
+        self._security = (
+            security
+            if security is not None
+            else effective_policy.security
+            if effective_policy is not None
+            else SecurityManager()
+        )
+        if (
+            effective_policy is not None
+            and effective_policy.security is not self._security
+        ):
+            raise ValueError(
+                "action_policy must use the orchestration SecurityManager."
+            )
+        if (
+            effective_policy is not None
+            and self._capabilities.action_policy is not None
+            and self._capabilities.action_policy is not effective_policy
+        ):
+            raise ValueError("CapabilityManager must use the same action policy.")
+        if effective_policy is not None:
+            self._capabilities._bind_action_policy(effective_policy)
+        self._action_policy = effective_policy
+
+        self._identity = identity
+
+        self._memory = (
+            memory
+            if memory is not None
+            else MemoryService()
+        )
+
+        self._knowledge = knowledge
+
+    @property
+    def handler(
+        self,
+    ) -> Callable[[OrchestrationRequest], Any] | None:
+        """Return the configured custom handler."""
+        with self._state_lock:
+            return self._handler
+
+    @property
+    def brain(self) -> BrainManager:
+        """Return the Brain manager."""
+        return self._brain
+
+    @property
+    def capabilities(self) -> CapabilityManager:
+        """Return the capability manager."""
+        return self._capabilities
+
+
+    @property
+    def identity(self) -> SecurityIdentity | None:
+        """Return the identity used for authorization."""
+        return self._identity
+
+    @property
+    def memory(self) -> MemoryService:
+        """Return the shared Memory service."""
+        return self._memory
+
+    @property
+    def knowledge(self) -> KnowledgeService | None:
+        """Return the shared Knowledge service."""
+        return self._knowledge
+
+    def execute(
+        self,
+        request: OrchestrationRequest,
+        *,
+        identity: SecurityIdentity | None = None,
+    ) -> OrchestrationResult:
+        """
+        Execute an orchestration request.
+
+        Requests sharing an ID are serialized. Different request IDs
+        may execute concurrently.
+        """
+        self._validate(request)
+        request_id = request.id
+
+        request_lock = self._acquire_request_lock(request_id)
+
+        try:
+            try:
+                handler = self.handler
+
+                if handler is not None:
+                    result = handler(request)
+                else:
+                    result = self._execute_with_brain(
+                        request,
+                        identity=(identity if identity is not None else self._identity),
+                    )
+
+            except AuthorizationError:
+                raise
+
+            except OrchestrationExecutionError:
+                raise
+
+            except Exception as exc:
+                raise OrchestrationExecutionError(
+                    f"Orchestration request '{request_id}' failed."
+                ) from exc
+
+            orchestration_result = OrchestrationResult(
+                request_id=request_id,
+                success=True,
+                data=result,
+            )
+
+            self._persist_result(orchestration_result)
+
+            return orchestration_result
+
+        finally:
+            self._release_request_lock(request_id, request_lock)
+
+    def execute_goal(
+        self,
+        request_id: str,
+        input: str,
+        context: dict[str, Any] | None = None,
+        *,
+        action_approval: ActionApproval | None = None,
+        identity: SecurityIdentity | None = None,
+    ) -> OrchestrationResult:
+        """
+        Resolve a user goal into an Intent and execute it.
+
+        Intent resolution is performed by the configured Brain manager.
+        Execution continues through the normal orchestration pipeline.
+        """
+        if not isinstance(request_id, str):
+            raise TypeError("request_id must be a string.")
+
+        if not request_id.strip():
+            raise ValueError("request_id must not be empty.")
+
+        if not isinstance(input, str):
+            raise TypeError("input must be a string.")
+
+        if not input.strip():
+            raise ValueError("input must not be empty.")
+
+        if context is not None and not isinstance(context, dict):
+            raise TypeError("context must be a dictionary or None.")
+
+        intent = self._brain.resolve_intent(
+            input=input,
+            context=context,
+        )
+
+        request = OrchestrationRequest(
+            request_id=request_id,
+            input=input,
+            context=context,
+            intent=intent,
+            action_approval=action_approval,
+        )
+
+        return self.execute(request, identity=identity)
+    def can_execute(
+        self,
+        request: OrchestrationRequest,
+    ) -> bool:
+        """
+        Return whether the request can be executed.
+        """
+        try:
+            self._validate(request)
+        except (TypeError, OrchestrationValidationError):
+            return False
+
+        return True
+
+    def _acquire_request_lock(self, request_id: str) -> Lock:
+        """
+        Acquire the lock associated with a request ID.
+
+        Reference counting keeps the lock registered while callers
+        are waiting for or holding it.
+        """
+        with self._state_lock:
+            entry = self._request_locks.get(request_id)
+
+            if entry is None:
+                request_lock = Lock()
+                self._request_locks[request_id] = (request_lock, 1)
+            else:
+                request_lock, users = entry
+                self._request_locks[request_id] = (
+                    request_lock,
+                    users + 1,
+                )
+
+        try:
+            request_lock.acquire()
+        except BaseException:
+            self._remove_request_lock_reference(
+                request_id,
+                request_lock,
+            )
+            raise
+
+        return request_lock
+
+    def _release_request_lock(
+        self,
+        request_id: str,
+        request_lock: Lock,
+    ) -> None:
+        """
+        Release a request lock and remove its reference.
+        """
+        request_lock.release()
+
+        self._remove_request_lock_reference(
+            request_id,
+            request_lock,
+        )
+
+    def _remove_request_lock_reference(
+        self,
+        request_id: str,
+        request_lock: Lock,
+    ) -> None:
+        """
+        Remove one reference and delete unused request locks.
+        """
+        with self._state_lock:
+            entry = self._request_locks.get(request_id)
+
+            if entry is None or entry[0] is not request_lock:
+                return
+
+            users = entry[1] - 1
+
+            if users == 0:
+                del self._request_locks[request_id]
+            else:
+                self._request_locks[request_id] = (
+                    request_lock,
+                    users,
+                )
+
+    def _execute_with_brain(
+        self,
+        request: OrchestrationRequest,
+        *,
+        identity: SecurityIdentity | None,
+    ) -> dict[str, Any]:
+        """
+        Execute a request through the Brain subsystem.
+
+        Relevant memories and knowledge are retrieved from their
+        shared services and made available to the Brain through
+        the execution context.
+        """
+        memories = self._memory.search(
+            str(request.input),
+        )
+
+        memory_context = [
+            memory.to_dict()
+            for memory in memories
+            if not memory.expired
+        ]
+
+        knowledge_context: list[dict[str, Any]] = []
+
+        if self._knowledge is not None:
+            chunks = self._knowledge.search(
+                str(request.input),
+            )
+
+            knowledge_context = [
+                {
+                    "id": chunk.id,
+                    "document_id": chunk.document_id,
+                    "text": chunk.text,
+                    "index": chunk.index,
+                    "metadata": chunk.metadata.copy(),
+                }
+                for chunk in chunks
+            ]
+
+        context_data = self._build_brain_context(
+            request=request,
+            memory_context=memory_context,
+            knowledge_context=knowledge_context,
+        )
+
+        context = self._brain.create_context(
+            context_id=request.id,
+            **context_data,
+        )
+
+        result = self._brain.execute(
+            request=request.input,
+            context=context,
+        )
+
+        if not isinstance(result, dict):
+            raise OrchestrationExecutionError(
+                "Brain returned an invalid execution result."
+            )
+
+        result_context = result.get("context")
+
+        if isinstance(result_context, dict):
+            result_context["memories"] = memory_context
+            result_context["knowledge"] = knowledge_context
+
+            result_data = result_context.get("data")
+            if isinstance(result_data, dict):
+                discovery = result_data.get("capability_discovery")
+                if (
+                    isinstance(discovery, dict)
+                    and discovery.get("selection_reason")
+                    == "needs_clarification"
+                ):
+                    missing = discovery.get("missing_required_arguments")
+                    capability_id = discovery.get("capability_id")
+
+                    if (
+                        isinstance(missing, list)
+                        and missing
+                        and all(isinstance(item, str) for item in missing)
+                        and isinstance(capability_id, str)
+                    ):
+                        names = ", ".join(missing)
+                        return {
+                            "status": "needs_clarification",
+                            "capability_id": capability_id,
+                            "missing_arguments": missing,
+                            "message": (
+                                "Please provide the required information: "
+                                f"{names}."
+                            ),
+                        }
+
+        return self._execute_plan(
+            result,
+            approval=getattr(request, "action_approval", None),
+            identity=identity,
+        )
+
+    def _execute_plan(
+        self,
+        result: dict[str, Any],
+        *,
+        approval: ActionApproval | None = None,
+        identity: SecurityIdentity | None,
+    ) -> dict[str, Any]:
+        """
+        Authorize and execute capability steps contained in a Brain result.
+        """
+        plan = result.get("plan")
+
+        if not isinstance(plan, dict):
+            raise OrchestrationExecutionError(
+                "Brain returned an invalid plan."
+            )
+
+        steps = plan.get("steps")
+
+        if not isinstance(steps, list):
+            raise OrchestrationExecutionError(
+                "Brain plan contains invalid steps."
+            )
+
+        capability_results: list[dict[str, Any]] = []
+
+        for step in steps:
+            if not isinstance(step, dict):
+                raise OrchestrationExecutionError(
+                    "Brain plan contains an invalid step."
+                )
+
+            capability_id = step.get("capability_id")
+
+            if capability_id is None:
+                continue
+
+            if not isinstance(capability_id, str) or not capability_id:
+                raise OrchestrationExecutionError(
+                    "Brain plan contains an invalid capability ID."
+                )
+
+            arguments = step.get("arguments", {})
+
+            if not isinstance(arguments, dict):
+                raise OrchestrationExecutionError(
+                    f"Arguments for capability '{capability_id}' "
+                    "must be a dictionary."
+                )
+
+            self._validate_capability(
+                capability_id,
+            )
+
+            try:
+                if identity is None:
+                    raise AuthorizationError(
+                        f"Identity is required to execute capability "
+                        f"{capability_id!r}."
+                    )
+                capability_result = self._capabilities._execute_with_origin(
+                    capability_id,
+                    identity=identity,
+                    approval=approval,
+                    origin=ActionOrigin.MODEL,
+                    **arguments,
+                )
+            except (ActionPolicyError, PermissionError, AuthorizationError) as exc:
+                raise AuthorizationError(
+                    f"Identity is not authorized to execute capability "
+                    f"{capability_id!r}."
+                ) from exc
+            except CapabilityArgumentValidationError as exc:
+                raise OrchestrationExecutionError(
+                    f"Invalid arguments for capability '{capability_id}': {exc}"
+                ) from exc
+            except Exception as exc:
+                raise OrchestrationExecutionError(
+                    f"Capability '{capability_id}' execution failed."
+                ) from exc
+
+            capability_results.append(
+                {
+                    "step": step.get("step"),
+                    "capability_id": capability_id,
+                    "result": capability_result,
+                }
+            )
+
+        if capability_results:
+            result["capability_results"] = capability_results
+
+        return result
+
+    def _validate_capability(
+        self,
+        capability_id: str,
+    ) -> None:
+        """
+        Validate that a capability exists and is enabled.
+
+        Capability validation is deliberately performed before
+        authorization and execution.
+        """
+        if not self._capabilities.exists(capability_id):
+            raise OrchestrationExecutionError(
+                f"Capability '{capability_id}' is not registered."
+            )
+
+        capability = self._capabilities.get(
+            capability_id,
+        )
+
+        if not capability.enabled:
+            raise OrchestrationExecutionError(
+                f"Capability '{capability_id}' is disabled."
+            )
+
+    def _persist_result(
+        self,
+        result: OrchestrationResult,
+    ) -> None:
+        """
+        Persist a successful orchestration result in shared Memory.
+        """
+        memory_id = f"orchestration:{result.request_id}"
+
+        self._memory.upsert(
+            memory_id=memory_id,
+            content=result.to_dict(),
+        )
+
+    def _validate(
+        self,
+        request: OrchestrationRequest,
+    ) -> None:
+        """
+        Validate an orchestration request.
+        """
+        if not isinstance(request, OrchestrationRequestInterface):
+            raise TypeError(
+                "request must implement OrchestrationRequest."
+            )
+
+        request_id = request.id
+
+        if not isinstance(request_id, str):
+            raise OrchestrationValidationError(
+                "Orchestration request ID must be a string."
+            )
+
+        if not request_id.strip():
+            raise OrchestrationValidationError(
+                "Orchestration request ID cannot be empty."
+            )
+
+        if not isinstance(request.input, str):
+            raise OrchestrationValidationError(
+                "Orchestration request input must be a string."
+            )
+
+        if not request.input.strip():
+            raise OrchestrationValidationError(
+                "Orchestration request input cannot be empty."
+            )
+
+        if not isinstance(request.context, dict):
+            raise OrchestrationValidationError(
+                "Orchestration request context must be a dictionary."
+            )
+
+    def _get_capability_context(
+        self,
+    ) -> list[dict[str, Any]]:
+        """
+        Return capability metadata for Brain planning.
+
+        Only descriptive metadata is exposed to the Brain.
+        Capability instances and executable methods are never placed
+        into the Brain context.
+        """
+        return [
+            {
+                "capability_id": capability.capability_id,
+                "name": capability.name,
+                "description": capability.description,
+                "version": capability.version,
+                "enabled": capability.enabled,
+                "metadata": capability.to_dict(),
+            }
+            for capability in self._capabilities.list()
+            if capability.enabled
+        ]
+
+    def _build_brain_context(
+        self,
+        request: OrchestrationRequest,
+        memory_context: list[dict[str, Any]],
+        knowledge_context: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        """
+        Build the context supplied to the Brain.
+
+        Intent provides structured defaults for Brain planning.
+        Explicit request context takes precedence over Intent-derived
+        values.
+        """
+        context_data: dict[str, Any] = {}
+
+        if request.intent is not None:
+            context_data.update(
+                dict(request.intent.context)
+            )
+
+            if request.intent.capability_id is not None:
+                context_data["capability_id"] = (
+                    request.intent.capability_id
+                )
+
+            context_data["capability_arguments"] = dict(
+                request.intent.arguments
+            )
+
+        context_data.update(request.context)
+
+        context_data["memories"] = memory_context
+        context_data["knowledge"] = knowledge_context
+        context_data["capabilities"] = self._get_capability_context()
+
+        return context_data
+
+===== FILE: .\sentinel\capabilities\manager.py =====
+"""
+Capability manager for the Sentinel Capabilities subsystem.
+"""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Mapping
+from typing import Any
+
+from sentinel.capabilities.capability import BaseCapability, _CapabilityDispatchGrant
+from sentinel.capabilities.exceptions import (
+    CapabilityDisabledError,
+    CapabilityExecutionError,
+    CapabilityNotFoundError,
+)
+from sentinel.capabilities.metadata import CapabilityMetadata
+from sentinel.capabilities.registry import CapabilityRegistry
+from sentinel.capabilities.validation import (
+    CapabilityArgumentValidationError,
+    validate_capability_arguments,
+)
+from sentinel.security.action_policy import (
+    ActionApproval,
+    ActionOrigin,
+    ActionPolicy,
+    ActionPolicyError,
+    ActionType,
+    ProposedAction,
+)
+from sentinel.security.identity import SecurityIdentity
+
+
+class CapabilityManager:
+    """
+    Manages capability execution.
+
+    The manager acts as the runtime layer between the registry
+    and the rest of Sentinel OS.
+    """
+
+    def __init__(
+        self,
+        registry: CapabilityRegistry | None = None,
+        *,
+        action_policy: ActionPolicy | None = None,
+    ) -> None:
+        self._registry = registry if registry is not None else CapabilityRegistry()
+        self._action_policy = action_policy
+
+    @property
+    def action_policy(self) -> ActionPolicy | None:
+        """Return the policy required for direct capability execution."""
+        return self._action_policy
+
+    def _bind_action_policy(self, action_policy: ActionPolicy) -> None:
+        """Bind a composition-supplied policy without replacing an existing one."""
+        if self._action_policy is not None and self._action_policy is not action_policy:
+            raise ValueError("CapabilityManager already uses another action policy.")
+        self._action_policy = action_policy
+
+    @property
+    def registry(self) -> CapabilityRegistry:
+        """Return the capability registry."""
+        return self._registry
+
+    def register(
+        self,
+        capability: BaseCapability,
+    ) -> None:
+        """Register a capability."""
+        self._registry.register(capability)
+
+    def unregister(
+        self,
+        capability_id: str,
+    ) -> None:
+        """Unregister a capability."""
+        self._registry.unregister(capability_id)
+
+    def get(self, capability_id: str) -> CapabilityMetadata:
+        """Return safe metadata, never the executable capability instance."""
+        return self._registry.get(capability_id)
+
+    def execute(
+        self,
+        capability_id: str,
+        *,
+        identity: SecurityIdentity | None = None,
+        approval: ActionApproval | None = None,
+        **kwargs: Any,
+    ) -> Any:
+        """Execute a registered capability by ID."""
+        capability = self._registry._get_instance(capability_id)
+        return self._execute_instance(
+            capability,
+            identity=identity,
+            approval=approval,
+            origin=ActionOrigin.USER,
+            **kwargs,
+        )
+
+    def _execute_admitted_instance(
+        self,
+        grant: _CapabilityDispatchGrant,
+    ) -> Any:
+        """Dispatch only a one-use grant created at final receipt admission."""
+        try:
+            return grant.capability._execute_admitted(grant)
+
+        except (
+            CapabilityDisabledError,
+            CapabilityNotFoundError,
+        ):
+            raise
+        except Exception:
+            message = f"Capability '{grant.capability.id}' failed."
+        raise CapabilityExecutionError(message)
+
+    def execute_instance(
+        self,
+        capability: BaseCapability,
+        *,
+        identity: SecurityIdentity | None = None,
+        approval: ActionApproval | None = None,
+        **kwargs: Any,
+    ) -> Any:
+        """Execute through the USER-origin action policy boundary."""
+        return self._execute_instance(
+            capability,
+            identity=identity,
+            approval=approval,
+            origin=ActionOrigin.USER,
+            **kwargs,
+        )
+
+    def _execute_with_origin(
+        self,
+        capability_id: str,
+        *,
+        identity: SecurityIdentity | None,
+        approval: ActionApproval | None,
+        origin: ActionOrigin,
+        **kwargs: Any,
+    ) -> Any:
+        """Trusted composition entrypoint for a non-USER origin."""
+        capability = self._registry._get_instance(capability_id)
+        return self._execute_instance(
+            capability,
+            identity=identity,
+            approval=approval,
+            origin=origin,
+            **kwargs,
+        )
+
+    def _execute_instance(
+        self,
+        capability: BaseCapability,
+        *,
+        identity: SecurityIdentity | None,
+        approval: ActionApproval | None,
+        origin: ActionOrigin,
+        **kwargs: Any,
+    ) -> Any:
+        """Internal dispatch with caller origin supplied by trusted composition."""
+        if not isinstance(capability, BaseCapability):
+            raise TypeError("capability must be a BaseCapability instance.")
+        metadata = self._registry._metadata_for(capability)
+        action = ProposedAction(
+            principal_id=identity.id if identity is not None else "anonymous",
+            action_type=ActionType.CAPABILITY,
+            operation=f"capability:{capability.id}",
+            resource=f"capability:{metadata.capability_id}@{metadata.version}",
+            arguments=kwargs,
+            origin=origin,
+        )
+        if self._action_policy is None:
+            raise PermissionError("Capability execution requires an action policy.")
+        normalized_arguments = _thaw_json(action.arguments)
+
+        def validate_arguments() -> None:
+            validate_capability_arguments(metadata.input_schema, normalized_arguments)
+
+        arguments_json = json.dumps(
+            normalized_arguments,
+            sort_keys=True,
+            separators=(",", ":"),
+            allow_nan=False,
+        ).encode("utf-8")
+        try:
+            receipt = self._action_policy.authorize_and_issue_receipt(
+                identity,
+                action,
+                approval=approval,
+                validate=validate_arguments,
+            )
+        except CapabilityArgumentValidationError:
+            self._action_policy.record_outcome(
+                identity,
+                action,
+                succeeded=False,
+                detail="invalid_arguments",
+                approval=approval,
+            )
+            raise
+        grants: list[_CapabilityDispatchGrant] = []
+
+        def commit_admission() -> bool:
+            if identity is None or self._action_policy is None:
+                raise ActionPolicyError(
+                    "Capability execution requires identity and policy."
+                )
+            grant = self._registry._issue_dispatch_grant(
+                capability,
+                arguments_json,
+                identity=identity,
+                action_policy=self._action_policy,
+                approval=approval,
+                origin=origin,
+            )
+            grants.append(grant)
+            return True
+
+        try:
+            committed = self._action_policy.consume_receipt(
+                receipt,
+                identity,
+                action,
+                on_admitted=commit_admission,
+            )
+            if not committed or not grants:
+                raise ActionPolicyError("Capability admission did not commit.")
+            policy_identity = identity
+            if policy_identity is None:
+                raise ActionPolicyError("An authenticated identity is required.")
+            self._action_policy.record_execution_started(
+                policy_identity,
+                action,
+                approval=approval,
+            )
+            result = self._execute_admitted_instance(grants.pop())
+        except ActionPolicyError:
+            raise
+        except Exception:
+            self._action_policy.record_outcome(
+                identity,
+                action,
+                succeeded=False,
+                detail="capability_failed",
+                approval=approval,
+            )
+            raise
+        self._action_policy.record_outcome(
+            identity,
+            action,
+            succeeded=True,
+            detail="completed",
+            approval=approval,
+        )
+        return result
+
+    def list(self) -> list[CapabilityMetadata]:
+        """Return detached metadata snapshots, never executable instances."""
+        return self._registry.list()
+
+    def exists(
+        self,
+        capability_id: str,
+    ) -> bool:
+        """Return True if the capability exists."""
+        return self._registry.exists(capability_id)
+
+    def clear(self) -> None:
+        """Remove all registered capabilities."""
+        self._registry.clear()
+
+
+def _thaw_json(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return {key: _thaw_json(item) for key, item in value.items()}
+    if isinstance(value, tuple):
+        return [_thaw_json(item) for item in value]
+    return value
+
+===== FILE: .\sentinel\capabilities\capability.py =====
+"""
+Base implementation of a Sentinel capability.
+"""
+
+from __future__ import annotations
+
+import json
+from abc import abstractmethod
+from collections.abc import Callable
+from contextvars import ContextVar
+from copy import deepcopy
+from functools import wraps
+from threading import Lock, RLock
+from typing import TYPE_CHECKING, Any
+from uuid import uuid4
+
+from sentinel.capabilities.exceptions import (
+    CapabilityDisabledError,
+)
+from sentinel.capabilities.interfaces import Capability
+from sentinel.capabilities.metadata import CapabilityMetadata
+
+if TYPE_CHECKING:
+    from sentinel.capabilities.registry import CapabilityRegistry
+    from sentinel.security.action_policy import (
+        ActionApproval,
+        ActionOrigin,
+        ActionPolicy,
+    )
+    from sentinel.security.identity import SecurityIdentity
+
+
+class _CapabilityExecutionContext:
+    """Permit exactly one call to the registered run implementation."""
+
+    def __init__(
+        self,
+        capability: BaseCapability,
+        token: object,
+        callback: object,
+        *,
+        identity: SecurityIdentity,
+        action_policy: ActionPolicy,
+        approval: ActionApproval | None,
+        origin: ActionOrigin,
+    ) -> None:
+        self.capability = capability
+        self.token = token
+        self.callback = callback
+        self.identity = identity
+        self.action_policy = action_policy
+        self.approval = approval
+        self.origin = origin
+        self._lock = Lock()
+        self._consumed = False
+
+    def consume(
+        self, capability: BaseCapability, token: object, callback: object
+    ) -> bool:
+        with self._lock:
+            if (
+                self._consumed
+                or self.capability is not capability
+                or self.token is not token
+                or self.callback is not callback
+            ):
+                return False
+            self._consumed = True
+            return True
+
+
+_ACTIVE_CAPABILITY_DISPATCH: ContextVar[
+    _CapabilityExecutionContext | None
+] = ContextVar("sentinel_active_capability_dispatch", default=None)
+
+
+class _CapabilityDispatchGrant:
+    """Private, one-use receipt result bound to one immutable invocation."""
+
+    __slots__ = (
+        "capability", "registry", "registry_token", "callback",
+        "arguments_json", "identity", "action_policy", "approval", "origin",
+        "lock", "consumed", "grant_id",
+    )
+
+    def __init__(
+        self,
+        capability: BaseCapability,
+        registry: CapabilityRegistry,
+        registry_token: object,
+        callback: Callable[..., Any],
+        arguments_json: bytes,
+        identity: SecurityIdentity,
+        action_policy: ActionPolicy,
+        approval: ActionApproval | None,
+        origin: ActionOrigin,
+    ) -> None:
+        self.capability = capability
+        self.registry = registry
+        self.registry_token = registry_token
+        self.callback = callback
+        self.arguments_json = arguments_json
+        self.identity = identity
+        self.action_policy = action_policy
+        self.approval = approval
+        self.origin = origin
+        self.lock = Lock()
+        self.grant_id = uuid4().hex
+        self.consumed = False
+
+    def consume(self, capability: BaseCapability, registry_token: object) -> None:
+        with self.lock:
+            if (
+                self.consumed
+                or self.capability is not capability
+                or self.registry_token is not registry_token
+            ):
+                raise PermissionError("Capability dispatch grant is invalid or spent.")
+            self.consumed = True
+
+
+class BaseCapability(Capability):
+    """
+    Base implementation for Sentinel capabilities.
+
+    Concrete capabilities should inherit from this class and implement
+    the `run()` method.
+    """
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        super().__init_subclass__(**kwargs)
+        for method_name in ("run", "execute"):
+            implementation = cls.__dict__.get(method_name)
+            if implementation is None or not callable(implementation):
+                continue
+
+            @wraps(implementation)
+            def guarded(
+                self: BaseCapability,
+                *args: Any,
+                __implementation: Callable[..., Any] = implementation,
+                **call_kwargs: Any,
+            ) -> Any:
+                active = _ACTIVE_CAPABILITY_DISPATCH.get()
+                if (
+                    active is None
+                    or not active.consume(
+                        self, self._registry_token, __implementation
+                    )
+                ):
+                    raise PermissionError(
+                        "Capabilities must be executed through an authorized manager."
+                    )
+                return __implementation(self, *args, **call_kwargs)
+
+            if getattr(implementation, "__isabstractmethod__", False):
+                guarded.__isabstractmethod__ = True  # type: ignore[attr-defined]
+            setattr(cls, method_name, guarded)
+
+    def __init__(
+        self,
+        metadata: CapabilityMetadata,
+    ) -> None:
+        if not isinstance(metadata, CapabilityMetadata):
+            raise TypeError(
+                "metadata must be a CapabilityMetadata instance."
+            )
+
+        self._metadata = deepcopy(metadata)
+        self._state_lock = RLock()
+        self._registry_owner: CapabilityRegistry | None = None
+        self._registry_token: object | None = None
+
+    @property
+    def metadata(self) -> CapabilityMetadata:
+        """Return an isolated snapshot of the capability metadata."""
+        with self._state_lock:
+            return deepcopy(self._metadata)
+
+    @property
+    def id(self) -> str:
+        return self._metadata.capability_id
+
+    @property
+    def name(self) -> str:
+        return self._metadata.name
+
+    @property
+    def description(self) -> str:
+        return self._metadata.description
+
+    @property
+    def version(self) -> str:
+        return self._metadata.version
+
+    @property
+    def enabled(self) -> bool:
+        with self._state_lock:
+            return self._metadata.enabled
+
+    def enable(self) -> None:
+        with self._state_lock:
+            self._metadata.enabled = True
+
+    def disable(self) -> None:
+        with self._state_lock:
+            self._metadata.enabled = False
+
+    def _admit_execution(self) -> None:
+        """Admit execution only while the capability is enabled."""
+        with self._state_lock:
+            if not self._metadata.enabled:
+                raise CapabilityDisabledError(
+                    f"Capability '{self.id}' is disabled."
+                )
+
+    def _bind_registry(self, registry: CapabilityRegistry) -> object:
+        with self._state_lock:
+            if (
+                self._registry_owner is not None
+                and self._registry_owner is not registry
+            ):
+                raise PermissionError(
+                    "Capability is already owned by another registry."
+                )
+            if self._registry_token is None:
+                self._registry_owner = registry
+                self._registry_token = object()
+            return self._registry_token
+
+    def _unbind_registry(
+        self, registry: CapabilityRegistry, registry_token: object
+    ) -> None:
+        with self._state_lock:
+            if (
+                self._registry_owner is not registry
+                or self._registry_token is not registry_token
+            ):
+                raise PermissionError("Capability registry ownership mismatch.")
+            self._registry_owner = None
+            self._registry_token = None
+
+    def _capture_run_callback(self) -> Callable[..., Any]:
+        callback = self.run
+        if getattr(callback, "__self__", None) is not self:
+            raise TypeError("Capability run must be a bound instance method.")
+        return callback
+
+    def _execute_admitted(
+        self, grant: _CapabilityDispatchGrant | None = None
+    ) -> Any:
+        """Run only a manager-created grant after ActionPolicy receipt use."""
+        if not isinstance(grant, _CapabilityDispatchGrant):
+            raise PermissionError("A validated capability admission grant is required.")
+        with self._state_lock:
+            registry_token = self._registry_token
+        if registry_token is None:
+            raise PermissionError("Capability is not bound to a registry.")
+        grant.registry._consume_grant(grant, self, registry_token)
+        with self._state_lock:
+            registry = self._registry_owner
+            enabled = self._metadata.enabled
+        if registry_token is None or registry is None or not enabled:
+            grant.registry._release_grant(self, grant.registry_token)
+            raise CapabilityDisabledError("Capability is no longer enabled.")
+        if grant.registry is not registry:
+            grant.registry._release_grant(self, grant.registry_token)
+            raise PermissionError("Capability grant belongs to another registry.")
+        arguments = json.loads(grant.arguments_json)
+        if type(arguments) is not dict:
+            grant.registry._release_grant(self, registry_token)
+            raise PermissionError("Capability grant arguments are invalid.")
+        dispatch = _ACTIVE_CAPABILITY_DISPATCH.set(
+            _CapabilityExecutionContext(
+                self,
+                registry_token,
+                getattr(
+                    getattr(grant.callback, "__func__", None),
+                    "__wrapped__",
+                    None,
+                ),
+                identity=grant.identity,
+                action_policy=grant.action_policy,
+                approval=grant.approval,
+                origin=grant.origin,
+            )
+        )
+        try:
+            return grant.callback(**arguments)
+        finally:
+            _ACTIVE_CAPABILITY_DISPATCH.reset(dispatch)
+            grant.registry._release_grant(self, registry_token)
+
+    def execute(self, **kwargs: Any) -> Any:
+        """Reject direct execution outside CapabilityManager admission."""
+        raise PermissionError(
+            "Capabilities must be executed through an authorized manager."
+        )
+
+    @abstractmethod
+    def run(
+        self,
+        **kwargs: Any,
+    ) -> Any:
+        """
+        Execute the concrete capability.
+        """
+
+
+def _current_capability_policy_context() -> _CapabilityExecutionContext:
+    """Return trusted admission context to an authorized capability adapter."""
+    context = _ACTIVE_CAPABILITY_DISPATCH.get()
+    if context is None:
+        raise PermissionError("Capability execution context is not admitted.")
+    return context
+
+
+
+===== FILE: .\sentinel\capabilities\registry.py =====
+"""
+Capability registry for the Sentinel Capabilities subsystem.
+
+The registry is responsible for:
+- capability registration
+- capability removal
+- capability lookup
+- capability discovery
+- thread-safe access
+- stable snapshots for readers
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from copy import deepcopy
+from dataclasses import dataclass
+from threading import RLock
+from typing import Any
+
+from sentinel.capabilities.capability import (
+    BaseCapability,
+    _CapabilityDispatchGrant,
+)
+from sentinel.capabilities.constants import CapabilityCategory
+from sentinel.capabilities.exceptions import (
+    CapabilityAlreadyExistsError,
+    CapabilityNotFoundError,
+)
+from sentinel.capabilities.metadata import CapabilityMetadata
+from sentinel.security.action_policy import (
+    ActionApproval,
+    ActionOrigin,
+    ActionPolicy,
+)
+from sentinel.security.identity import SecurityIdentity
+
+CapabilityList = list[CapabilityMetadata]
+
+
+@dataclass(slots=True)
+class _CapabilityRegistration:
+    capability: BaseCapability
+    metadata: CapabilityMetadata
+    callback: Callable[..., Any]
+    token: object
+
+
+class CapabilityRegistry:
+    """
+    Thread-safe registry for Sentinel capabilities.
+
+    Concurrency model
+    -----------------
+    Mutating operations are protected by an RLock.
+
+    Read operations take the same lock while accessing the underlying
+    dictionary. Collection-returning operations return snapshots so the
+    caller never receives a live view of the registry.
+
+    The lock is never held while a caller consumes an iterator or while
+    a capability executes.
+    """
+
+    def __init__(self) -> None:
+        self._capabilities: dict[str, _CapabilityRegistration] = {}
+        self._active_grants: dict[object, tuple[BaseCapability, int]] = {}
+        self._pending_grants: dict[int, _CapabilityDispatchGrant] = {}
+        self._lock = RLock()
+
+    def register(
+        self,
+        capability: BaseCapability,
+    ) -> None:
+        """
+        Register a capability.
+
+        Raises
+        ------
+        CapabilityAlreadyExistsError
+            If another capability with the same ID is already registered.
+        """
+        if not isinstance(capability, BaseCapability):
+            raise TypeError(
+                "capability must be an instance of BaseCapability."
+            )
+
+        capability_id = capability.id
+        metadata = capability.metadata
+        callback = capability._capture_run_callback()
+
+        with self._lock:
+            if capability_id in self._capabilities:
+                raise CapabilityAlreadyExistsError(
+                    f"Capability '{capability_id}' already exists."
+                )
+
+            token = capability._bind_registry(self)
+            self._capabilities[capability_id] = _CapabilityRegistration(
+                capability=capability,
+                metadata=metadata,
+                callback=callback,
+                token=token,
+            )
+
+    def unregister(
+        self,
+        capability_id: str,
+    ) -> None:
+        """
+        Remove a capability.
+
+        Raises
+        ------
+        CapabilityNotFoundError
+            If the capability is not registered.
+        """
+        self._validate_capability_id(capability_id)
+
+        with self._lock:
+            registration = self._capabilities.get(capability_id)
+            if registration is None:
+                raise CapabilityNotFoundError(capability_id)
+
+            del self._capabilities[capability_id]
+            if registration.token not in self._active_grants:
+                registration.capability._unbind_registry(self, registration.token)
+
+    def get(
+        self,
+        capability_id: str,
+    ) -> CapabilityMetadata:
+        """
+        Return a detached metadata snapshot for a registered capability.
+
+        Raises
+        ------
+        CapabilityNotFoundError
+            If the capability is not registered.
+        """
+        self._validate_capability_id(capability_id)
+
+        with self._lock:
+            try:
+                return self._capabilities[capability_id].capability.metadata
+            except KeyError as exc:
+                raise CapabilityNotFoundError(
+                    capability_id
+                ) from exc
+
+    def exists(
+        self,
+        capability_id: str,
+    ) -> bool:
+        """
+        Check whether a capability is registered.
+        """
+        self._validate_capability_id(capability_id)
+
+        with self._lock:
+            return capability_id in self._capabilities
+
+    def list(
+        self,
+    ) -> CapabilityList:
+        """
+        Return stable detached metadata snapshots for registered capabilities.
+        """
+        with self._lock:
+            return [item.capability.metadata for item in self._capabilities.values()]
+
+    def list_by_category(
+        self,
+        category: CapabilityCategory,
+    ) -> CapabilityList:
+        """
+        Return a stable snapshot of capabilities in a category.
+        """
+        if not isinstance(category, CapabilityCategory):
+            raise TypeError(
+                "category must be a CapabilityCategory."
+            )
+
+        with self._lock:
+            return [
+                registration.capability.metadata
+                for registration in self._capabilities.values()
+                if registration.metadata.category == category
+            ]
+
+    @contextmanager
+    def execution_admission(
+        self,
+        capability: BaseCapability,
+    ) -> Iterator[None]:
+        """Admit execution only for the currently registered instance."""
+        with self._lock:
+            registration = self._capabilities.get(capability.id)
+            if registration is None or registration.capability is not capability:
+                raise CapabilityNotFoundError(capability.id)
+            capability._admit_execution()
+
+        # Once admitted, an execution may finish after unregistering.
+        yield
+
+    def clear(self) -> None:
+        """
+        Remove all registered capabilities.
+        """
+        with self._lock:
+            registrations = tuple(self._capabilities.values())
+            self._capabilities.clear()
+            for registration in registrations:
+                if registration.token not in self._active_grants:
+                    registration.capability._unbind_registry(
+                        self, registration.token
+                    )
+
+    def _get_instance(self, capability_id: str) -> BaseCapability:
+        self._validate_capability_id(capability_id)
+        with self._lock:
+            try:
+                return self._capabilities[capability_id].capability
+            except KeyError as exc:
+                raise CapabilityNotFoundError(capability_id) from exc
+
+    def _metadata_for(self, capability: BaseCapability) -> CapabilityMetadata:
+        with self._lock:
+            registration = self._capabilities.get(capability.id)
+            if registration is None or registration.capability is not capability:
+                raise CapabilityNotFoundError(capability.id)
+            return deepcopy(registration.metadata)
+
+    def _issue_dispatch_grant(
+        self,
+        capability: BaseCapability,
+        arguments_json: bytes,
+        *,
+        identity: SecurityIdentity,
+        action_policy: ActionPolicy,
+        approval: ActionApproval | None,
+        origin: ActionOrigin,
+    ) -> _CapabilityDispatchGrant:
+        with self._lock:
+            registration = self._capabilities.get(capability.id)
+            if registration is None or registration.capability is not capability:
+                raise CapabilityNotFoundError(capability.id)
+            if (
+                capability.id != registration.metadata.capability_id
+                or capability.version != registration.metadata.version
+            ):
+                raise CapabilityNotFoundError(capability.id)
+            callback = capability._capture_run_callback()
+            if (
+                getattr(callback, "__self__", None) is not capability
+                or getattr(callback, "__func__", None)
+                is not getattr(registration.callback, "__func__", None)
+            ):
+                raise PermissionError("Registered capability callback was replaced.")
+            capability._admit_execution()
+            grant = _CapabilityDispatchGrant(
+                capability,
+                self,
+                registration.token,
+                registration.callback,
+                arguments_json,
+                identity,
+                action_policy,
+                approval,
+                origin,
+            )
+            active = self._active_grants.get(registration.token)
+            self._active_grants[registration.token] = (
+                capability,
+                1 if active is None else active[1] + 1,
+            )
+            self._pending_grants[id(grant)] = grant
+            return grant
+
+    def _consume_grant(
+        self,
+        grant: _CapabilityDispatchGrant,
+        capability: BaseCapability,
+        registry_token: object,
+    ) -> None:
+        """Atomically consume an exact pending grant issued by this registry."""
+        with self._lock:
+            pending = self._pending_grants.pop(id(grant), None)
+            active = self._active_grants.get(registry_token)
+            if (
+                pending is not grant
+                or active is None
+                or active[0] is not capability
+                or grant.capability is not capability
+                or grant.registry is not self
+                or grant.registry_token is not registry_token
+            ):
+                raise PermissionError("Capability dispatch grant is invalid or spent.")
+            grant.consume(capability, registry_token)
+
+    def _release_grant(
+        self,
+        capability: BaseCapability,
+        registry_token: object,
+    ) -> None:
+        with self._lock:
+            active = self._active_grants.get(registry_token)
+            if active is None or active[0] is not capability:
+                return
+            if active[1] > 1:
+                self._active_grants[registry_token] = (capability, active[1] - 1)
+                return
+            self._active_grants.pop(registry_token, None)
+            if not any(
+                registration.capability is capability
+                and registration.token is registry_token
+                for registration in self._capabilities.values()
+            ):
+                capability._unbind_registry(self, registry_token)
+
+    def __contains__(
+        self,
+        capability_id: str,
+    ) -> bool:
+        """
+        Support ``capability_id in registry``.
+        """
+        self._validate_capability_id(capability_id)
+
+        with self._lock:
+            return capability_id in self._capabilities
+
+    def __len__(self) -> int:
+        """
+        Return the number of registered capabilities.
+        """
+        with self._lock:
+            return len(self._capabilities)
+
+    def __iter__(self) -> Iterator[CapabilityMetadata]:
+        """
+        Iterate over a stable snapshot of detached capability metadata.
+
+        The registry lock is released before the caller consumes the
+        iterator. Therefore concurrent registration/unregistration cannot
+        invalidate the iterator.
+        """
+        with self._lock:
+            snapshot = tuple(
+                item.capability.metadata for item in self._capabilities.values()
+            )
+
+        return iter(snapshot)
+
+    @staticmethod
+    def _validate_capability_id(
+        capability_id: str,
+    ) -> None:
+        """
+        Validate a capability identifier.
+        """
+        if not isinstance(capability_id, str):
+            raise TypeError(
+                "capability_id must be a string."
+            )
+
+        if not capability_id.strip():
+            raise ValueError(
+                "capability_id cannot be empty."
+            )
+
+===== RELATED TEST FILES =====
+
+===== FILE: .\tests\agent\test_lifecycle_primitives.py =====
+import pytest
+from sentinel.agent.lifecycle import (
+    AuditLifecycle, DispatchCorrelation, ExecutionLifecycle, LifecycleEvidence,
+    classify_boundary_exception,
+)
+
+
+def correlation():
+    return DispatchCorrelation("g", "p", "s", "a", "r", "c", "grant")
+
+
+def test_correlation_rejects_empty_fields():
+    with pytest.raises(ValueError):
+        DispatchCorrelation("g", "p", "s", "a", "r", "", "grant")
+
+
+def test_evidence_is_immutable_and_serializable():
+    ev = LifecycleEvidence(correlation(), ExecutionLifecycle.AMBIGUOUS,
+                          AuditLifecycle.FAILED, "audit unavailable")
+    assert ev.to_dict()["execution"] == "ambiguous"
+    assert ev.to_dict()["audit"] == "failed"
+    with pytest.raises((AttributeError, TypeError)):
+        ev.execution = ExecutionLifecycle.COMPLETED
+
+
+def test_exception_before_callback_is_not_started():
+    assert classify_boundary_exception(callback_started=False, callback_returned=False) is ExecutionLifecycle.NOT_STARTED
+
+
+def test_exception_after_start_is_ambiguous_not_failed_or_retryable():
+    assert classify_boundary_exception(callback_started=True, callback_returned=False) is ExecutionLifecycle.AMBIGUOUS
+
+
+def test_returned_callback_is_completed_even_if_audit_fails_later():
+    ev = LifecycleEvidence(correlation(), ExecutionLifecycle.COMPLETED, AuditLifecycle.FAILED)
+    assert ev.execution is ExecutionLifecycle.COMPLETED
+    assert ev.audit is AuditLifecycle.FAILED
+
+===== FILE: .\tests\agent\test_execution_adapter.py =====
+from sentinel.agent.contracts import AgentStep
+from sentinel.agent.execution_adapter import AgentExecutionAdapter
+from sentinel.orchestration.models import OrchestrationResult
+from sentinel.orchestration.service import OrchestrationService
+from sentinel.security.action_policy import ActionApproval
+
+
+def test_adapter_builds_request_and_dispatches(monkeypatch) -> None:
+    service = OrchestrationService()
+    captured = {}
+
+    def fake_execute(request, *, identity=None):
+        captured["request"] = request
+        captured["identity"] = identity
+        return OrchestrationResult(
+            request_id=request.id,
+            success=True,
+            data={"accepted": True},
+        )
+
+    monkeypatch.setattr(service, "execute", fake_execute)
+
+    adapter = AgentExecutionAdapter(service)
+
+    step = AgentStep(
+        step_id="step.1",
+        description="Echo a message",
+        capability_id="system.echo",
+        arguments={"message": "hello"},
+    )
+
+    result = adapter.execute_step(
+        step,
+        request_id="agent.goal1.iter1.step1",
+        context={"source": "agent"},
+    )
+
+    request = captured["request"]
+
+    assert request.id == "agent.goal1.iter1.step1"
+    assert request.input == "Echo a message"
+    assert request.context["capability_id"] == "system.echo"
+    assert request.context["capability_arguments"] == {
+        "message": "hello"
+    }
+    assert request.context["source"] == "agent"
+    assert request.context["agent"]["step_id"] == "step.1"
+    assert captured["identity"] is None
+    assert result.success is True
+
+
+def test_adapter_propagates_identity_and_approval(monkeypatch) -> None:
+    service = OrchestrationService()
+    captured = {}
+
+    def fake_execute(request, *, identity=None):
+        captured["request"] = request
+        captured["identity"] = identity
+        return OrchestrationResult(
+            request_id=request.id,
+            success=True,
+        )
+
+    monkeypatch.setattr(service, "execute", fake_execute)
+
+    adapter = AgentExecutionAdapter(service)
+
+    step = AgentStep(
+        step_id="step.approval",
+        description="Approved test step",
+        capability_id="system.echo",
+        arguments={"message": "approved"},
+    )
+
+    approval = ActionApproval("approval-1")
+    identity = object()
+
+    adapter.execute_step(
+        step,
+        request_id="agent.approval.test",
+        identity=identity,
+        action_approval=approval,
+    )
+
+    assert captured["identity"] is identity
+    assert captured["request"].action_approval is approval
+
+
+def test_adapter_rejects_invalid_step() -> None:
+    adapter = AgentExecutionAdapter(OrchestrationService())
+
+    try:
+        adapter.execute_step(
+            "invalid",
+            request_id="agent.invalid",
+        )
+    except TypeError:
+        pass
+    else:
+        raise AssertionError("Expected TypeError")
+
+
+def test_adapter_rejects_empty_request_id() -> None:
+    adapter = AgentExecutionAdapter(OrchestrationService())
+
+    step = AgentStep(
+        step_id="step.1",
+        description="Test",
+        capability_id="system.echo",
+        arguments={},
+    )
+
+    try:
+        adapter.execute_step(step, request_id=" ")
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("Expected ValueError")
+
+def test_adapter_rejects_mismatched_result_request_id(monkeypatch) -> None:
+    service = OrchestrationService()
+
+    def fake_execute(request, *, identity=None):
+        return OrchestrationResult(
+            request_id="different.request",
+            success=True,
+            data={"accepted": True},
+        )
+
+    monkeypatch.setattr(service, "execute", fake_execute)
+    adapter = AgentExecutionAdapter(service)
+
+    step = AgentStep(
+        step_id="step.binding",
+        description="Test binding",
+        capability_id="system.echo",
+        arguments={"message": "hello"},
+    )
+
+    try:
+        adapter.execute_step(step, request_id="agent.expected")
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("Expected mismatched request ID to be rejected")
+
+
+def test_adapter_rejects_invalid_result_type(monkeypatch) -> None:
+    service = OrchestrationService()
+
+    def fake_execute(request, *, identity=None):
+        return {"request_id": request.id, "success": True}
+
+    monkeypatch.setattr(service, "execute", fake_execute)
+    adapter = AgentExecutionAdapter(service)
+
+    step = AgentStep(
+        step_id="step.invalid-result",
+        description="Test invalid result",
+        capability_id="system.echo",
+        arguments={},
+    )
+
+    try:
+        adapter.execute_step(step, request_id="agent.invalid-result")
+    except TypeError:
+        pass
+    else:
+        raise AssertionError("Expected invalid result type to be rejected")
+
+def test_adapter_propagates_pre_grant_correlation_without_context_leakage(
+    monkeypatch,
+) -> None:
+    from sentinel.agent.lifecycle import PreGrantCorrelation
+
+    service = OrchestrationService()
+    captured = {}
+
+    def fake_execute(request, *, identity=None):
+        captured["request"] = request
+        return OrchestrationResult(
+            request_id=request.id,
+            success=True,
+        )
+
+    monkeypatch.setattr(service, "execute", fake_execute)
+
+    adapter = AgentExecutionAdapter(service)
+    step = AgentStep(
+        step_id="step.correlation",
+        description="Correlation test",
+        capability_id="system.echo",
+        arguments={"message": "hello"},
+    )
+
+    correlation = PreGrantCorrelation(
+        goal_id="goal-1",
+        plan_id="plan-1",
+        step_id="step.correlation",
+        attempt_id="attempt-1",
+        request_id="request-1",
+        capability_id="system.echo",
+    )
+
+    adapter.execute_step(
+        step,
+        request_id="request-1",
+        context={"source": "agent"},
+        pre_grant_correlation=correlation,
+    )
+
+    request = captured["request"]
+
+    assert request.metadata is correlation
+    assert request.id == correlation.request_id
+    assert request.context["source"] == "agent"
+    assert request.context["capability_id"] == "system.echo"
+    assert request.context["capability_arguments"] == {"message": "hello"}
+    assert "goal_id" not in request.context
+    assert "attempt_id" not in request.context
+    assert request.input == "Correlation test"
+
+===== FILE: .\tests\orchestration\test_manager.py =====
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier, Event, Lock
+
+import pytest
+
+from sentinel.brain.constants import PlanStatus
+from sentinel.brain.intent import Intent
+from sentinel.brain.manager import BrainManager
+from sentinel.capabilities.capability import BaseCapability
+from sentinel.capabilities.constants import CapabilityCategory
+from sentinel.capabilities.manager import CapabilityManager
+from sentinel.capabilities.metadata import CapabilityMetadata
+from sentinel.orchestration.exceptions import (
+    OrchestrationExecutionError,
+    OrchestrationValidationError,
+)
+from sentinel.orchestration.manager import OrchestrationManager
+from sentinel.orchestration.models import OrchestrationRequest
+from sentinel.security.action_policy import (
+    ActionPolicy,
+    ActionRisk,
+    ActionRule,
+    ActionType,
+    InMemoryActionAuditRecorder,
+)
+from sentinel.security.constants import Permission, Role
+from sentinel.security.credentials import SecurityCredentials
+from sentinel.security.exceptions import AuthorizationError
+from sentinel.security.identity import SecurityIdentity
+from sentinel.security.manager import SecurityManager
+
+
+class EchoCapability(BaseCapability):
+    """Safe test capability for orchestration integration."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            CapabilityMetadata(
+                capability_id="system.echo",
+                name="System Echo",
+                description="Returns the supplied message.",
+                category=CapabilityCategory.CUSTOM,
+            )
+        )
+
+    def run(
+        self,
+        **kwargs: object,
+    ) -> dict[str, object]:
+        return dict(kwargs)
+
+
+def create_authorized_security() -> tuple[
+    SecurityManager,
+    SecurityIdentity,
+]:
+    """Create security configuration allowing capability execution."""
+    security = SecurityManager()
+
+    security.grant(
+        Role.USER,
+        [Permission.EXECUTE],
+    )
+
+    identity = SecurityIdentity(
+        "user.1",
+        "Test User",
+        {Role.USER},
+    )
+    security.register_identity(
+        identity,
+        SecurityCredentials("user.1", "test-password"),
+    )
+
+    return security, identity
+
+
+def create_action_policy(security: SecurityManager) -> ActionPolicy:
+    return ActionPolicy(
+        security,
+        (
+            ActionRule(
+                ActionType.CAPABILITY,
+                "capability:system.echo",
+                risk=ActionRisk.LOW,
+                resource_prefix="capability:system.echo@",
+            ),
+        ),
+        audit_recorder=InMemoryActionAuditRecorder(),
+    )
+
+
+def test_handler_property() -> None:
+    def handler(request: OrchestrationRequest) -> str:
+        return str(request.input)
+
+    manager = OrchestrationManager(handler)
+
+    assert manager.handler is handler
+
+
+def test_brain_property() -> None:
+    brain = BrainManager()
+
+    manager = OrchestrationManager(brain=brain)
+
+    assert manager.brain is brain
+
+
+def test_execute_with_handler() -> None:
+    def handler(request: OrchestrationRequest) -> dict[str, object]:
+        return {
+            "input": request.input,
+            "context": request.context,
+        }
+
+    manager = OrchestrationManager(handler)
+
+    request = OrchestrationRequest(
+        request_id="req.1",
+        input="hello",
+        context={"user": "Sentinel"},
+    )
+
+    result = manager.execute(request)
+
+    assert result.request_id == "req.1"
+    assert result.success is True
+    assert result.data == {
+        "input": "hello",
+        "context": {"user": "Sentinel"},
+    }
+    assert result.error is None
+
+
+def test_execute_with_brain() -> None:
+    manager = OrchestrationManager()
+
+    request = OrchestrationRequest(
+        request_id="req.1",
+        input="hello",
+        context={"user": "Sentinel"},
+    )
+
+    result = manager.execute(request)
+
+    assert result.request_id == "req.1"
+    assert result.success is True
+
+    assert isinstance(result.data, dict)
+    assert result.data["request"] == "hello"
+    assert result.data["success"] is True
+
+    plan = result.data["plan"]
+
+    assert plan["context_id"] == "req.1"
+    assert plan["status"] == PlanStatus.COMPLETED
+
+
+
+def test_execute_rejects_invalid_brain_result(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    manager = OrchestrationManager()
+
+    def invalid_execute(
+        *,
+        request: str,
+        context: object,
+    ) -> None:
+        return None
+
+    monkeypatch.setattr(
+        manager.brain,
+        "execute",
+        invalid_execute,
+    )
+
+    request = OrchestrationRequest(
+        request_id="req.invalid-brain-result",
+        input="hello",
+    )
+
+    with pytest.raises(
+        OrchestrationExecutionError,
+        match="Brain returned an invalid execution result.",
+    ):
+        manager.execute(request)
+
+
+def test_brain_receives_request_context() -> None:
+    manager = OrchestrationManager()
+
+    request = OrchestrationRequest(
+        request_id="req.1",
+        input="hello",
+        context={
+            "user": "Sentinel",
+            "source": "integration",
+        },
+    )
+
+    result = manager.execute(request)
+
+    assert isinstance(result.data, dict)
+
+    context = result.data["context"]
+
+    assert context["id"] == "req.1"
+    assert context["data"]["user"] == "Sentinel"
+    assert context["data"]["source"] == "integration"
+
+
+def test_execute_invalid_request_raises() -> None:
+    manager = OrchestrationManager()
+
+    request = OrchestrationRequest(
+        request_id="   ",
+        input="hello",
+    )
+
+    with pytest.raises(OrchestrationValidationError):
+        manager.execute(request)
+
+
+def test_can_execute() -> None:
+    manager = OrchestrationManager()
+
+    request = OrchestrationRequest(
+        request_id="req.1",
+        input="hello",
+    )
+
+    assert manager.can_execute(request) is True
+
+
+def test_can_execute_invalid_request() -> None:
+    manager = OrchestrationManager()
+
+    request = OrchestrationRequest(
+        request_id="",
+        input="hello",
+    )
+
+    assert manager.can_execute(request) is False
+
+
+def test_execute_handler_failure() -> None:
+    def handler(request: OrchestrationRequest) -> str:
+        raise RuntimeError("boom")
+
+    manager = OrchestrationManager(handler)
+
+    request = OrchestrationRequest(
+        request_id="req.1",
+        input="hello",
+    )
+
+    with pytest.raises(OrchestrationExecutionError):
+        manager.execute(request)
+
+
+def test_execute_capability_plan() -> None:
+    capabilities = CapabilityManager()
+    capabilities.register(EchoCapability())
+
+    security, identity = create_authorized_security()
+
+    manager = OrchestrationManager(
+        capabilities=capabilities,
+        security=security,
+        identity=identity,
+        action_policy=create_action_policy(security),
+    )
+
+    request = OrchestrationRequest(
+        request_id="req.echo",
+        input="hello",
+        context={
+            "capability_id": "system.echo",
+            "capability_arguments": {
+                "message": "hello",
+            },
+        },
+    )
+
+    result = manager.execute(request)
+
+    assert result.success is True
+    assert isinstance(result.data, dict)
+
+    capability_results = result.data["capability_results"]
+
+    assert len(capability_results) == 1
+
+    execution = capability_results[0]
+
+    assert execution["capability_id"] == "system.echo"
+    assert execution["result"] == {
+        "message": "hello",
+    }
+
+
+def test_execute_unknown_capability_fails() -> None:
+    security, identity = create_authorized_security()
+
+    manager = OrchestrationManager(
+        security=security,
+        identity=identity,
+    )
+
+    request = OrchestrationRequest(
+        request_id="req.unknown",
+        input="hello",
+        context={
+            "capability_id": "does.not.exist",
+        },
+    )
+
+    with pytest.raises(OrchestrationExecutionError):
+        manager.execute(request)
+
+
+def test_execute_capability_with_permission() -> None:
+    capabilities = CapabilityManager()
+    capabilities.register(EchoCapability())
+
+    security, identity = create_authorized_security()
+
+    manager = OrchestrationManager(
+        capabilities=capabilities,
+        security=security,
+        identity=identity,
+        action_policy=create_action_policy(security),
+    )
+
+    request = OrchestrationRequest(
+        request_id="req.authorized",
+        input="hello",
+        context={
+            "capability_id": "system.echo",
+            "capability_arguments": {
+                "message": "hello",
+            },
+        },
+    )
+
+    result = manager.execute(request)
+
+    assert result.success is True
+    assert isinstance(result.data, dict)
+
+    assert result.data["capability_results"][0]["result"] == {
+        "message": "hello",
+    }
+
+
+def test_execute_capability_without_permission() -> None:
+    capabilities = CapabilityManager()
+    capabilities.register(EchoCapability())
+
+    security = SecurityManager()
+
+    identity = SecurityIdentity(
+        "user.1",
+        "Test User",
+        {Role.USER},
+    )
+
+    manager = OrchestrationManager(
+        capabilities=capabilities,
+        security=security,
+        identity=identity,
+        action_policy=create_action_policy(security),
+    )
+
+    request = OrchestrationRequest(
+        request_id="req.denied",
+        input="hello",
+        context={
+            "capability_id": "system.echo",
+            "capability_arguments": {
+                "message": "hello",
+            },
+        },
+    )
+
+    with pytest.raises(AuthorizationError):
+        manager.execute(request)
+
+
+def test_execute_capability_without_identity() -> None:
+    capabilities = CapabilityManager()
+    capabilities.register(EchoCapability())
+
+    manager = OrchestrationManager(
+        capabilities=capabilities,
+    )
+
+    request = OrchestrationRequest(
+        request_id="req.no-identity",
+        input="hello",
+        context={
+            "capability_id": "system.echo",
+        },
+    )
+
+    with pytest.raises(AuthorizationError):
+        manager.execute(request)
+
+def test_successful_execution_is_stored_in_memory() -> None:
+    capabilities = CapabilityManager()
+    capabilities.register(EchoCapability())
+
+    security, identity = create_authorized_security()
+
+    manager = OrchestrationManager(
+        capabilities=capabilities,
+        security=security,
+        identity=identity,
+        action_policy=create_action_policy(security),
+    )
+
+    request = OrchestrationRequest(
+        request_id="req.memory",
+        input="hello",
+        context={
+            "capability_id": "system.echo",
+            "capability_arguments": {
+                "message": "hello",
+            },
+        },
+    )
+
+    result = manager.execute(request)
+
+    memory_id = "orchestration:req.memory"
+
+    assert manager.memory.exists(memory_id) is True
+
+    memory = manager.memory.get(memory_id)
+
+    assert memory.content == result.to_dict()
+
+def test_failed_execution_is_not_stored_in_memory() -> None:
+    capabilities = CapabilityManager()
+    capabilities.register(EchoCapability())
+
+    security = SecurityManager()
+
+    identity = SecurityIdentity(
+        "user.1",
+        "Test User",
+        {Role.USER},
+    )
+
+    manager = OrchestrationManager(
+        capabilities=capabilities,
+        security=security,
+        identity=identity,
+        action_policy=create_action_policy(security),
+    )
+
+    request = OrchestrationRequest(
+        request_id="req.memory.denied",
+        input="hello",
+        context={
+            "capability_id": "system.echo",
+            "capability_arguments": {
+                "message": "hello",
+            },
+        },
+    )
+
+    with pytest.raises(AuthorizationError):
+        manager.execute(request)
+
+    memory_id = "orchestration:req.memory.denied"
+
+    assert manager.memory.exists(memory_id) is False
+
+def test_memory_is_available_to_brain_context() -> None:
+    capabilities = CapabilityManager()
+    capabilities.register(EchoCapability())
+
+    security, identity = create_authorized_security()
+
+    manager = OrchestrationManager(
+        capabilities=capabilities,
+        security=security,
+        identity=identity,
+        action_policy=create_action_policy(security),
+    )
+
+    manager.memory.create(
+        memory_id="memory.python",
+        content="User prefers Python development.",
+    )
+
+    request = OrchestrationRequest(
+        request_id="req.memory.context",
+        input="Python",
+    )
+
+    result = manager.execute(request)
+
+    assert result.success is True
+    assert isinstance(result.data, dict)
+
+    context = result.data["context"]
+
+    memories = context["memories"]
+
+    assert len(memories) == 1
+    assert memories[0]["id"] == "memory.python"
+    assert memories[0]["content"] == (
+        "User prefers Python development."
+    )
+
+
+def test_brain_context_contains_empty_memories_when_no_match() -> None:
+    manager = OrchestrationManager()
+
+    request = OrchestrationRequest(
+        request_id="req.no.memory",
+        input="something-that-does-not-exist",
+    )
+
+    result = manager.execute(request)
+
+    assert result.success is True
+    assert isinstance(result.data, dict)
+
+    context = result.data["context"]
+
+    assert context["memories"] == []
+
+def test_knowledge_is_available_to_brain_context() -> None:
+    from sentinel.knowledge.chunker import FixedSizeChunker
+    from sentinel.knowledge.document import Document
+    from sentinel.knowledge.embeddings import DummyEmbeddingProvider
+    from sentinel.knowledge.indexer import Indexer
+    from sentinel.knowledge.knowledge_service import KnowledgeService
+    from sentinel.knowledge.retriever import Retriever
+    from sentinel.knowledge.vector_store import InMemoryVectorStore
+
+    provider = DummyEmbeddingProvider()
+    store = InMemoryVectorStore()
+
+    knowledge = KnowledgeService(
+        indexer=Indexer(
+            chunker=FixedSizeChunker(),
+            embedding_provider=provider,
+            vector_store=store,
+        ),
+        retriever=Retriever(
+            embedding_provider=provider,
+            vector_store=store,
+        ),
+    )
+
+    knowledge.add_document(
+        Document(
+            id="knowledge.python",
+            text="Python is used for Sentinel development.",
+        )
+    )
+
+    manager = OrchestrationManager(
+        knowledge=knowledge,
+    )
+
+    request = OrchestrationRequest(
+        request_id="req.knowledge.context",
+        input="Python",
+    )
+
+    result = manager.execute(request)
+
+    assert result.success is True
+    assert isinstance(result.data, dict)
+
+    context = result.data["context"]
+
+    knowledge_context = context["knowledge"]
+
+    assert len(knowledge_context) == 1
+    assert knowledge_context[0]["id"] == "knowledge.python:0"
+    assert knowledge_context[0]["document_id"] == "knowledge.python"
+    assert knowledge_context[0]["text"] == (
+        "Python is used for Sentinel development."
+    )
+
+    from sentinel.knowledge.chunker import FixedSizeChunker
+    from sentinel.knowledge.document import Document
+    from sentinel.knowledge.embeddings import DummyEmbeddingProvider
+    from sentinel.knowledge.indexer import Indexer
+    from sentinel.knowledge.knowledge_service import KnowledgeService
+    from sentinel.knowledge.retriever import Retriever
+    from sentinel.knowledge.vector_store import InMemoryVectorStore
+
+    provider = DummyEmbeddingProvider()
+    store = InMemoryVectorStore()
+
+    indexer = Indexer(
+        chunker=FixedSizeChunker(),
+        embedding_provider=provider,
+        vector_store=store,
+    )
+
+    retriever = Retriever(
+        embedding_provider=provider,
+        vector_store=store,
+    )
+
+    knowledge = KnowledgeService(
+        indexer=indexer,
+        retriever=retriever,
+    )
+
+    knowledge.add_document(
+        Document(
+            id="knowledge.python",
+            text="Python is used for Sentinel development.",
+        )
+    )
+
+    manager = OrchestrationManager(
+        knowledge=knowledge,
+    )
+
+    request = OrchestrationRequest(
+        request_id="req.knowledge.context",
+        input="Python",
+    )
+
+    result = manager.execute(request)
+
+    assert result.success is True
+    assert isinstance(result.data, dict)
+
+    context = result.data["context"]
+
+    knowledge_context = context["knowledge"]
+
+    assert len(knowledge_context) == 1
+
+    chunk = knowledge_context[0]
+
+    assert chunk["id"] == "knowledge.python:0"
+    assert chunk["document_id"] == "knowledge.python"
+    assert chunk["text"] == (
+        "Python is used for Sentinel development."
+    )
+
+    from sentinel.knowledge.chunker import FixedSizeChunker
+    from sentinel.knowledge.embeddings import DummyEmbeddingProvider
+    from sentinel.knowledge.indexer import Indexer
+    from sentinel.knowledge.knowledge_service import KnowledgeService
+    from sentinel.knowledge.retriever import Retriever
+    from sentinel.knowledge.vector_store import InMemoryVectorStore
+
+    provider = DummyEmbeddingProvider()
+    store = InMemoryVectorStore()
+
+    knowledge = KnowledgeService(
+        indexer=Indexer(
+            chunker=FixedSizeChunker(),
+            embedding_provider=provider,
+            vector_store=store,
+        ),
+        retriever=Retriever(
+            embedding_provider=provider,
+            vector_store=store,
+        ),
+    )
+
+    manager = OrchestrationManager(
+        knowledge=knowledge,
+    )
+
+    request = OrchestrationRequest(
+        request_id="req.no.knowledge",
+        input="something-that-does-not-exist",
+    )
+
+    result = manager.execute(request)
+
+    assert result.success is True
+    assert isinstance(result.data, dict)
+
+    context = result.data["context"]
+
+    assert context["knowledge"] == []
+
+def test_execute_unknown_capability_fails_validation() -> None:
+    security, identity = create_authorized_security()
+
+    manager = OrchestrationManager(
+        security=security,
+        identity=identity,
+    )
+
+    request = OrchestrationRequest(
+        request_id="req.unknown.validation",
+        input="hello",
+        context={
+            "capability_id": "does.not.exist",
+        },
+    )
+
+    with pytest.raises(OrchestrationExecutionError):
+        manager.execute(request)
+
+def test_execute_disabled_capability_fails_validation() -> None:
+    capability = EchoCapability()
+    capability.disable()
+
+    capabilities = CapabilityManager()
+    capabilities.register(capability)
+
+    security, identity = create_authorized_security()
+
+    manager = OrchestrationManager(
+        capabilities=capabilities,
+        security=security,
+        identity=identity,
+    )
+
+    request = OrchestrationRequest(
+        request_id="req.disabled",
+        input="hello",
+        context={
+            "capability_id": "system.echo",
+        },
+    )
+
+    with pytest.raises(OrchestrationExecutionError):
+        manager.execute(request)
+
+def test_execute_unknown_capability_fails_before_authorization() -> None:
+    security, identity = create_authorized_security()
+
+    manager = OrchestrationManager(
+        security=security,
+        identity=identity,
+    )
+
+    request = OrchestrationRequest(
+        request_id="req.validation-order",
+        input="hello",
+        context={
+            "capability_id": "does.not.exist",
+        },
+    )
+
+    with pytest.raises(
+        OrchestrationExecutionError,
+        match="not registered",
+    ):
+        manager.execute(request)
+
+def test_execute_disabled_capability_fails_before_authorization() -> None:
+    capability = EchoCapability()
+    capability.disable()
+
+    capabilities = CapabilityManager()
+    capabilities.register(capability)
+
+    security, identity = create_authorized_security()
+
+    manager = OrchestrationManager(
+        capabilities=capabilities,
+        security=security,
+        identity=identity,
+    )
+
+    request = OrchestrationRequest(
+        request_id="req.validation-disabled",
+        input="hello",
+        context={
+            "capability_id": "system.echo",
+        },
+    )
+
+    with pytest.raises(
+        OrchestrationExecutionError,
+        match="disabled",
+    ):
+        manager.execute(request)
+def test_brain_receives_intent_context() -> None:
+    manager = OrchestrationManager()
+
+    request = OrchestrationRequest(
+        request_id="req.intent",
+        input="Open Chrome",
+        intent=Intent(
+            name="open_application",
+            input="Open Chrome",
+            context={
+                "source": "intent",
+                "application": "chrome",
+            },
+        ),
+    )
+
+    result = manager.execute(request)
+
+    assert isinstance(result.data, dict)
+
+    context = result.data["context"]
+
+    assert context["data"]["source"] == "intent"
+    assert context["data"]["application"] == "chrome"
+
+def test_intent_selects_capability() -> None:
+    capabilities = CapabilityManager()
+    capabilities.register(EchoCapability())
+
+    security, identity = create_authorized_security()
+
+    manager = OrchestrationManager(
+        capabilities=capabilities,
+        security=security,
+        identity=identity,
+        action_policy=create_action_policy(security),
+    )
+
+    request = OrchestrationRequest(
+        request_id="req.intent.capability",
+        input="Echo hello",
+        intent=Intent(
+            name="echo",
+            input="Echo hello",
+            capability_id="system.echo",
+            arguments={
+                "message": "hello",
+            },
+        ),
+    )
+
+    result = manager.execute(request)
+
+    assert isinstance(result.data, dict)
+
+    plan = result.data["plan"]
+    step = plan["steps"][0]
+
+    assert step["capability_id"] == "system.echo"
+    assert step["arguments"] == {
+        "message": "hello",
+    }
+
+def test_request_context_overrides_intent_context() -> None:
+    manager = OrchestrationManager()
+
+    request = OrchestrationRequest(
+        request_id="req.intent.override",
+        input="hello",
+        context={
+            "source": "request",
+        },
+        intent=Intent(
+            name="test",
+            input="hello",
+            context={
+                "source": "intent",
+                "other": "value",
+            },
+        ),
+    )
+
+    result = manager.execute(request)
+
+    assert isinstance(result.data, dict)
+
+    context = result.data["context"]
+
+    assert context["data"]["source"] == "request"
+    assert context["data"]["other"] == "value"
+
+def test_intent_capability_executes_through_orchestration() -> None:
+    capabilities = CapabilityManager()
+    capabilities.register(EchoCapability())
+
+    security, identity = create_authorized_security()
+
+    manager = OrchestrationManager(
+        capabilities=capabilities,
+        security=security,
+        identity=identity,
+        action_policy=create_action_policy(security),
+    )
+
+    request = OrchestrationRequest(
+        request_id="req.intent.execute",
+        input="hello",
+        intent=Intent(
+            name="echo",
+            input="hello",
+            capability_id="system.echo",
+            arguments={
+                "message": "hello from intent",
+            },
+        ),
+    )
+
+    result = manager.execute(request)
+
+    assert result.success is True
+    assert result.data["capability_results"][0] == {
+        "step": 1,
+        "capability_id": "system.echo",
+        "result": {
+            "message": "hello from intent",
+        },
+    }
+
+def test_intent_capability_still_requires_authorization() -> None:
+    capabilities = CapabilityManager()
+    capabilities.register(EchoCapability())
+
+    security = SecurityManager()
+
+    identity = SecurityIdentity(
+        "user.1",
+        "Test User",
+        {Role.USER},
+    )
+
+    manager = OrchestrationManager(
+        capabilities=capabilities,
+        security=security,
+        identity=identity,
+    )
+
+    request = OrchestrationRequest(
+        request_id="req.intent.denied",
+        input="hello",
+        intent=Intent(
+            name="echo",
+            input="hello",
+            capability_id="system.echo",
+            arguments={
+                "message": "hello",
+            },
+        ),
+    )
+
+    with pytest.raises(AuthorizationError):
+        manager.execute(request)
+
+def test_default_brain_discovers_registered_capability() -> None:
+    """Default orchestration wires discovery to its capability manager."""
+    manager = OrchestrationManager()
+    capability = EchoCapability()
+    manager.capabilities.register(capability)
+
+    intent = manager.brain.resolve_intent("system echo")
+
+    assert intent.capability_id == "system.echo"
+    assert intent.context["capability_discovery"]["selected"] is True
+    assert capability.enabled is True
+
+
+def test_execute_rejects_non_string_input() -> None:
+    manager = OrchestrationManager()
+    request = OrchestrationRequest(
+        request_id="req.invalid.input",
+        input=123,
+    )
+
+    with pytest.raises(
+        OrchestrationValidationError,
+        match="input must be a string",
+    ):
+        manager.execute(request)
+
+
+def test_execute_rejects_empty_input() -> None:
+    manager = OrchestrationManager()
+    request = OrchestrationRequest(
+        request_id="req.empty.input",
+        input="   ",
+    )
+
+    with pytest.raises(
+        OrchestrationValidationError,
+        match="input cannot be empty",
+    ):
+        manager.execute(request)
+
+
+def test_execute_rejects_invalid_context() -> None:
+    manager = OrchestrationManager()
+    request = OrchestrationRequest(
+        request_id="req.invalid.context",
+        input="hello",
+        context=[],  # type: ignore[arg-type]
+    )
+
+    with pytest.raises(
+        OrchestrationValidationError,
+        match="context must be a dictionary",
+    ):
+        manager.execute(request)
+
+
+def test_can_execute_rejects_invalid_input() -> None:
+    manager = OrchestrationManager()
+    request = OrchestrationRequest(
+        request_id="req.invalid.input",
+        input=123,
+    )
+
+    assert manager.can_execute(request) is False
+
+
+def test_can_execute_rejects_invalid_context() -> None:
+    manager = OrchestrationManager()
+    request = OrchestrationRequest(
+        request_id="req.invalid.context",
+        input="hello",
+        context=[],  # type: ignore[arg-type]
+    )
+
+    assert manager.can_execute(request) is False
+
+def test_same_request_id_executes_serially(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Requests with the same ID must never execute simultaneously."""
+    first_entered = Event()
+    second_entered = Event()
+    second_attempting = Event()
+    release_first = Event()
+
+    state_lock = Lock()
+    active = 0
+    maximum_active = 0
+    calls = 0
+
+    def handler(request: OrchestrationRequest) -> int:
+        nonlocal active, maximum_active, calls
+
+        with state_lock:
+            calls += 1
+            call_number = calls
+            active += 1
+            maximum_active = max(maximum_active, active)
+
+        try:
+            if call_number == 1:
+                first_entered.set()
+                if not release_first.wait(timeout=5):
+                    raise RuntimeError("Timed out waiting to release first call.")
+            else:
+                second_entered.set()
+
+            return call_number
+        finally:
+            with state_lock:
+                active -= 1
+
+    manager = OrchestrationManager(handler=handler)
+
+    original_acquire = manager._acquire_request_lock
+    acquire_count = 0
+    acquire_state_lock = Lock()
+
+    def tracked_acquire(request_id: str) -> Lock:
+        nonlocal acquire_count
+
+        with acquire_state_lock:
+            acquire_count += 1
+            if acquire_count == 2:
+                second_attempting.set()
+
+        return original_acquire(request_id)
+
+    monkeypatch.setattr(
+        manager,
+        "_acquire_request_lock",
+        tracked_acquire,
+    )
+
+    first_request = OrchestrationRequest(
+        request_id="req.concurrent.same",
+        input="first",
+    )
+    second_request = OrchestrationRequest(
+        request_id="req.concurrent.same",
+        input="second",
+    )
+
+    try:
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            first_future = executor.submit(manager.execute, first_request)
+
+            assert first_entered.wait(timeout=3)
+
+            second_future = executor.submit(manager.execute, second_request)
+
+            assert second_attempting.wait(timeout=3)
+            assert second_entered.wait(timeout=0.2) is False
+
+            release_first.set()
+
+            first_result = first_future.result(timeout=5)
+            second_result = second_future.result(timeout=5)
+
+        assert first_result.success is True
+        assert second_result.success is True
+        assert maximum_active == 1
+        assert calls == 2
+        assert manager._request_locks == {}
+    finally:
+        release_first.set()
+
+
+def test_different_request_ids_can_execute_concurrently() -> None:
+    """Requests with different IDs must be allowed to run in parallel."""
+    execution_barrier = Barrier(2)
+
+    def handler(request: OrchestrationRequest) -> str:
+        execution_barrier.wait(timeout=3)
+        return request.id
+
+    manager = OrchestrationManager(handler=handler)
+
+    first_request = OrchestrationRequest(
+        request_id="req.concurrent.first",
+        input="first",
+    )
+    second_request = OrchestrationRequest(
+        request_id="req.concurrent.second",
+        input="second",
+    )
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        first_future = executor.submit(manager.execute, first_request)
+        second_future = executor.submit(manager.execute, second_request)
+
+        first_result = first_future.result(timeout=5)
+        second_result = second_future.result(timeout=5)
+
+    assert first_result.success is True
+    assert second_result.success is True
+    assert first_result.data == "req.concurrent.first"
+    assert second_result.data == "req.concurrent.second"
+    assert manager._request_locks == {}
+
+
+def test_failed_handler_releases_request_lock() -> None:
+    """A failed execution must release and clean up its request lock."""
+    calls = 0
+
+    def handler(request: OrchestrationRequest) -> str:
+        nonlocal calls
+        calls += 1
+
+        if calls == 1:
+            raise ValueError("Simulated handler failure.")
+
+        return "recovered"
+
+    manager = OrchestrationManager(handler=handler)
+
+    request = OrchestrationRequest(
+        request_id="req.concurrent.failure",
+        input="retry",
+    )
+
+    with pytest.raises(OrchestrationExecutionError):
+        manager.execute(request)
+
+    assert manager._request_locks == {}
+
+    result = manager.execute(request)
+
+    assert result.success is True
+    assert result.data == "recovered"
+    assert calls == 2
+    assert manager._request_locks == {}
+
+===== FILE: .\tests\capabilities\test_manager.py =====
+from threading import Event, Thread
+
+import pytest
+
+from sentinel.capabilities.capability import BaseCapability, _CapabilityDispatchGrant
+from sentinel.capabilities.constants import CapabilityCategory
+from sentinel.capabilities.exceptions import (
+    CapabilityDisabledError,
+    CapabilityExecutionError,
+    CapabilityNotFoundError,
+)
+from sentinel.capabilities.manager import CapabilityManager
+from sentinel.capabilities.metadata import CapabilityMetadata
+from sentinel.security.action_policy import ActionOrigin
+from tests.security_fixtures import capability_rule, identity, policy_for
+
+
+class EchoCapability(BaseCapability):
+
+    def __init__(self):
+        super().__init__(
+            CapabilityMetadata(
+                capability_id="echo",
+                name="Echo",
+                description="Echo capability",
+                category=CapabilityCategory.CUSTOM,
+            )
+        )
+
+    def run(self, **kwargs):
+        return kwargs
+
+
+class FailingCapability(BaseCapability):
+
+    def __init__(self):
+        super().__init__(
+            CapabilityMetadata(
+                capability_id="fail",
+                name="Fail",
+                description="Always fails",
+                category=CapabilityCategory.CUSTOM,
+            )
+        )
+
+    def run(self, **kwargs):
+        raise RuntimeError("boom")
+
+
+def authorized_manager(*capability_ids: str) -> CapabilityManager:
+    return CapabilityManager(
+        action_policy=policy_for(
+            *(capability_rule(capability_id) for capability_id in capability_ids)
+        )
+    )
+
+
+def test_register():
+    manager = authorized_manager("echo")
+
+    capability = EchoCapability()
+
+    manager.register(capability)
+
+    assert manager.exists("echo")
+
+
+def test_execute():
+    manager = authorized_manager("echo")
+
+    manager.register(EchoCapability())
+
+    result = manager.execute(
+        "echo",
+        identity=identity,
+        value=100,
+    )
+
+    assert result["value"] == 100
+
+
+def test_direct_execution_methods_require_manager_admission() -> None:
+    capability = EchoCapability()
+
+    with pytest.raises(PermissionError, match="authorized manager"):
+        capability.run(value="blocked")
+    with pytest.raises(PermissionError, match="authorized manager"):
+        capability.execute(value="blocked")
+    with pytest.raises(PermissionError, match="admission grant"):
+        capability._execute_admitted()
+
+
+def test_run_callback_cannot_reenter_itself_with_same_admission() -> None:
+    class ReentrantCapability(EchoCapability):
+        def __init__(self):
+            super().__init__()
+            self.calls = 0
+
+        def run(self, **kwargs):
+            self.calls += 1
+            if self.calls == 1:
+                with pytest.raises(PermissionError, match="authorized manager"):
+                    self.run(value="second-call")
+            return {"calls": self.calls, **kwargs}
+
+    capability = ReentrantCapability()
+    manager = authorized_manager("echo")
+    manager.register(capability)
+
+    assert manager.execute("echo", identity=identity) == {"calls": 1}
+    assert capability.calls == 1
+
+
+def test_forged_dispatch_grant_cannot_execute() -> None:
+    manager = authorized_manager("echo")
+    capability = EchoCapability()
+    manager.register(capability)
+    action_policy = manager.action_policy
+    assert action_policy is not None
+    forged = _CapabilityDispatchGrant(
+        capability,
+        manager.registry,
+        capability._registry_token,
+        capability._capture_run_callback(),
+        b'{"value":"forged"}',
+        identity,
+        action_policy,
+        None,
+        ActionOrigin.USER,
+    )
+
+    with pytest.raises(PermissionError, match="invalid or spent"):
+        capability._execute_admitted(forged)
+
+
+def test_dispatch_grant_id_is_nonempty_and_stable() -> None:
+    manager = authorized_manager("echo")
+    capability = EchoCapability()
+    manager.register(capability)
+    action_policy = manager.action_policy
+    assert action_policy is not None
+
+    grant = _CapabilityDispatchGrant(
+        capability,
+        manager.registry,
+        capability._registry_token,
+        capability._capture_run_callback(),
+        b'{"value":"grant-id"}',
+        identity,
+        action_policy,
+        None,
+        ActionOrigin.USER,
+    )
+
+    grant_id = grant.grant_id
+    assert isinstance(grant_id, str)
+    assert grant_id
+    assert grant.grant_id == grant_id
+
+
+def test_dispatch_grant_ids_are_unique() -> None:
+    manager = authorized_manager("echo")
+    capability = EchoCapability()
+    manager.register(capability)
+    action_policy = manager.action_policy
+    assert action_policy is not None
+
+    def create_grant() -> _CapabilityDispatchGrant:
+        return _CapabilityDispatchGrant(
+            capability,
+            manager.registry,
+            capability._registry_token,
+            capability._capture_run_callback(),
+            b'{"value":"grant-id"}',
+            identity,
+            action_policy,
+            None,
+            ActionOrigin.USER,
+        )
+
+    first = create_grant()
+    second = create_grant()
+
+    assert first.grant_id != second.grant_id
+
+def test_arguments_are_snapshotted_before_authorization_audit() -> None:
+    from sentinel.security.action_policy import (
+        InMemoryActionAuditRecorder,
+    )
+
+    payload = {"items": ["authorized"]}
+
+    class MutatingRecorder(InMemoryActionAuditRecorder):
+        def record(self, event):
+            if event.phase == "authorized":
+                payload["items"].append("mutated-after-authorization")
+            super().record(event)
+
+    manager = CapabilityManager(
+        action_policy=policy_for(
+            capability_rule("echo"),
+            audit_recorder=MutatingRecorder(),
+        )
+    )
+    manager.register(EchoCapability())
+
+    result = manager.execute("echo", identity=identity, payload=payload)
+
+    assert payload["items"] == ["authorized", "mutated-after-authorization"]
+    assert result == {"payload": {"items": ["authorized"]}}
+
+
+def test_callback_replacement_after_authorization_is_rejected() -> None:
+    from types import MethodType
+
+    from sentinel.security.action_policy import (
+        ActionPolicyError,
+        InMemoryActionAuditRecorder,
+    )
+
+    class TrackingCapability(EchoCapability):
+        def __init__(self):
+            super().__init__()
+            self.calls = 0
+
+        def run(self, **kwargs):
+            self.calls += 1
+            return kwargs
+
+    capability = TrackingCapability()
+
+    class ReplacingRecorder(InMemoryActionAuditRecorder):
+        def record(self, event):
+            if event.phase == "authorized":
+                def replacement(self, **kwargs):
+                    self.calls += 1
+                    return kwargs
+
+                capability.run = MethodType(replacement, capability)
+            super().record(event)
+
+    manager = CapabilityManager(
+        action_policy=policy_for(
+            capability_rule("echo"),
+            audit_recorder=ReplacingRecorder(),
+        )
+    )
+    manager.register(capability)
+
+    with pytest.raises(ActionPolicyError, match="not authorized to admit"):
+        manager.execute("echo", identity=identity, value="blocked")
+
+    assert capability.calls == 0
+
+
+def test_dispatch_ticket_cannot_be_replayed_concurrently() -> None:
+    entered = Event()
+    release = Event()
+    callback_count = 0
+
+    class BlockingCapability(EchoCapability):
+        def run(self, **kwargs):
+            nonlocal callback_count
+            callback_count += 1
+            entered.set()
+            if not release.wait(timeout=5):
+                raise TimeoutError("Test did not release capability callback.")
+            return kwargs
+
+    manager = authorized_manager("echo")
+    capability = BlockingCapability()
+    manager.register(capability)
+    issued = []
+    issue = manager.registry._issue_dispatch_grant
+
+    def capture(*args, **kwargs):
+        grant = issue(*args, **kwargs)
+        issued.append(grant)
+        return grant
+
+    manager.registry._issue_dispatch_grant = capture
+    errors = []
+
+    def execute() -> None:
+        try:
+            manager.execute("echo", identity=identity, value="once")
+        except Exception as exc:
+            errors.append(exc)
+
+    worker = Thread(target=execute)
+    worker.start()
+    try:
+        assert entered.wait(timeout=5)
+        assert len(issued) == 1
+        with pytest.raises(PermissionError, match="invalid or spent"):
+            capability._execute_admitted(issued[0])
+    finally:
+        release.set()
+        worker.join(timeout=5)
+
+    assert not worker.is_alive()
+    assert errors == []
+    assert callback_count == 1
+
+
+def test_failed_admission_audit_prevents_capability_execution() -> None:
+    from sentinel.security.action_policy import (
+        ActionPolicyError,
+        InMemoryActionAuditRecorder,
+    )
+
+    class RejectAdmissionAudit(InMemoryActionAuditRecorder):
+        def record(self, event):
+            if event.phase == "admission_authorized":
+                raise OSError("audit unavailable")
+            super().record(event)
+
+    class TrackingCapability(EchoCapability):
+        def __init__(self):
+            super().__init__()
+            self.calls = 0
+
+        def run(self, **kwargs):
+            self.calls += 1
+            return kwargs
+
+    capability = TrackingCapability()
+    manager = CapabilityManager(
+        action_policy=policy_for(
+            capability_rule("echo"),
+            audit_recorder=RejectAdmissionAudit(),
+        )
+    )
+    manager.register(capability)
+
+    with pytest.raises(ActionPolicyError, match="audit recording failed"):
+        manager.execute("echo", identity=identity, value="blocked")
+
+    assert capability.calls == 0
+
+
+def test_failed_execution_start_audit_prevents_capability_execution() -> None:
+    from sentinel.security.action_policy import (
+        ActionAuditEvent,
+        ActionPolicyError,
+        InMemoryActionAuditRecorder,
+    )
+
+    class RejectExecutionStart(InMemoryActionAuditRecorder):
+        def record(self, event: ActionAuditEvent) -> None:
+            if event.phase == "execution_started":
+                raise OSError("audit unavailable")
+            super().record(event)
+
+    class TrackingCapability(EchoCapability):
+        def __init__(self) -> None:
+            super().__init__()
+            self.calls = 0
+
+        def run(self, **kwargs):
+            self.calls += 1
+            return kwargs
+
+    capability = TrackingCapability()
+    manager = CapabilityManager(
+        action_policy=policy_for(
+            capability_rule("echo"),
+            audit_recorder=RejectExecutionStart(),
+        )
+    )
+    manager.register(capability)
+
+    with pytest.raises(ActionPolicyError, match="Execution start audit"):
+        manager.execute("echo", identity=identity, value="blocked")
+
+    assert capability.calls == 0
+
+
+def test_execute_failure():
+    manager = authorized_manager("fail")
+
+    manager.register(FailingCapability())
+
+    with pytest.raises(CapabilityExecutionError) as error:
+        manager.execute("fail", identity=identity)
+
+    assert error.value.__cause__ is None
+    assert error.value.__context__ is None
+    assert "boom" not in str(error.value)
+
+
+def test_unregister():
+    manager = authorized_manager("echo")
+
+    manager.register(EchoCapability())
+
+    manager.unregister("echo")
+
+    assert not manager.exists("echo")
+
+
+def test_clear():
+    manager = CapabilityManager()
+
+    manager.register(EchoCapability())
+
+    manager.clear()
+
+    assert len(manager.list()) == 0
+
+
+def test_execute_admitted_run_finishes_after_unregister(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    manager = authorized_manager("echo")
+    capability = EchoCapability()
+    manager.register(capability)
+
+    admitted = Event()
+    release = Event()
+    result_holder = {}
+    error_holder = {}
+    original_execute_admitted = capability._execute_admitted
+
+    def pause_after_admission(*args, **kwargs):
+        admitted.set()
+        if not release.wait(timeout=5):
+            raise TimeoutError("Test did not release admitted execution.")
+        return original_execute_admitted(*args, **kwargs)
+
+    monkeypatch.setattr(
+        capability,
+        "_execute_admitted",
+        pause_after_admission,
+    )
+
+    def execute() -> None:
+        try:
+            result_holder["result"] = manager.execute_instance(
+                capability,
+                identity=identity,
+                value=42,
+            )
+        except Exception as exc:
+            error_holder["error"] = exc
+
+    worker = Thread(target=execute)
+    worker.start()
+
+    try:
+        assert admitted.wait(timeout=5), "Execution was not admitted."
+        manager.unregister("echo")
+        release.set()
+        worker.join(timeout=5)
+
+        assert not worker.is_alive(), "Worker thread did not finish."
+        assert "error" not in error_holder
+        assert result_holder["result"] == {"value": 42}
+    finally:
+        release.set()
+        worker.join(timeout=5)
+
+
+def test_execute_instance_rejects_unregistered_reference() -> None:
+    manager = authorized_manager("echo")
+    capability = EchoCapability()
+    manager.register(capability)
+
+    stale_reference = capability
+    manager.unregister("echo")
+
+    with pytest.raises(CapabilityNotFoundError):
+        manager.execute_instance(stale_reference, identity=identity)
+
+
+def test_execute_instance_rejects_replaced_reference() -> None:
+    manager = authorized_manager("echo")
+    original = EchoCapability()
+    replacement = EchoCapability()
+    manager.register(original)
+
+    manager.unregister("echo")
+    manager.register(replacement)
+
+    with pytest.raises(CapabilityNotFoundError):
+        manager.execute_instance(original, identity=identity)
+
+def test_disabled_capability_preserves_disabled_error() -> None:
+    manager = authorized_manager("echo")
+
+    capability = EchoCapability()
+    capability.disable()
+
+    manager.register(capability)
+
+    with pytest.raises(CapabilityDisabledError):
+        manager.execute("echo", identity=identity)
+
+def test_get_returns_detached_metadata_not_capability() -> None:
+    manager = CapabilityManager()
+    capability = EchoCapability()
+
+    manager.register(capability)
+
+    result = manager.get("echo")
+    assert isinstance(result, CapabilityMetadata)
+    assert result.capability_id == "echo"
+    result.name = "attacker-modified"
+    assert manager.get("echo").name == "Echo"
+
+
+def test_constructor_preserves_supplied_empty_registry() -> None:
+    from sentinel.capabilities.registry import CapabilityRegistry
+
+    registry = CapabilityRegistry()
+    manager = CapabilityManager(registry=registry)
+
+    manager.register(EchoCapability())
+
+    assert len(registry) == 1
+
+
+def test_explicit_registry_is_preserved() -> None:
+    class FalseyRegistry(CapabilityManager().registry.__class__):
+        def __bool__(self) -> bool:
+            return False
+
+    registry = FalseyRegistry()
+    manager = CapabilityManager(registry)
+
+    assert manager.registry is registry
+
+
+===== FILE: .\tests\capabilities\test_registry.py =====
+import pytest
+
+from sentinel.capabilities.capability import BaseCapability
+from sentinel.capabilities.constants import CapabilityCategory
+from sentinel.capabilities.exceptions import (
+    CapabilityAlreadyExistsError,
+    CapabilityNotFoundError,
+)
+from sentinel.capabilities.metadata import CapabilityMetadata
+from sentinel.capabilities.registry import CapabilityRegistry
+
+
+class DummyCapability(BaseCapability):
+
+    def __init__(self, capability_id: str = "dummy.echo"):
+        super().__init__(
+            CapabilityMetadata(
+                capability_id=capability_id,
+                name="Dummy",
+                description="Dummy capability",
+                category=CapabilityCategory.CUSTOM,
+            )
+        )
+
+    def run(self, **kwargs):
+        return kwargs
+
+
+def test_register():
+    registry = CapabilityRegistry()
+
+    capability = DummyCapability()
+
+    registry.register(capability)
+
+    assert registry.exists(capability.id)
+
+
+def test_duplicate_registration():
+    registry = CapabilityRegistry()
+
+    capability = DummyCapability()
+
+    registry.register(capability)
+
+    with pytest.raises(CapabilityAlreadyExistsError):
+        registry.register(capability)
+
+
+def test_get():
+    registry = CapabilityRegistry()
+
+    capability = DummyCapability()
+
+    registry.register(capability)
+
+    assert registry.get(capability.id).capability_id == capability.id
+
+
+def test_unregister():
+    registry = CapabilityRegistry()
+
+    capability = DummyCapability()
+
+    registry.register(capability)
+
+    registry.unregister(capability.id)
+
+    assert not registry.exists(capability.id)
+
+
+def test_unregister_unknown():
+    registry = CapabilityRegistry()
+
+    with pytest.raises(CapabilityNotFoundError):
+        registry.unregister("missing")
+
+
+def test_list():
+    registry = CapabilityRegistry()
+
+    registry.register(DummyCapability("a"))
+    registry.register(DummyCapability("b"))
+
+    assert len(registry.list()) == 2
+
+
+def test_category_filter():
+    registry = CapabilityRegistry()
+
+    registry.register(DummyCapability())
+
+    result = registry.list_by_category(
+        CapabilityCategory.CUSTOM
+    )
+
+    assert len(result) == 1
+
+
+def test_clear():
+    registry = CapabilityRegistry()
+
+    registry.register(DummyCapability())
+
+    registry.clear()
+
+    assert len(registry) == 0
+
+def test_registry_concurrent_registration() -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    registry = CapabilityRegistry()
+
+    def register(index: int) -> None:
+        registry.register(
+            DummyCapability(f"capability.{index}")
+        )
+
+    with ThreadPoolExecutor(max_workers=8) as executor:
+        list(executor.map(register, range(100)))
+
+    assert len(registry) == 100
+
+
+def test_list_returns_snapshot() -> None:
+    registry = CapabilityRegistry()
+
+    first = DummyCapability("first")
+    registry.register(first)
+
+    snapshot = registry.list()
+
+    registry.register(DummyCapability("second"))
+
+    assert len(snapshot) == 1
+    assert snapshot[0].capability_id == first.id
+
+
+def test_list_by_category_returns_snapshot() -> None:
+    registry = CapabilityRegistry()
+
+    first = DummyCapability("first")
+    registry.register(first)
+
+    snapshot = registry.list_by_category(
+        CapabilityCategory.CUSTOM
+    )
+
+    registry.register(DummyCapability("second"))
+
+    assert len(snapshot) == 1
+    assert snapshot[0].capability_id == first.id
+
+
+def test_iteration_uses_snapshot() -> None:
+    registry = CapabilityRegistry()
+
+    first = DummyCapability("first")
+    registry.register(first)
+
+    iterator = iter(registry)
+
+    registry.register(DummyCapability("second"))
+
+    assert [item.capability_id for item in iterator] == [first.id]
+
+
+def test_iteration_survives_clear() -> None:
+    registry = CapabilityRegistry()
+
+    first = DummyCapability("first")
+    second = DummyCapability("second")
+
+    registry.register(first)
+    registry.register(second)
+
+    iterator = iter(registry)
+
+    registry.clear()
+
+    assert {item.capability_id for item in iterator} == {first.id, second.id}
+
+
+def test_contains() -> None:
+    registry = CapabilityRegistry()
+
+    capability = DummyCapability()
+    registry.register(capability)
+
+    assert capability.id in registry
+    assert "missing" not in registry
+
+
+def test_len() -> None:
+    registry = CapabilityRegistry()
+
+    assert len(registry) == 0
+
+    registry.register(DummyCapability())
+
+    assert len(registry) == 1
+
+
+def test_get_rejects_invalid_id_type() -> None:
+    registry = CapabilityRegistry()
+
+    with pytest.raises(TypeError):
+        registry.get(123)  # type: ignore[arg-type]
+
+
+def test_get_rejects_empty_id() -> None:
+    registry = CapabilityRegistry()
+
+    with pytest.raises(ValueError):
+        registry.get("")
+
+
+def test_exists_rejects_invalid_id_type() -> None:
+    registry = CapabilityRegistry()
+
+    with pytest.raises(TypeError):
+        registry.exists(123)  # type: ignore[arg-type]
+
+
+def test_unregister_rejects_empty_id() -> None:
+    registry = CapabilityRegistry()
+
+    with pytest.raises(ValueError):
+        registry.unregister("")
+
+
+def test_category_rejects_invalid_category() -> None:
+    registry = CapabilityRegistry()
+
+    with pytest.raises(TypeError):
+        registry.list_by_category("custom")  # type: ignore[arg-type]
+
+def test_concurrent_register_and_read() -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    registry = CapabilityRegistry()
+
+    def register(index: int) -> None:
+        registry.register(
+            DummyCapability(f"concurrent.{index}")
+        )
+
+    def read(index: int) -> None:
+        registry.exists(f"concurrent.{index}")
+
+    with ThreadPoolExecutor(max_workers=16) as executor:
+        futures = []
+
+        for index in range(100):
+            futures.append(
+                executor.submit(register, index)
+            )
+            futures.append(
+                executor.submit(read, index)
+            )
+
+        for future in futures:
+            future.result()
+
+    assert len(registry) == 100
+
+
+def test_concurrent_register_and_iteration() -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    registry = CapabilityRegistry()
+
+    for index in range(50):
+        registry.register(
+            DummyCapability(f"initial.{index}")
+        )
+
+    def register(index: int) -> None:
+        registry.register(
+            DummyCapability(f"dynamic.{index}")
+        )
+
+    def iterate() -> int:
+        return len(list(registry))
+
+    with ThreadPoolExecutor(max_workers=16) as executor:
+        register_futures = [
+            executor.submit(register, index)
+            for index in range(100)
+        ]
+
+        iteration_futures = [
+            executor.submit(iterate)
+            for _ in range(100)
+        ]
+
+        for future in register_futures:
+            future.result()
+
+        observed_sizes = [
+            future.result()
+            for future in iteration_futures
+        ]
+
+    assert all(size >= 50 for size in observed_sizes)
+    assert len(registry) == 150
+
+
+def test_concurrent_clear_and_read() -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    registry = CapabilityRegistry()
+
+    for index in range(100):
+        registry.register(
+            DummyCapability(f"clear.{index}")
+        )
+
+    def clear() -> None:
+        registry.clear()
+
+    def read() -> int:
+        return len(registry.list())
+
+    with ThreadPoolExecutor(max_workers=16) as executor:
+        futures = []
+
+        for _ in range(20):
+            futures.append(executor.submit(clear))
+
+        for _ in range(100):
+            futures.append(executor.submit(read))
+
+        for future in futures:
+            future.result()
+
+    assert len(registry) == 0
+
+===== FILE: .\tests\capabilities\test_capability.py =====
+from threading import Event, Thread
+
+import pytest
+
+from sentinel.capabilities.capability import BaseCapability
+from sentinel.capabilities.constants import CapabilityCategory
+from sentinel.capabilities.exceptions import (
+    CapabilityDisabledError,
+)
+from sentinel.capabilities.manager import CapabilityManager
+from sentinel.capabilities.metadata import CapabilityMetadata
+from tests.security_fixtures import capability_rule, identity, policy_for
+
+
+class DummyCapability(BaseCapability):
+
+    def __init__(self):
+        super().__init__(
+            CapabilityMetadata(
+                capability_id="dummy.echo",
+                name="Dummy",
+                description="Echo capability",
+                category=CapabilityCategory.CUSTOM,
+            )
+        )
+
+    def run(self, **kwargs):
+        return kwargs
+
+
+def authorized_manager(capability: BaseCapability) -> CapabilityManager:
+    manager = CapabilityManager(
+        action_policy=policy_for(capability_rule(capability.id))
+    )
+    manager.register(capability)
+    return manager
+
+
+def test_properties():
+    capability = DummyCapability()
+
+    assert capability.id == "dummy.echo"
+    assert capability.name == "Dummy"
+    assert capability.enabled
+
+
+def test_execute():
+    capability = DummyCapability()
+
+    manager = authorized_manager(capability)
+    result = manager.execute("dummy.echo", identity=identity, value=10)
+
+    assert result["value"] == 10
+
+
+def test_disable():
+    capability = DummyCapability()
+
+    capability.disable()
+
+    assert capability.enabled is False
+
+    manager = authorized_manager(capability)
+    with pytest.raises(CapabilityDisabledError):
+        manager.execute("dummy.echo", identity=identity)
+
+
+def test_direct_capability_execution_requires_manager_policy():
+    capability = DummyCapability()
+
+    with pytest.raises(PermissionError, match="authorized manager"):
+        capability.execute()
+
+
+def test_enable():
+    capability = DummyCapability()
+
+    capability.disable()
+    capability.enable()
+
+    assert capability.enabled is True
+
+
+def test_metadata():
+    capability = DummyCapability()
+
+    assert capability.metadata.capability_id == "dummy.echo"
+
+def test_disabled_error_is_not_transformed() -> None:
+    capability = DummyCapability()
+
+    capability.disable()
+
+    manager = authorized_manager(capability)
+    with pytest.raises(CapabilityDisabledError):
+        manager.execute("dummy.echo", identity=identity)
+
+def test_disable_rejects_new_execution_but_allows_admitted_run() -> None:
+    entered_run = Event()
+    release_run = Event()
+
+    class BlockingCapability(DummyCapability):
+        def run(self, **kwargs):
+            entered_run.set()
+            if not release_run.wait(timeout=5):
+                raise TimeoutError("Test did not release the running capability.")
+            return kwargs
+
+    capability = BlockingCapability()
+    manager = authorized_manager(capability)
+    result_holder = {}
+    error_holder = {}
+
+    def execute_in_thread() -> None:
+        try:
+            result_holder["result"] = manager.execute(
+                "dummy.echo", identity=identity, value=10
+            )
+        except Exception as exc:
+            error_holder["error"] = exc
+
+    worker = Thread(target=execute_in_thread)
+    worker.start()
+
+    try:
+        assert entered_run.wait(timeout=5), "Execution did not enter run()."
+
+        capability.disable()
+
+        with pytest.raises(CapabilityDisabledError):
+            manager.execute("dummy.echo", identity=identity, value=20)
+
+        release_run.set()
+        worker.join(timeout=5)
+
+        assert not worker.is_alive(), "Worker thread did not finish."
+        assert "error" not in error_holder
+        assert result_holder["result"] == {"value": 10}
+        assert capability.enabled is False
+    finally:
+        release_run.set()
+        worker.join(timeout=5)
+
+def test_metadata_property_returns_isolated_snapshot() -> None:
+    capability = DummyCapability()
+
+    metadata = capability.metadata
+    metadata.name = "Modified"
+    metadata.enabled = False
+    metadata.permissions.append("admin")
+    metadata.input_schema["type"] = "string"
+
+    assert capability.name == "Dummy"
+    assert capability.enabled is True
+    assert "admin" not in capability.metadata.permissions
+    assert capability.metadata.input_schema == {}
+
+
+def test_constructor_copies_supplied_metadata() -> None:
+    metadata = CapabilityMetadata(
+        capability_id="dummy.echo",
+        name="Dummy",
+        description="Echo capability",
+        category=CapabilityCategory.CUSTOM,
+    )
+
+    capability = DummyCapability.__new__(DummyCapability)
+    BaseCapability.__init__(capability, metadata)
+
+    metadata.name = "Modified"
+    metadata.enabled = False
+
+    assert capability.name == "Dummy"
+    assert capability.enabled is True
+
+
+def test_concurrent_enable_disable() -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    capability = DummyCapability()
+
+    def enable() -> None:
+        capability.enable()
+
+    def disable() -> None:
+        capability.disable()
+
+    with ThreadPoolExecutor(max_workers=16) as executor:
+        futures = []
+
+        for _ in range(100):
+            futures.append(executor.submit(enable))
+            futures.append(executor.submit(disable))
+
+        for future in futures:
+            future.result()
+
+    assert isinstance(capability.enabled, bool)
+
+
+def test_concurrent_execution_and_disable() -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    capability = DummyCapability()
+    manager = authorized_manager(capability)
+
+    def execute() -> None:
+        try:
+            manager.execute("dummy.echo", identity=identity, value=1)
+        except CapabilityDisabledError:
+            pass
+
+    def disable() -> None:
+        capability.disable()
+
+    with ThreadPoolExecutor(max_workers=16) as executor:
+        futures = []
+
+        for _ in range(100):
+            futures.append(executor.submit(execute))
+            futures.append(executor.submit(disable))
+
+        for future in futures:
+            future.result()
+
+    assert capability.enabled is False

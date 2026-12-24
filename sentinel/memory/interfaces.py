@@ -6,15 +6,40 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from datetime import datetime
-from typing import Any
+from typing import Any, Protocol
 
 from sentinel.memory.constants import MemoryStatus, MemoryType
+from sentinel.memory.ownership import (
+    SYSTEM_OWNER_ID,
+    MemoryOwnershipStatus,
+    MemoryOwnerType,
+)
 
 
 class MemoryEntry(ABC):
     """
     Abstract interface representing a single memory entry.
     """
+
+    @property
+    def owner_id(self) -> str:
+        """Return the owner namespace, defaulting legacy entries to system scope.
+
+        Ownership metadata is optional for third-party/legacy MemoryEntry
+        implementations. Such entries remain in the reserved system namespace;
+        they are never implicitly assigned to a user.
+        """
+        return SYSTEM_OWNER_ID
+
+    @property
+    def owner_type(self) -> MemoryOwnerType:
+        """Return the ownership classification for legacy implementations."""
+        return MemoryOwnerType.SYSTEM
+
+    @property
+    def ownership_status(self) -> MemoryOwnershipStatus:
+        """Mark implementations without explicit ownership as legacy data."""
+        return MemoryOwnershipStatus.LEGACY
 
     @property
     @abstractmethod
@@ -80,6 +105,35 @@ class MemoryEntry(ABC):
     @abstractmethod
     def to_dict(self) -> dict[str, Any]:
         """Serialize the memory entry."""
+
+
+class OwnerScopedMemory(Protocol):
+    """Optional storage contract for stores that isolate owner namespaces.
+
+    Kept separate from ``Memory`` so existing third-party stores remain
+    structurally compatible. A manager must fail closed when owner-scoped
+    access is requested from a store that does not implement this contract.
+    """
+
+    def add(self, entry: MemoryEntry) -> None: ...
+
+    def upsert(self, entry: MemoryEntry) -> None: ...
+
+    def get(
+        self, memory_id: str, *, owner_id: str = SYSTEM_OWNER_ID
+    ) -> MemoryEntry: ...
+
+    def remove(self, memory_id: str, *, owner_id: str = SYSTEM_OWNER_ID) -> None: ...
+
+    def exists(self, memory_id: str, *, owner_id: str = SYSTEM_OWNER_ID) -> bool: ...
+
+    def search(
+        self, keyword: str, *, owner_id: str = SYSTEM_OWNER_ID
+    ) -> list[MemoryEntry]: ...
+
+    def clear(self, *, owner_id: str = SYSTEM_OWNER_ID) -> None: ...
+
+    def list_for_owner(self, owner_id: str) -> list[MemoryEntry]: ...
 
 
 class Memory(ABC):

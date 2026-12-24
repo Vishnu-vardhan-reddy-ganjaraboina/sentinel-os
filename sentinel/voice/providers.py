@@ -6,10 +6,15 @@ import tempfile
 import wave
 from pathlib import Path
 
-from sentinel.voice.interfaces import SpeechResult
+from sentinel.voice.interfaces import (
+    SpeechOutput,
+    SpeechRecognizer,
+    SpeechResult,
+    SpeechSynthesizer,
+)
 
 
-class VoskRecognizer:
+class VoskRecognizer(SpeechRecognizer):
     """Offline recognizer for mono PCM WAV audio and a locally installed Vosk model."""
 
     def __init__(
@@ -71,7 +76,7 @@ class VoskRecognizer:
         return SpeechResult(words, language or self.language, confidence)
 
 
-class Pyttsx3Synthesizer:
+class Pyttsx3Synthesizer(SpeechSynthesizer):
     """Offline speech synthesis to WAV bytes using an installed system voice."""
 
     def synthesize(self, text: str, *, language: str | None = None) -> bytes:
@@ -109,7 +114,7 @@ class Pyttsx3Synthesizer:
             return output.read_bytes()
 
 
-class Pyttsx3Output:
+class Pyttsx3Output(SpeechOutput):
     """Speak through the system's default audio output."""
 
     def speak(self, text: str, *, language: str | None = None) -> None:

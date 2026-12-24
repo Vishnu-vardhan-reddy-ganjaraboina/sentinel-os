@@ -11,6 +11,7 @@ Infrastructure services are registered by the application layer.
 from __future__ import annotations
 
 from collections.abc import Iterable
+from threading import RLock
 
 from .kernel import Kernel
 from .service import Service
@@ -30,6 +31,7 @@ class Bootstrap:
     ) -> None:
         self._services = tuple(services)
         self._kernel: Kernel | None = None
+        self._lock = RLock()
 
     @property
     def services(self) -> tuple[Service, ...]:
@@ -50,40 +52,50 @@ class Bootstrap:
 
         The created Kernel becomes owned by this Bootstrap instance.
         """
-        if self._kernel is not None:
-            raise RuntimeError("Kernel is already running.")
+        with self._lock:
+            if self._kernel is not None:
+                raise RuntimeError("Kernel is already running.")
 
-        kernel = Kernel()
+            kernel = Kernel()
+            try:
+                for service in self._services:
+                    kernel.register(service)
+            except BaseException as registration_error:
+                try:
+                    kernel.shutdown()
+                except BaseException as cleanup_error:
+                    registration_error.add_note(
+                        f"Kernel registration rollback failed: {cleanup_error}"
+                    )
+                raise
 
-        for service in self._services:
-            kernel.register(service)
-
-        self._kernel = kernel
-        return kernel
+            self._kernel = kernel
+            return kernel
 
     def start(self) -> Kernel:
         """Create, configure and start the Sentinel Kernel."""
-        if self._kernel is not None:
-            raise RuntimeError("Kernel is already running.")
-
-        kernel = self.create_kernel()
-
-        try:
-            kernel.boot()
-        except Exception:
+        with self._lock:
+            if self._kernel is not None:
+                raise RuntimeError("Kernel is already running.")
+            kernel = self.create_kernel()
             try:
-                kernel.shutdown()
-            except Exception:
-                pass
-
-            self._kernel = None
-            raise
-
-        return kernel
+                kernel.boot()
+            except Exception as startup_error:
+                try:
+                    kernel.shutdown()
+                except Exception as cleanup_error:
+                    startup_error.add_note(
+                        f"Startup cleanup failed: {cleanup_error}"
+                    )
+                else:
+                    self._kernel = None
+                raise
+            return kernel
     def shutdown(self) -> None:
         """Gracefully stop the Sentinel Kernel."""
-        if self._kernel is None:
-            raise RuntimeError("Kernel is not running.")
-
-        self._kernel.shutdown()
-        self._kernel = None
+        with self._lock:
+            if self._kernel is None:
+                raise RuntimeError("Kernel is not running.")
+            kernel = self._kernel
+            kernel.shutdown()
+            self._kernel = None

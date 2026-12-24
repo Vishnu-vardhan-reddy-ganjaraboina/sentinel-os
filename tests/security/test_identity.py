@@ -3,7 +3,9 @@ import threading
 import pytest
 
 from sentinel.security.constants import Role
-from sentinel.security.identity import SecurityIdentity
+from sentinel.security.credentials import SecurityCredentials
+from sentinel.security.identity import PrincipalType, SecurityIdentity, TrustLevel
+from sentinel.security.manager import SecurityManager
 
 
 def test_create_identity():
@@ -52,6 +54,25 @@ def test_to_dict():
     assert data["id"] == "user-1"
     assert data["name"] == "Sentinel"
     assert data["roles"] == ["user"]
+    assert data["principal_type"] == "user"
+    assert data["trust_level"] == "untrusted"
+    assert identity.principal_type is PrincipalType.USER
+    assert identity.trust_level is TrustLevel.UNTRUSTED
+
+
+def test_identity_trust_is_manager_issued_and_principal_type_is_role_derived() -> None:
+    identity = SecurityIdentity("trusted-user", "Trusted User", {Role.SYSTEM})
+    assert identity.principal_type is PrincipalType.SYSTEM
+    assert identity.trust_level is TrustLevel.UNTRUSTED
+
+    security = SecurityManager()
+    security.register_identity(
+        identity,
+        SecurityCredentials("trusted-user", "test-only"),
+    )
+
+    assert identity.trust_level is TrustLevel.AUTHENTICATED
+    assert identity.principal_type is PrincipalType.SYSTEM
 
 
 def test_equality():

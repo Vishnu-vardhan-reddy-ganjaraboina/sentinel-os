@@ -1,0 +1,45 @@
+# Memory maintenance: authorized SQLite backup and restore
+
+This increment adds `MemoryMaintenanceService` as the session-authorized entry
+point for SQLite backup and restore. It is constructed with a trusted
+`MemoryMaintenanceAuthorizer`, which is itself configured with Sentinel's
+`ActionPolicy`.
+
+## Operations
+
+- `backup_database(session, database, destination, approval=None)`
+- `restore_database(session, backup, destination, approval=None)`
+
+Both operations require an active registered session. The current policy
+contract classifies database-wide maintenance as system-scoped and requires an
+administrator/system identity. `ActionPolicy` must contain an exact rule for
+the operation and `memory:` resource prefix. High/critical rules require an
+explicit approval through the configured approval verifier.
+
+## Safety properties
+
+- Destination paths are canonicalized and included in the action fingerprint
+  as a SHA-256 digest; raw paths are not written into audit event fields.
+- Work is staged in the destination directory, then published with an atomic
+  hard-link operation that fails if the destination already exists.
+- Existing backup or restore destinations are never overwritten.
+- SQLite integrity and the expected `storage(key, value)` table shape are
+  checked before publication.
+- The exact authorized action is correlated with a completion/failure outcome
+  event. Audit outcome failure is surfaced to the caller.
+- The restore operation creates a new database file. It does not replace an
+  active database or perform an in-place rollback.
+
+## Important boundary limitation
+
+`MemoryLifecycle.backup()` and `MemoryLifecycle.restore()` remain low-level
+compatibility primitives used internally by this service and existing trusted
+code. They do not independently authenticate or authorize callers. They must
+not be exposed directly through user-facing APIs, plugins, or untrusted
+extensions. A later compatibility/removal increment should retire these
+unscoped entry points after downstream callers have migrated to
+`MemoryMaintenanceService`.
+
+This increment does not implement in-place restore, pre-restore snapshots,
+export/import, compaction authorization, retention authorization, or migration
+authorization. Those operations remain separate work items.

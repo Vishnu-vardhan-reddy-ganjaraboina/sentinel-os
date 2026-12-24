@@ -14,7 +14,10 @@ def test_task_creation():
 
     assert task.name == "add"
     assert task.priority == DEFAULT_PRIORITY
-    assert task.execute() == 5
+    import pytest
+
+    with pytest.raises(PermissionError, match="admitted executor"):
+        task.execute()
 
 
 def test_custom_name():

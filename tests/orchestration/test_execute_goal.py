@@ -12,6 +12,13 @@ from sentinel.capabilities.constants import CapabilityCategory
 from sentinel.capabilities.manager import CapabilityManager
 from sentinel.capabilities.metadata import CapabilityMetadata
 from sentinel.orchestration.manager import OrchestrationManager
+from sentinel.security.action_policy import (
+    ActionPolicy,
+    ActionRisk,
+    ActionRule,
+    ActionType,
+    InMemoryActionAuditRecorder,
+)
 from sentinel.security.constants import Permission, Role
 from sentinel.security.credentials import SecurityCredentials
 from sentinel.security.exceptions import AuthorizationError
@@ -37,6 +44,21 @@ class EchoCapability(BaseCapability):
         **kwargs: object,
     ) -> dict[str, object]:
         return dict(kwargs)
+
+
+def create_action_policy(security: SecurityManager) -> ActionPolicy:
+    return ActionPolicy(
+        security,
+        (
+            ActionRule(
+                ActionType.CAPABILITY,
+                "capability:system.echo",
+                risk=ActionRisk.LOW,
+                resource_prefix="capability:system.echo@",
+            ),
+        ),
+        audit_recorder=InMemoryActionAuditRecorder(),
+    )
 
 
 def create_authorized_security() -> tuple[
@@ -182,6 +204,7 @@ def test_execute_goal_executes_resolved_capability() -> None:
         capabilities=capabilities,
         security=security,
         identity=identity,
+        action_policy=create_action_policy(security),
     )
 
     result = manager.execute_goal(
@@ -317,3 +340,45 @@ def test_execute_goal_rejects_invalid_context() -> None:
             input="hello",
             context=[],  # type: ignore[arg-type]
         )
+
+
+def test_execute_goal_executes_after_required_arguments_are_supplied() -> None:
+    capabilities = CapabilityManager()
+    capability = RequiredArgumentCapability()
+    capabilities.register(capability)
+    security, identity = create_authorized_security()
+    action_policy = ActionPolicy(
+        security,
+        (
+            ActionRule(
+                ActionType.CAPABILITY,
+                "capability:database.query",
+                risk=ActionRisk.LOW,
+                resource_prefix="capability:database.query@",
+            ),
+        ),
+        audit_recorder=InMemoryActionAuditRecorder(),
+    )
+    manager = OrchestrationManager(
+        capabilities=capabilities,
+        security=security,
+        identity=identity,
+        action_policy=action_policy,
+    )
+
+    result = manager.execute_goal(
+        request_id="req.goal.clarification.completed",
+        input="database query",
+        context={"capability_arguments": {"table": "schools"}},
+    )
+
+    assert result.success is True
+    assert capability.run_called is True
+    assert isinstance(result.data, dict)
+    assert result.data["capability_results"] == [
+        {
+            "step": 1,
+            "capability_id": "database.query",
+            "result": {"table": "schools"},
+        }
+    ]

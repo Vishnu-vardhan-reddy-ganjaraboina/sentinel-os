@@ -104,7 +104,10 @@ def _connect_read_only(path: Path) -> sqlite3.Connection:
         raise MigrationError(f"could not open database read-only: {path}") from exc
 
 
+# SQLite identifiers cannot be bound as query parameters. All dynamic
+# identifiers are escaped through this helper; row values remain bound.
 def _quote_identifier(value: str) -> str:
+    """Quote an SQLite identifier and escape embedded double quotes."""
     return '"' + value.replace('"', '""') + '"'
 
 
@@ -195,7 +198,7 @@ def _rows(connection: sqlite3.Connection, table: str) -> list[tuple[Any, ...]]:
         raise MigrationError(f"table has no declared primary key: {table}")
     quoted = ", ".join(_quote_identifier(column) for column in order)
     return connection.execute(
-        f"SELECT * FROM {_quote_identifier(table)} ORDER BY {quoted}"
+        f"SELECT * FROM {_quote_identifier(table)} ORDER BY {quoted}"  # nosec B608
     ).fetchall()
 
 
@@ -204,10 +207,10 @@ def _all_rows(connection: sqlite3.Connection, table: str) -> list[tuple[Any, ...
     if order:
         quoted = ", ".join(_quote_identifier(column) for column in order)
         return connection.execute(
-            f"SELECT * FROM {_quote_identifier(table)} ORDER BY {quoted}"
+            f"SELECT * FROM {_quote_identifier(table)} ORDER BY {quoted}"  # nosec B608
         ).fetchall()
     return connection.execute(
-        f"SELECT * FROM {_quote_identifier(table)} ORDER BY rowid"
+        f"SELECT * FROM {_quote_identifier(table)} ORDER BY rowid"  # nosec B608
     ).fetchall()
 
 
@@ -345,8 +348,8 @@ def copy(
                         )
                         placeholders = ", ".join("?" for _ in columns)
                         destination.executemany(
-                            f'INSERT INTO "{table}" ({quoted_columns}) '
-                            f"VALUES ({placeholders})",
+                            f"INSERT INTO {_quote_identifier(table)} "  # nosec B608
+                            f"({quoted_columns}) VALUES ({placeholders})",
                             _rows(source_connection, table),
                         )
                     if group_name == "workflow":
@@ -467,7 +470,7 @@ def _assert_no_external_dependencies(connection: sqlite3.Connection) -> None:
         connection.set_authorizer(authorizer)
         try:
             connection.execute(
-                f"SELECT * FROM {_quote_identifier(view_name)} LIMIT 0"
+                f"SELECT * FROM {_quote_identifier(view_name)} LIMIT 0"  # nosec B608
             ).fetchall()
         except sqlite3.Error as exc:
             raise MigrationError(
@@ -615,7 +618,9 @@ def finalize(
                 destination_connections.append(destination_connection)
             for table in ALL_OPERATIONAL_TABLES:
                 if table in _user_tables(source_connection):
-                    source_connection.execute(f'DROP TABLE "{table}"')
+                    source_connection.execute(
+                        f"DROP TABLE {_quote_identifier(table)}"
+                    )
 
             # Validate the uncommitted source state before any irreversible commit.
             leftovers = _user_tables(source_connection) & ALL_OPERATIONAL_TABLES

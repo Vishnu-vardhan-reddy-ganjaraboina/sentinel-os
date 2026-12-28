@@ -1,2 +1,3 @@
 [console_scripts]
 sentinel = sentinel.cli.main:main
+sentinel-migrate-operational-db = sentinel.migrations.legacy_operational:main

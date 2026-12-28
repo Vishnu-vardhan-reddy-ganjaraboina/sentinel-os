@@ -147,6 +147,52 @@ def test_start_failure_returns_error_contract() -> None:
     assert manager.last_result.details["error"] == "initialize failed"
 
 
+def test_start_health_failure_does_not_leave_manager_starting(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    system, _ = make_system()
+    manager = BootManager(system)
+    original_health = system.health
+
+    def fail_health():
+        raise RuntimeError("health unavailable")
+
+    monkeypatch.setattr(system, "health", fail_health)
+
+    result = manager.start()
+
+    assert result.success is True
+    assert manager.state == BootManager.RUNNING
+    assert manager.running is True
+    assert result.details["health"]["healthy"] is False
+    assert result.details["health"]["exception"] == "RuntimeError"
+
+    monkeypatch.setattr(system, "health", original_health)
+    manager.stop()
+
+
+def test_stop_health_failure_does_not_leave_manager_stopping(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    system, _ = make_system()
+    manager = BootManager(system)
+    manager.start()
+
+    def fail_health():
+        raise RuntimeError("health unavailable")
+
+    monkeypatch.setattr(system, "health", fail_health)
+
+    result = manager.stop()
+
+    assert result.success is True
+    assert manager.state == BootManager.STOPPED
+    assert manager.running is False
+    assert system.running is False
+    assert result.details["health"]["healthy"] is False
+    assert result.details["health"]["exception"] == "RuntimeError"
+
+
 def test_stop_returns_success() -> None:
     system, service = make_system()
     manager = BootManager(system)
@@ -389,6 +435,93 @@ def test_from_configuration_rejects_invalid_configuration(
         BootManager.from_configuration(
             configuration,  # type: ignore[arg-type]
         )
+
+
+def test_production_configuration_can_boot_and_shutdown_with_encrypted_memory(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from sentinel.memory.access import MemoryAccessMode
+    from sentinel.memory.runtime import MemoryRuntimeService
+
+    monkeypatch.setenv("SENTINEL_ADMIN_USERNAME", "operator")
+    monkeypatch.setenv("SENTINEL_ADMIN_SECRET", "test-only-secret")
+
+    cert_dir = Path(__file__).resolve().parent / "certs"
+    data_dir = tmp_path / "sentinel-data"
+    memory_path = tmp_path / "production-memory.sqlite3"
+
+    configuration = BootConfiguration(
+        Configuration.from_dict(
+            {
+                "runtime": {
+                    "environment": "production",
+                    "data_directory": str(data_dir),
+                },
+                "workflow": {
+                    "database_path": str(data_dir / "workflows.sqlite3"),
+                },
+                "scheduler": {
+                    "database_path": str(data_dir / "scheduler.sqlite3"),
+                },
+                "memory": {
+                    "backend": "encrypted_sqlite",
+                    "database_path": str(memory_path),
+                    "keyring_service": "sentinel-os-memory-test",
+                    "keyring_username": "boot-test",
+                },
+                "control_plane": {
+                    "audit_database": str(data_dir / "control-audit.sqlite3"),
+                    "read_only": True,
+                    "tls": {
+                        "enabled": True,
+                        "certfile": str(cert_dir / "transport-test-cert.pem"),
+                        "keyfile": str(cert_dir / "transport-test-key.pem"),
+                    },
+                    "authentication": {"enabled": True},
+                },
+                "security": {
+                    "action_policy": {
+                        "deny_all": True,
+                        "audit_database": str(data_dir / "action-audit.sqlite3"),
+                    },
+                },
+            }
+        )
+    )
+
+    manager = BootManager.from_configuration(configuration)
+
+    runtime = manager.system.runtime
+    assert runtime is not None
+
+    memory_runtime = runtime.memory
+    assert isinstance(memory_runtime, MemoryRuntimeService)
+    assert memory_runtime.memory.has_encrypted_persistent_storage
+    assert memory_runtime.memory.access_mode is MemoryAccessMode.SECURE
+    assert memory_path.is_file()
+
+    try:
+        start_result = manager.start()
+
+        assert start_result.success is True
+        assert manager.state == BootManager.RUNNING
+        assert manager.running is True
+        assert manager.system.running is True
+
+        assert runtime.memory is memory_runtime
+        assert memory_runtime.memory.has_encrypted_persistent_storage
+        assert memory_runtime.memory.access_mode is MemoryAccessMode.SECURE
+
+        stop_result = manager.stop()
+
+        assert stop_result.success is True
+        assert manager.state == BootManager.STOPPED
+        assert manager.running is False
+        assert manager.system.running is False
+    finally:
+        if manager.running:
+            manager.stop()
 
 
 def test_from_configuration_can_boot_and_shutdown() -> None:

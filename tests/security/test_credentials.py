@@ -225,3 +225,49 @@ def test_invalid_username_type(username):
 def test_invalid_secret_type(secret):
     with pytest.raises(ValueError, match="secret must be a string"):
         SecurityCredentials("admin", secret)
+
+@pytest.mark.parametrize("secret", [None, 123, [], {}])
+def test_verify_rejects_non_string_candidate(secret):
+    credentials = SecurityCredentials("admin", "password123")
+    assert credentials.verify(secret) is False
+
+
+def test_verify_rejects_invalid_unicode_candidate():
+    credentials = SecurityCredentials("admin", "password123")
+    assert credentials.verify(chr(0xD800)) is False
+
+
+def test_username_maximum_utf8_length_is_enforced():
+    SecurityCredentials("u" * 256, "password123")
+
+    with pytest.raises(ValueError, match="username exceeds"):
+        SecurityCredentials("u" * 257, "password123")
+
+
+def test_secret_maximum_utf8_length_is_enforced():
+    SecurityCredentials("admin", "s" * 4096)
+
+    with pytest.raises(ValueError, match="secret exceeds"):
+        SecurityCredentials("admin", "s" * 4097)
+
+
+def test_username_utf8_byte_length_is_enforced():
+    with pytest.raises(ValueError, match="username exceeds"):
+        SecurityCredentials(chr(0x754c) * 86, "password123")
+
+
+def test_secret_utf8_byte_length_is_enforced():
+    with pytest.raises(ValueError, match="secret exceeds"):
+        SecurityCredentials("admin", chr(0x754c) * 1366)
+
+
+@pytest.mark.parametrize(
+    ("username", "secret"),
+    [
+        ("admin" + chr(0xD800), "password123"),
+        ("admin", "pass" + chr(0xD800) + "word"),
+    ],
+)
+def test_constructor_rejects_invalid_unicode(username, secret):
+    with pytest.raises(ValueError, match="valid Unicode"):
+        SecurityCredentials(username, secret)

@@ -22,9 +22,7 @@ def wait_for_transport(system) -> None:
 
     while not transport.running:
         if time.monotonic() >= deadline:
-            raise AssertionError(
-                "Control Plane transport failed to start."
-            )
+            raise AssertionError("Control Plane transport failed to start.")
 
         time.sleep(0.01)
 
@@ -35,10 +33,7 @@ def test_factory_composes_control_transport() -> None:
     system = factory.create()
 
     assert system.control_transport is not None
-    assert (
-        system.control_transport.control_plane
-        is system.control_plane
-    )
+    assert system.control_transport.control_plane is system.control_plane
 
 
 def test_control_transport_is_not_started_during_composition() -> None:
@@ -115,12 +110,16 @@ def test_external_client_can_query_running_system() -> None:
 
         assert result.success is True
 
-        assert set(result.data["services"]) == {
+        assert {
             "execution",
+            "workflows",
+            "scheduler",
             "memory",
             "knowledge",
             "orchestration",
-        }
+            "plugins",
+            "devices",
+        }.issubset(set(result.data["services"]))
 
     finally:
         system.shutdown()

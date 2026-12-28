@@ -19,6 +19,8 @@ from sentinel.plugins.exceptions import (
     PluginUnloadError,
 )
 from sentinel.plugins.interfaces import Plugin
+from sentinel.security.action_policy import ActionApproval, ActionOrigin
+from sentinel.security.identity import SecurityIdentity
 
 
 class SentinelPlugin(Plugin):
@@ -73,7 +75,13 @@ class SentinelPlugin(Plugin):
         with self._lock:
             return self._state
 
-    def load(self) -> None:
+    def load(
+        self,
+        *,
+        identity: SecurityIdentity | None = None,
+        approval: ActionApproval | None = None,
+        origin: ActionOrigin = ActionOrigin.USER,
+    ) -> None:
         """
         Transition REGISTERED -> LOADED atomically.
         """
@@ -86,7 +94,13 @@ class SentinelPlugin(Plugin):
 
             self._state = PluginState.LOADED
 
-    def enable(self) -> None:
+    def enable(
+        self,
+        *,
+        identity: SecurityIdentity | None = None,
+        approval: ActionApproval | None = None,
+        origin: ActionOrigin = ActionOrigin.USER,
+    ) -> None:
         """
         Transition LOADED -> ENABLED atomically.
         """
@@ -99,7 +113,13 @@ class SentinelPlugin(Plugin):
 
             self._state = PluginState.ENABLED
 
-    def disable(self) -> None:
+    def disable(
+        self,
+        *,
+        identity: SecurityIdentity | None = None,
+        approval: ActionApproval | None = None,
+        origin: ActionOrigin = ActionOrigin.USER,
+    ) -> None:
         """
         Transition ENABLED -> DISABLED atomically.
         """
@@ -112,7 +132,13 @@ class SentinelPlugin(Plugin):
 
             self._state = PluginState.DISABLED
 
-    def unload(self) -> None:
+    def unload(
+        self,
+        *,
+        identity: SecurityIdentity | None = None,
+        approval: ActionApproval | None = None,
+        origin: ActionOrigin = ActionOrigin.USER,
+    ) -> None:
         """
         Transition LOADED or DISABLED -> UNLOADED atomically.
         """

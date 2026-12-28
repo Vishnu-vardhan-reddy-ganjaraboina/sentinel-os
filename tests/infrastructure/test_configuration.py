@@ -404,3 +404,234 @@ def test_validate_rejects_non_mapping_embedding_configuration() -> None:
 
     with pytest.raises(ConfigurationError, match="knowledge.embedding"):
         config.validate()
+
+def test_sync_disabled_by_default() -> None:
+    Configuration().validate()
+
+
+def test_sync_enabled_requires_sqlite_tls_and_authentication() -> None:
+    config = Configuration.from_dict(
+        {
+            "sync": {"enabled": True, "device_id": "device-local"},
+            "storage": {"backend": "sqlite", "database": "data/sync.db"},
+            "control_plane": {
+                "tls": {
+                    "enabled": True,
+                    "certfile": "certs/server.pem",
+                    "keyfile": "certs/server-key.pem",
+                },
+                "authentication": {"enabled": True},
+            },
+        }
+    )
+    config.validate()
+
+
+@pytest.mark.parametrize("sync_value", [None, [], "enabled"])
+def test_sync_configuration_must_be_mapping(sync_value) -> None:
+    config = Configuration.from_dict({"sync": sync_value})
+    with pytest.raises(ConfigurationError, match="sync.*mapping"):
+        config.validate()
+
+
+@pytest.mark.parametrize("enabled", ["true", 1, None])
+def test_sync_enabled_must_be_boolean(enabled) -> None:
+    config = Configuration.from_dict({"sync": {"enabled": enabled}})
+    with pytest.raises(ConfigurationError, match="sync.enabled.*Boolean"):
+        config.validate()
+
+
+@pytest.mark.parametrize("device_id", ["", " ", "../device", "device with spaces", 123])
+def test_sync_enabled_rejects_invalid_device_id(device_id) -> None:
+    config = Configuration.from_dict(
+        {
+            "sync": {"enabled": True, "device_id": device_id},
+            "storage": {"backend": "sqlite"},
+            "control_plane": {
+                "tls": {"enabled": True, "certfile": "cert.pem", "keyfile": "key.pem"},
+                "authentication": {"enabled": True},
+            },
+        }
+    )
+    with pytest.raises(ConfigurationError, match="sync.device_id"):
+        config.validate()
+
+
+def test_sync_enabled_rejects_non_sqlite_storage() -> None:
+    config = Configuration.from_dict(
+        {
+            "sync": {"enabled": True, "device_id": "device-local"},
+            "storage": {"backend": "memory"},
+            "control_plane": {
+                "tls": {"enabled": True, "certfile": "cert.pem", "keyfile": "key.pem"},
+                "authentication": {"enabled": True},
+            },
+        }
+    )
+    with pytest.raises(ConfigurationError, match="storage.backend.*sqlite"):
+        config.validate()
+
+
+def test_sync_enabled_requires_tls() -> None:
+    config = Configuration.from_dict(
+        {
+            "sync": {"enabled": True, "device_id": "device-local"},
+            "storage": {"backend": "sqlite"},
+            "control_plane": {
+                "tls": {"enabled": False},
+                "authentication": {"enabled": False},
+            },
+        }
+    )
+    with pytest.raises(ConfigurationError, match="requires Control Plane TLS"):
+        config.validate()
+
+
+def test_sync_enabled_requires_authentication() -> None:
+    config = Configuration.from_dict(
+        {
+            "sync": {"enabled": True, "device_id": "device-local"},
+            "storage": {"backend": "sqlite"},
+            "control_plane": {
+                "tls": {"enabled": True, "certfile": "cert.pem", "keyfile": "key.pem"},
+                "authentication": {"enabled": False},
+            },
+        }
+    )
+    with pytest.raises(
+        ConfigurationError, match="requires Control Plane authentication"
+    ):
+        config.validate()
+
+def test_load_rejects_duplicate_yaml_keys(tmp_path) -> None:
+    path = tmp_path / "duplicate.yaml"
+    path.write_text(
+        "feature:\n  enabled: true\n  enabled: false\n",
+        encoding="utf-8",
+    )
+
+    config = Configuration()
+
+    with pytest.raises(ConfigurationError, match="Invalid YAML"):
+        config.load(path)
+
+
+def test_load_rejects_duplicate_nested_yaml_keys(tmp_path) -> None:
+    path = tmp_path / "duplicate_nested.yaml"
+    path.write_text(
+        "outer:\n  inner:\n    value: first\n"
+        "    value: second\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ConfigurationError, match="Invalid YAML"):
+        Configuration().load(path)
+
+
+def test_load_rejects_configuration_over_one_mib(tmp_path) -> None:
+    path = tmp_path / "large.yaml"
+    path.write_bytes(b"a: " + b"x" * (1024 * 1024))
+
+    with pytest.raises(ConfigurationError, match="maximum size"):
+        Configuration().load(path)
+
+
+def test_load_accepts_configuration_at_size_limit(tmp_path) -> None:
+    path = tmp_path / "limit.yaml"
+    content = b"a: " + b"x" * (1024 * 1024 - 3)
+    assert len(content) == 1024 * 1024
+    path.write_bytes(content)
+
+    config = Configuration()
+    config.load(path)
+
+    assert config.get("a") == "x" * (1024 * 1024 - 3)
+
+
+def test_duplicate_yaml_keys_preserve_previous_configuration(
+    tmp_path,
+) -> None:
+    config = Configuration.from_dict({"stable": "original"})
+
+    path = tmp_path / "duplicate.yaml"
+    path.write_text("stable: first\nstable: second\n", encoding="utf-8")
+
+    with pytest.raises(ConfigurationError):
+        config.load(path)
+
+    assert config.get("stable") == "original"
+
+
+def test_load_rejects_yaml_excessive_nesting(tmp_path) -> None:
+    path = tmp_path / "deep.yaml"
+    path.write_text("[" * 65 + "0" + "]" * 65, encoding="utf-8")
+
+    with pytest.raises(ConfigurationError, match="Invalid YAML"):
+        Configuration().load(path)
+
+
+def test_load_accepts_yaml_at_nesting_limit(tmp_path) -> None:
+    path = tmp_path / "depth_limit.yaml"
+    nested = "[" * 63 + "0" + "]" * 63
+    path.write_text("root: " + nested, encoding="utf-8")
+
+    config = Configuration()
+    config.load(path)
+
+    value = config.get("root")
+    for _ in range(63):
+        assert isinstance(value, list)
+        value = value[0]
+    assert value == 0
+
+def test_load_rejects_yaml_excessive_event_count(tmp_path) -> None:
+    path = tmp_path / "many_events.yaml"
+    path.write_text("[" + ",".join(["0"] * 100_001) + "]", encoding="utf-8")
+
+    with pytest.raises(ConfigurationError, match="Invalid YAML"):
+        Configuration().load(path)
+
+
+
+def test_load_rejects_self_referential_yaml_list(tmp_path) -> None:
+    config_file = tmp_path / "cycle.yaml"
+    config_file.write_text("root: &root [*root]\n", encoding="utf-8")
+
+    with pytest.raises(ConfigurationError, match="cyclic references"):
+        Configuration().load(config_file)
+
+
+def test_load_rejects_self_referential_yaml_mapping(tmp_path) -> None:
+    config_file = tmp_path / "cycle.yaml"
+    config_file.write_text("root: &root {self: *root}\n", encoding="utf-8")
+
+    with pytest.raises(ConfigurationError, match="cyclic references"):
+        Configuration().load(config_file)
+
+
+def test_load_accepts_shared_yaml_aliases(tmp_path) -> None:
+    config_file = tmp_path / "aliases.yaml"
+    config_file.write_text(
+        "base: &base [1, 2, 3]\ncopy: [*base, *base]\n",
+        encoding="utf-8",
+    )
+
+    config = Configuration()
+    config.load(config_file)
+
+    assert config.get("base") == [1, 2, 3]
+    assert config.get("copy") == [[1, 2, 3], [1, 2, 3]]
+
+
+def test_load_cycle_rejection_preserves_previous_configuration(tmp_path) -> None:
+    config = Configuration.from_dict({"stable": "original"})
+
+    config_file = tmp_path / "cycle.yaml"
+    config_file.write_text("root: &root [*root]\n", encoding="utf-8")
+
+    with pytest.raises(ConfigurationError, match="cyclic references"):
+        config.load(config_file)
+
+    assert config.get("stable") == "original"
+    assert config.exists("stable")
+    assert not config.exists("root")

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from typing import Any, cast
+
 import pytest
 
 from sentinel.control import ControlProtocolError
@@ -61,6 +63,34 @@ def test_decode_request_accepts_string() -> None:
     decoded = ControlPlaneProtocol.decode_request(encoded)
 
     assert decoded == request
+
+
+def test_session_token_authentication_round_trips_without_serialized_identity() -> None:
+    token = "session-id.secret-token"
+    encoded = ControlPlaneProtocol.encode_request(
+        create_request(),
+        session_token=token,
+    )
+
+    decoded, authentication = ControlPlaneProtocol.decode_authenticated_request(
+        encoded,
+    )
+
+    assert authentication == token
+    assert decoded.context.authenticated_identity is None
+    assert decoded.context.session_id is None
+
+
+def test_protocol_rejects_ambiguous_authentication_envelope() -> None:
+    payload = (
+        b'{"version":1,"type":"request","command":"service.list",'
+        b'"context":{"caller_id":"x","caller_type":"api"},'
+        b'"data":{},"auth":{"session_token":"a.b",'
+        b'"username":"u","secret":"s"}}'
+    )
+
+    with pytest.raises(ControlProtocolError, match="invalid session token"):
+        ControlPlaneProtocol.decode_authenticated_request(payload)
 
 
 def test_encode_response_returns_newline_delimited_json() -> None:
@@ -227,7 +257,7 @@ def test_request_data_is_isolated() -> None:
     encoded = ControlPlaneProtocol.encode_request(request)
     decoded = ControlPlaneProtocol.decode_request(encoded)
 
-    decoded.data["service"] = "execution"
+    cast(dict[str, Any], decoded.data)["service"] = "execution"
 
     assert request.data["service"] == "memory"
 
@@ -272,7 +302,7 @@ def test_response_round_trips_audit_error() -> None:
     assert decoded.audit_error == "Audit database unavailable"
 
 
-def test_authenticated_request_round_trips_credentials():
+def test_authenticated_request_round_trips_credentials() -> None:
     from sentinel.security.credentials import SecurityCredentials
 
     request = create_request()
@@ -291,7 +321,7 @@ def test_authenticated_request_round_trips_credentials():
     assert decoded_credentials == credentials
 
 
-def test_authenticated_request_keeps_credentials_separate_from_context():
+def test_authenticated_request_keeps_credentials_separate_from_context() -> None:
     import json
 
     from sentinel.security.credentials import SecurityCredentials
@@ -312,7 +342,7 @@ def test_authenticated_request_keeps_credentials_separate_from_context():
     assert payload["context"]["caller_id"] == request.context.caller_id
 
 
-def test_authenticated_request_rejects_malformed_credentials():
+def test_authenticated_request_rejects_malformed_credentials() -> None:
     import json
 
     from sentinel.control import ControlProtocolError

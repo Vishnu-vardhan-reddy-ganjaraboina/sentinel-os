@@ -14,6 +14,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
+MAX_ENDPOINT_FILE_BYTES = 16 * 1024
+
 
 @dataclass(frozen=True, slots=True)
 class ControlPlaneEndpoint:
@@ -26,7 +28,7 @@ class ControlPlaneEndpoint:
     port: int
 
     def __post_init__(self) -> None:
-        if not isinstance(self.version, int):
+        if type(self.version) is not int:
             raise TypeError("version must be an integer.")
 
         if self.version < 1:
@@ -38,7 +40,10 @@ class ControlPlaneEndpoint:
         if not self.host.strip():
             raise ValueError("host must not be empty.")
 
-        if not isinstance(self.port, int):
+        if len(self.host) > 255:
+            raise ValueError("host must not exceed 255 characters.")
+
+        if type(self.port) is not int:
             raise TypeError("port must be an integer.")
 
         if not 1 <= self.port <= 65535:
@@ -152,11 +157,16 @@ class ControlPlaneEndpointRegistry:
                 f"{self._path}"
             )
 
-        with self._path.open(
-            "r",
-            encoding="utf-8",
-        ) as file:
-            data = json.load(file)
+        with self._path.open("rb") as file:
+            payload = file.read(MAX_ENDPOINT_FILE_BYTES + 1)
+
+        if len(payload) > MAX_ENDPOINT_FILE_BYTES:
+            raise ValueError("Endpoint registry file exceeds the size limit.")
+
+        try:
+            data = json.loads(payload.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ValueError("Endpoint registry file is invalid.") from exc
 
         return ControlPlaneEndpoint.from_mapping(data)
 

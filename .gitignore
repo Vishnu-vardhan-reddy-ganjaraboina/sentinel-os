@@ -18,3 +18,9 @@ build/
 *.p12
 *.pfx
 *.priv
+# Common PEM private-key filenames (public test fixture is explicitly allowed)
+*-key.pem
+*_key.pem
+*-private-key.pem
+*_private_key.pem
+!tests/certs/transport-test-key.pem

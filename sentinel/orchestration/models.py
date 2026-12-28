@@ -7,6 +7,7 @@ from __future__ import annotations
 from copy import deepcopy
 from typing import Any
 
+from sentinel.agent.lifecycle import PreGrantCorrelation
 from sentinel.brain.intent import Intent
 from sentinel.orchestration.interfaces import (
     OrchestrationRequest as OrchestrationRequestInterface,
@@ -14,6 +15,7 @@ from sentinel.orchestration.interfaces import (
 from sentinel.orchestration.interfaces import (
     OrchestrationResult as OrchestrationResultInterface,
 )
+from sentinel.security.action_policy import ActionApproval
 
 
 class OrchestrationRequest(OrchestrationRequestInterface):
@@ -25,6 +27,8 @@ class OrchestrationRequest(OrchestrationRequestInterface):
         input: Any,
         context: dict[str, Any] | None = None,
         intent: Intent | None = None,
+        action_approval: ActionApproval | None = None,
+        metadata: PreGrantCorrelation | None = None,
     ) -> None:
         if not isinstance(request_id, str):
             raise TypeError("request_id must be a string.")
@@ -33,6 +37,12 @@ class OrchestrationRequest(OrchestrationRequestInterface):
             raise TypeError(
                 "intent must be an Intent instance or None."
             )
+        if action_approval is not None and not isinstance(
+            action_approval, ActionApproval
+        ):
+            raise TypeError("action_approval must be an ActionApproval or None.")
+        if metadata is not None and not isinstance(metadata, PreGrantCorrelation):
+            raise TypeError("metadata must be a PreGrantCorrelation or None.")
 
         self._request_id = request_id
         self._input = deepcopy(input)
@@ -42,6 +52,8 @@ class OrchestrationRequest(OrchestrationRequestInterface):
             else deepcopy(context)
         )
         self._intent = deepcopy(intent)
+        self._action_approval = action_approval
+        self._metadata = metadata
 
     @property
     def id(self) -> str:
@@ -62,6 +74,16 @@ class OrchestrationRequest(OrchestrationRequestInterface):
     def intent(self) -> Intent | None:
         """Return an isolated copy of the structured intent."""
         return deepcopy(self._intent)
+
+    @property
+    def action_approval(self) -> ActionApproval | None:
+        """Return the trusted approval handle, separate from model context."""
+        return self._action_approval
+
+    @property
+    def metadata(self) -> PreGrantCorrelation | None:
+        """Return observability metadata, separate from operational context."""
+        return self._metadata
 
 
 class OrchestrationResult(OrchestrationResultInterface):

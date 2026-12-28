@@ -8,6 +8,8 @@ from abc import ABC, abstractmethod
 from typing import Any
 
 from sentinel.plugins.constants import PluginState, PluginType
+from sentinel.security.action_policy import ActionApproval, ActionOrigin
+from sentinel.security.identity import SecurityIdentity
 
 
 class Plugin(ABC):
@@ -36,19 +38,43 @@ class Plugin(ABC):
         ...
 
     @abstractmethod
-    def load(self) -> None:
+    def load(
+        self,
+        *,
+        identity: SecurityIdentity | None = None,
+        approval: ActionApproval | None = None,
+        origin: ActionOrigin = ActionOrigin.USER,
+    ) -> None:
         ...
 
     @abstractmethod
-    def enable(self) -> None:
+    def enable(
+        self,
+        *,
+        identity: SecurityIdentity | None = None,
+        approval: ActionApproval | None = None,
+        origin: ActionOrigin = ActionOrigin.USER,
+    ) -> None:
         ...
 
     @abstractmethod
-    def disable(self) -> None:
+    def disable(
+        self,
+        *,
+        identity: SecurityIdentity | None = None,
+        approval: ActionApproval | None = None,
+        origin: ActionOrigin = ActionOrigin.USER,
+    ) -> None:
         ...
 
     @abstractmethod
-    def unload(self) -> None:
+    def unload(
+        self,
+        *,
+        identity: SecurityIdentity | None = None,
+        approval: ActionApproval | None = None,
+        origin: ActionOrigin = ActionOrigin.USER,
+    ) -> None:
         ...
 
     @abstractmethod
@@ -84,17 +110,45 @@ class PluginLoader(ABC):
     """
 
     @abstractmethod
-    def load(self, plugin: Plugin) -> None:
+    def load(
+        self,
+        plugin: Plugin,
+        *,
+        identity: SecurityIdentity | None = None,
+        approval: ActionApproval | None = None,
+        origin: ActionOrigin = ActionOrigin.USER,
+    ) -> None:
         ...
 
     @abstractmethod
-    def enable(self, plugin: Plugin) -> None:
+    def enable(
+        self,
+        plugin: Plugin,
+        *,
+        identity: SecurityIdentity | None = None,
+        approval: ActionApproval | None = None,
+        origin: ActionOrigin = ActionOrigin.USER,
+    ) -> None:
         ...
 
     @abstractmethod
-    def disable(self, plugin: Plugin) -> None:
+    def disable(
+        self,
+        plugin: Plugin,
+        *,
+        identity: SecurityIdentity | None = None,
+        approval: ActionApproval | None = None,
+        origin: ActionOrigin = ActionOrigin.USER,
+    ) -> None:
         ...
 
     @abstractmethod
-    def unload(self, plugin: Plugin) -> None:
+    def unload(
+        self,
+        plugin: Plugin,
+        *,
+        identity: SecurityIdentity | None = None,
+        approval: ActionApproval | None = None,
+        origin: ActionOrigin = ActionOrigin.USER,
+    ) -> None:
         ...

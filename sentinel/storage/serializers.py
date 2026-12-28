@@ -1,4 +1,4 @@
-﻿"""
+"""
 Serialization utilities for Sentinel OS.
 """
 
@@ -56,9 +56,7 @@ class JsonSerializer(Serializer[TextIO]):
                 indent=4,
             )
         except Exception as exc:
-            raise StorageSerializationError(
-                str(exc)
-            ) from exc
+            raise StorageSerializationError(str(exc)) from exc
 
     def load(
         self,
@@ -67,9 +65,7 @@ class JsonSerializer(Serializer[TextIO]):
         try:
             return json.load(stream)
         except Exception as exc:
-            raise StorageSerializationError(
-                str(exc)
-            ) from exc
+            raise StorageSerializationError(str(exc)) from exc
 
 
 class PickleSerializer(Serializer[BinaryIO]):
@@ -95,9 +91,7 @@ class PickleSerializer(Serializer[BinaryIO]):
                 stream,
             )
         except Exception as exc:
-            raise StorageSerializationError(
-                str(exc)
-            ) from exc
+            raise StorageSerializationError(str(exc)) from exc
 
     def load(
         self,
@@ -106,6 +100,4 @@ class PickleSerializer(Serializer[BinaryIO]):
         try:
             return pickle.load(stream)  # nosec B301
         except Exception as exc:
-            raise StorageSerializationError(
-                str(exc)
-            ) from exc
+            raise StorageSerializationError(str(exc)) from exc

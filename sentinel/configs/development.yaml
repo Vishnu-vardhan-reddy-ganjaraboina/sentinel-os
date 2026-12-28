@@ -1,0 +1,21 @@
+runtime:
+  environment: development
+
+logging:
+  level: INFO
+  file: sentinel.log
+
+kernel:
+  max_services: 100
+
+brain:
+  default_model: local
+
+storage:
+  backend: sqlite
+  database: data/sentinel.db
+workflow:
+  database_path: data/sentinel-workflows.sqlite3
+
+scheduler:
+  database_path: data/sentinel-scheduler.sqlite3

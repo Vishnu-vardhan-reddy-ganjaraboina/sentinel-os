@@ -41,3 +41,7 @@ class TaskCancelledError(ExecutionError):
     """
     Raised when a task has been cancelled before completion.
     """
+
+    def __init__(self, message: str, *, side_effect_possible: bool = False) -> None:
+        super().__init__(message)
+        self.side_effect_possible = side_effect_possible

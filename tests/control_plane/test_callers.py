@@ -10,5 +10,5 @@ def test_control_caller_types() -> None:
 
 
 def test_control_caller_type_is_string_compatible() -> None:
-    assert ControlCallerType.SYSTEM == "system"
-    assert ControlCallerType.AI_AGENT == "ai_agent"
+    assert ControlCallerType.SYSTEM == "system"  # type: ignore[comparison-overlap]
+    assert ControlCallerType.AI_AGENT == "ai_agent"  # type: ignore[comparison-overlap]

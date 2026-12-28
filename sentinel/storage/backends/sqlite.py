@@ -4,7 +4,10 @@ Production SQLite storage backend for Sentinel OS.
 
 from __future__ import annotations
 
+import os
 import sqlite3
+import stat
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -24,6 +27,9 @@ from sentinel.storage.serializers import JsonSerializer
 _DATABASE_LOCKS: dict[Path, RLock] = {}
 _DATABASE_LOCKS_GUARD = RLock()
 
+_SQLITE_CONNECT_TIMEOUT_SECONDS = 30.0
+_SQLITE_WAL_RETRY_SECONDS = 10.0
+
 
 class SQLiteBackend(StorageBackend):
     """
@@ -37,8 +43,12 @@ class SQLiteBackend(StorageBackend):
         self,
         database: str | Path,
     ) -> None:
-        self._database = Path(database).expanduser().resolve()
+        requested_database = Path(database).expanduser()
+        # Resolve trusted parent components, but preserve the final component
+        # so that lstat/O_NOFOLLOW can detect a final-component link.
+        self._database = requested_database.parent.resolve() / requested_database.name
         self._connection: sqlite3.Connection | None = None
+        self._connection_identity: tuple[int, int] | None = None
 
         with _DATABASE_LOCKS_GUARD:
             self._lock = _DATABASE_LOCKS.setdefault(
@@ -48,6 +58,8 @@ class SQLiteBackend(StorageBackend):
 
         self._serializer = JsonSerializer()
         self._transaction_depth = 0
+        self._transaction_rollback_error: sqlite3.Error | None = None
+        self._connection_poisoned = False
 
         self._database.parent.mkdir(
             parents=True,
@@ -55,6 +67,128 @@ class SQLiteBackend(StorageBackend):
         )
 
         self.connect()
+
+    @staticmethod
+    def _is_reparse_point(file_stat: os.stat_result) -> bool:
+        """Return whether a Windows filesystem entry is a reparse point."""
+        attributes = getattr(file_stat, "st_file_attributes", 0)
+        reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+        return bool(attributes & reparse_flag)
+
+    def _validated_path_identity(self) -> tuple[int, int]:
+        """Return identity only for a regular, non-link database file."""
+        try:
+            file_stat = self._database.lstat()
+        except OSError as exc:
+            raise StorageConnectionError(
+                "SQLite database path could not be inspected safely."
+            ) from exc
+
+        if stat.S_ISLNK(file_stat.st_mode) or self._is_reparse_point(file_stat):
+            raise StorageConnectionError(
+                "SQLite database path must not be a symlink or reparse point."
+            )
+        if not stat.S_ISREG(file_stat.st_mode):
+            raise StorageConnectionError(
+                "SQLite database target must be a regular file."
+            )
+        return file_stat.st_dev, file_stat.st_ino
+
+    def _precreate_database_file(self) -> tuple[int, int]:
+        """Create/open the database and verify its path and descriptor identity."""
+        nofollow = getattr(os, "O_NOFOLLOW", 0)
+        binary = getattr(os, "O_BINARY", 0)
+        try:
+            created = False
+
+            try:
+                existing = self._database.lstat()
+            except FileNotFoundError:
+                existing = None
+
+            if existing is not None:
+                if (
+                    stat.S_ISLNK(existing.st_mode)
+                    or self._is_reparse_point(existing)
+                    or not stat.S_ISREG(existing.st_mode)
+                ):
+                    raise StorageConnectionError(
+                        "SQLite database path must be a regular, non-link file."
+                    )
+
+            try:
+                descriptor = os.open(
+                    self._database,
+                    os.O_CREAT | os.O_EXCL | os.O_RDWR | nofollow | binary,
+                    0o600,
+                )
+                created = True
+            except FileExistsError:
+                descriptor = os.open(
+                    self._database,
+                    os.O_RDONLY | nofollow | binary,
+                )
+
+            try:
+                if created:
+                    os.fsync(descriptor)
+
+                descriptor_stat = os.fstat(descriptor)
+                if not stat.S_ISREG(descriptor_stat.st_mode):
+                    raise StorageConnectionError(
+                        "SQLite database descriptor is not a regular file."
+                    )
+
+                path_identity = self._validated_path_identity()
+                descriptor_identity = (
+                    descriptor_stat.st_dev,
+                    descriptor_stat.st_ino,
+                )
+                if path_identity != descriptor_identity:
+                    raise StorageConnectionError(
+                        "SQLite database path changed while opening the file."
+                    )
+
+                if created and os.name != "nt":
+                    os.fchmod(descriptor, 0o600)
+
+                return descriptor_identity
+            finally:
+                os.close(descriptor)
+        except StorageConnectionError:
+            raise
+        except OSError as exc:
+            raise StorageConnectionError(
+                "SQLite database file could not be opened safely."
+            ) from exc
+
+    def _enable_wal_mode(self, connection: sqlite3.Connection) -> None:
+        """Enable WAL mode, retrying only transient lock contention."""
+        deadline = time.monotonic() + _SQLITE_WAL_RETRY_SECONDS
+        delay = 0.025
+
+        while True:
+            try:
+                cursor = connection.execute("PRAGMA journal_mode = WAL")
+                row = cursor.fetchone()
+                if row is None or str(row[0]).lower() != "wal":
+                    raise StorageConnectionError(
+                        "SQLite did not confirm WAL journal mode."
+                    )
+                return
+            except sqlite3.OperationalError as exc:
+                message = str(exc).lower()
+                if "locked" not in message and "busy" not in message:
+                    raise
+
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise StorageConnectionError(
+                        "Timed out waiting to enable SQLite WAL mode."
+                    ) from exc
+
+                time.sleep(min(delay, remaining))
+                delay = min(delay * 2, 0.5)
 
     def connect(self) -> None:
         """
@@ -65,15 +199,20 @@ class SQLiteBackend(StorageBackend):
                 return
 
             connection: sqlite3.Connection | None = None
-
             try:
+                identity_before = self._precreate_database_file()
                 connection = sqlite3.connect(
                     self._database,
+                    timeout=_SQLITE_CONNECT_TIMEOUT_SECONDS,
                     check_same_thread=False,
                 )
 
+                connection.execute(
+                    f"PRAGMA busy_timeout = "
+                    f"{int(_SQLITE_CONNECT_TIMEOUT_SECONDS * 1000)}"
+                )
                 connection.execute("PRAGMA foreign_keys = ON")
-                connection.execute("PRAGMA journal_mode = WAL")
+                self._enable_wal_mode(connection)
                 connection.execute("PRAGMA synchronous = NORMAL")
 
                 connection.execute(
@@ -86,10 +225,18 @@ class SQLiteBackend(StorageBackend):
                 )
 
                 connection.commit()
+                identity_after = self._filesystem_identity()
+                if identity_before is not None and identity_after != identity_before:
+                    raise StorageConnectionError(
+                        'SQLite database path changed while connecting.'
+                    )
                 self._connection = connection
+                self._connection_identity = identity_after
                 self._transaction_depth = 0
+                self._transaction_rollback_error = None
+                self._connection_poisoned = False
 
-            except sqlite3.Error as exc:
+            except (sqlite3.Error, StorageConnectionError) as exc:
                 if connection is not None:
                     try:
                         connection.close()
@@ -121,6 +268,9 @@ class SQLiteBackend(StorageBackend):
                 ) from exc
             finally:
                 self._connection = None
+                self._connection_identity = None
+                self._transaction_rollback_error = None
+                self._connection_poisoned = False
 
     def close(self) -> None:
         """
@@ -196,6 +346,7 @@ class SQLiteBackend(StorageBackend):
 
         with self._lock:
             connection = self._ensure_connected()
+            self._ensure_transaction_usable()
 
             try:
                 connection.execute(
@@ -232,6 +383,7 @@ class SQLiteBackend(StorageBackend):
 
         with self._lock:
             connection = self._ensure_connected()
+            self._ensure_transaction_usable()
 
             try:
                 cursor = connection.execute(
@@ -247,9 +399,9 @@ class SQLiteBackend(StorageBackend):
                 if self._transaction_depth == 0:
                     connection.commit()
 
-            except StorageKeyNotFoundError:
+            except StorageKeyNotFoundError as exc:
                 if self._transaction_depth == 0:
-                    connection.rollback()
+                    self._rollback_safely(connection, exc)
                 raise
 
             except sqlite3.Error as exc:
@@ -269,6 +421,7 @@ class SQLiteBackend(StorageBackend):
         """
         with self._lock:
             connection = self._ensure_connected()
+            self._ensure_transaction_usable()
 
             try:
                 connection.execute("DELETE FROM storage")
@@ -308,19 +461,63 @@ class SQLiteBackend(StorageBackend):
                     f"Failed to list storage keys: {exc}"
                 ) from exc
 
+    def _filesystem_identity(self) -> tuple[int, int] | None:
+        """Return the current validated database file identity, if it exists."""
+        try:
+            return self._validated_path_identity()
+        except StorageConnectionError as exc:
+            if isinstance(exc.__cause__, FileNotFoundError):
+                return None
+            raise
+
+    def maintenance_identity(self) -> str:
+        'Return the identity of the currently connected database target.'
+        with self._lock:
+            self._ensure_connected()
+            current = self._filesystem_identity()
+            if (
+                current is None
+                or self._connection_identity is None
+                or current != self._connection_identity
+            ):
+                raise StorageConnectionError(
+                    'SQLite database path no longer identifies the connected target.'
+                )
+            return f"{self._database}\\0{current[0]}\\0{current[1]}"
+
+    @contextmanager
+    def maintenance_guard(self) -> Iterator[str]:
+        'Hold the backend RLock while validating and using the database target.'
+        with self._lock:
+            identity = self.maintenance_identity()
+            yield identity
+
     @contextmanager
     def atomic(self) -> Iterator[None]:
         """Execute operations in a shared, nested SQLite transaction."""
         with self._lock:
             connection = self._ensure_connected()
             outermost = self._transaction_depth == 0
+            savepoint = f"sentinel_atomic_{self._transaction_depth}"
 
             if outermost:
+                self._transaction_rollback_error = None
+
                 try:
-                    connection.execute("BEGIN")
+                    connection.execute("BEGIN IMMEDIATE")
                 except sqlite3.Error as exc:
                     raise StorageWriteError(
                         f"Failed to begin transaction: {exc}"
+                    ) from exc
+            else:
+                self._ensure_transaction_usable()
+
+                try:
+                    connection.execute(f"SAVEPOINT {savepoint}")
+                except sqlite3.Error as exc:
+                    self._mark_transaction_rollback_only(exc)
+                    raise StorageWriteError(
+                        f"Failed to begin nested transaction: {exc}"
                     ) from exc
 
             self._transaction_depth += 1
@@ -331,20 +528,89 @@ class SQLiteBackend(StorageBackend):
                 self._transaction_depth -= 1
 
                 if outermost:
-                    self._rollback_safely(connection, exc)
+                    try:
+                        connection.rollback()
+                    except sqlite3.Error as rollback_error:
+                        self._connection_poisoned = True
+                        exc.add_note(
+                            f"SQLite transaction rollback failed: "
+                            f"{rollback_error}"
+                        )
+                    finally:
+                        self._transaction_rollback_error = None
+                else:
+                    try:
+                        connection.execute(
+                            f"ROLLBACK TO SAVEPOINT {savepoint}"
+                        )
+                    except sqlite3.Error as rollback_error:
+                        self._mark_transaction_rollback_only(
+                            rollback_error
+                        )
+                        exc.add_note(
+                            f"SQLite nested transaction rollback failed: "
+                            f"{rollback_error}"
+                        )
+
+                    try:
+                        connection.execute(
+                            f"RELEASE SAVEPOINT {savepoint}"
+                        )
+                    except sqlite3.Error as release_error:
+                        self._mark_transaction_rollback_only(
+                            release_error
+                        )
+                        exc.add_note(
+                            f"SQLite nested savepoint release failed: "
+                            f"{release_error}"
+                        )
 
                 raise
             else:
                 self._transaction_depth -= 1
 
                 if outermost:
+                    transaction_error = self._transaction_rollback_error
+                    self._transaction_rollback_error = None
+
+                    if transaction_error is not None:
+                        try:
+                            connection.rollback()
+                        except sqlite3.Error as exc:
+                            self._connection_poisoned = True
+                            raise StorageWriteError(
+                                "Transaction was rollback-only and "
+                                f"the outer rollback failed: {exc}"
+                            ) from exc
+
+                        raise StorageWriteError(
+                            "Transaction was rolled back because a "
+                            "nested savepoint operation failed."
+                        ) from transaction_error
+
                     try:
                         connection.commit()
                     except sqlite3.Error as exc:
-                        # A rollback failure must remain visible to the caller.
-                        connection.rollback()
+                        # Preserve the rollback error if rollback also fails.
+                        try:
+                            connection.rollback()
+                        except sqlite3.Error:
+                            self._connection_poisoned = True
+                            raise
+
                         raise StorageWriteError(
                             f"Failed to commit transaction: {exc}"
+                        ) from exc
+                else:
+                    try:
+                        connection.execute(
+                            f"RELEASE SAVEPOINT {savepoint}"
+                        )
+                    except sqlite3.Error as exc:
+                        self._mark_transaction_rollback_only(exc)
+                        raise StorageWriteError(
+                            "Failed to release nested transaction "
+                            f"savepoint: {exc}"
                         ) from exc
 
     def save(
@@ -382,8 +648,8 @@ class SQLiteBackend(StorageBackend):
                     f"Failed to count storage values: {exc}"
                 ) from exc
 
-    @staticmethod
     def _rollback_safely(
+        self,
         connection: sqlite3.Connection,
         original_error: BaseException,
     ) -> None:
@@ -391,9 +657,26 @@ class SQLiteBackend(StorageBackend):
         try:
             connection.rollback()
         except sqlite3.Error as rollback_error:
+            self._connection_poisoned = True
             original_error.add_note(
                 f"SQLite rollback failed: {rollback_error}"
             )
+
+    def _mark_transaction_rollback_only(
+        self,
+        error: sqlite3.Error,
+    ) -> None:
+        """Prevent an outer transaction from committing after savepoint failure."""
+        if self._transaction_rollback_error is None:
+            self._transaction_rollback_error = error
+
+    def _ensure_transaction_usable(self) -> None:
+        """Reject writes while the current transaction is rollback-only."""
+        if self._transaction_rollback_error is not None:
+            raise StorageWriteError(
+                "Transaction is rollback-only because a nested "
+                "savepoint operation failed."
+            ) from self._transaction_rollback_error
 
     def _ensure_connected(self) -> sqlite3.Connection:
         """
@@ -402,6 +685,12 @@ class SQLiteBackend(StorageBackend):
         if self._connection is None:
             raise StorageConnectionError(
                 "SQLite backend is not connected."
+            )
+
+        if self._connection_poisoned:
+            raise StorageConnectionError(
+                "SQLite connection is unusable after a failed rollback. "
+                "Close and reconnect the backend before using it."
             )
 
         return self._connection

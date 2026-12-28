@@ -15,6 +15,11 @@ from enum import StrEnum
 
 DEFAULT_TIMEOUT_SECONDS: int = 300
 DEFAULT_MAX_WORKERS: int = 4
+
+# Structured task boundary limits.
+MAX_TASK_INPUT_BYTES: int = 1024 * 1024
+MAX_TASK_INPUT_DEPTH: int = 64
+MAX_TASK_RESULT_BYTES: int = 1024 * 1024
 DEFAULT_PRIORITY: int = 5
 
 # ---------------------------------------------------------------------------
@@ -39,6 +44,7 @@ class TaskStatus(StrEnum):
     COMPLETED = "completed"
     FAILED = "failed"
     CANCELLED = "cancelled"
+    EXPIRED = "expired"
 
 
 # ---------------------------------------------------------------------------

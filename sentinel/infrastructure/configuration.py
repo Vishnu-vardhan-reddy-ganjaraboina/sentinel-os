@@ -7,6 +7,7 @@ read-only access to application configuration stored in YAML files.
 
 from __future__ import annotations
 
+import re
 from copy import deepcopy
 from pathlib import Path
 from threading import RLock
@@ -15,6 +16,98 @@ from typing import Any
 import yaml
 
 from sentinel.core.exceptions import ConfigurationError
+
+MAX_CONFIG_FILE_BYTES = 1024 * 1024
+MAX_CONFIG_YAML_DEPTH = 64
+MAX_CONFIG_YAML_EVENTS = 100_000
+
+
+def _reject_yaml_cycles(value: Any) -> None:
+    """Reject cyclic YAML container graphs while allowing shared aliases."""
+    active: set[int] = set()
+
+    def visit(node: Any) -> None:
+        if not isinstance(node, (dict, list)):
+            return
+
+        node_id = id(node)
+        if node_id in active:
+            raise ConfigurationError(
+                "YAML configuration must not contain cyclic references."
+            )
+
+        active.add(node_id)
+        try:
+            if isinstance(node, dict):
+                for key, item in node.items():
+                    visit(key)
+                    visit(item)
+            else:
+                for item in node:
+                    visit(item)
+        finally:
+            active.remove(node_id)
+
+    visit(value)
+
+
+def _preflight_yaml(text: str) -> None:
+    """Bound YAML structural complexity before object construction."""
+    depth = 0
+    event_count = 0
+
+    for event in yaml.parse(text, Loader=yaml.SafeLoader):
+        event_count += 1
+        if event_count > MAX_CONFIG_YAML_EVENTS:
+            raise yaml.YAMLError(
+                "Configuration exceeds the maximum YAML event count."
+            )
+
+        if isinstance(
+            event,
+            (yaml.events.MappingStartEvent, yaml.events.SequenceStartEvent),
+        ):
+            depth += 1
+            if depth > MAX_CONFIG_YAML_DEPTH:
+                raise yaml.YAMLError(
+                    "Configuration exceeds the maximum YAML nesting depth."
+                )
+
+        elif isinstance(
+            event,
+            (yaml.events.MappingEndEvent, yaml.events.SequenceEndEvent),
+        ):
+            depth -= 1
+
+
+
+
+class _UniqueKeySafeLoader(yaml.SafeLoader):
+    '''Safe YAML loader that rejects duplicate mapping keys.'''
+
+    def construct_mapping(
+        self,
+        node: yaml.nodes.MappingNode,
+        deep: bool = False,
+    ) -> dict[Any, Any]:
+        self.flatten_mapping(node)
+        mapping = {}
+
+        for key_node, value_node in node.value:
+            key = self.construct_object(key_node, deep=deep)
+
+            try:
+                duplicate = key in mapping
+            except TypeError as exc:
+                raise yaml.YAMLError("Unhashable mapping key") from exc
+
+            if duplicate:
+                raise yaml.YAMLError(f"Duplicate YAML mapping key: {key!r}")
+
+            value = self.construct_object(value_node, deep=deep)
+            mapping[key] = value
+
+        return mapping
 
 
 class Configuration:
@@ -84,12 +177,30 @@ class Configuration:
             )
 
         try:
-            with path.open("r", encoding="utf-8") as file:
-                data = yaml.safe_load(file)
+            if path.stat().st_size > MAX_CONFIG_FILE_BYTES:
+                raise ConfigurationError(
+                    "Configuration file exceeds the maximum size of 1 MiB."
+                )
+
+            with path.open("rb") as file:
+                content = file.read(MAX_CONFIG_FILE_BYTES + 1)
+
+            if len(content) > MAX_CONFIG_FILE_BYTES:
+                raise ConfigurationError(
+                    "Configuration file exceeds the maximum size of 1 MiB."
+                )
+
+            text = content.decode("utf-8")
+            _preflight_yaml(text)
+            data = yaml.load(text, Loader=_UniqueKeySafeLoader)
 
         except yaml.YAMLError as exc:
             raise ConfigurationError(
                 f"Invalid YAML configuration: {path}"
+            ) from exc
+        except UnicodeDecodeError as exc:
+            raise ConfigurationError(
+                f"Configuration file is not valid UTF-8: {path}"
             ) from exc
 
         if data is None:
@@ -102,6 +213,7 @@ class Configuration:
             )
 
         else:
+            _reject_yaml_cycles(data)
             new_config = deepcopy(data)
 
         with self._lock:
@@ -375,6 +487,41 @@ class Configuration:
             if not str(storage_directory).strip():
                 raise ConfigurationError(
                     "storage.directory cannot be empty."
+                )
+
+        with self._lock:
+            sync = deepcopy(self._config.get("sync", {}))
+
+        if not isinstance(sync, dict):
+            raise ConfigurationError("The 'sync' configuration must be a mapping.")
+
+        sync_enabled = sync.get("enabled", False)
+        if not isinstance(sync_enabled, bool):
+            raise ConfigurationError("sync.enabled must be a Boolean.")
+
+        if sync_enabled:
+            device_id = sync.get("device_id")
+            if (
+                not isinstance(device_id, str)
+                or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}", device_id)
+                is None
+            ):
+                raise ConfigurationError(
+                    "sync.device_id must be a valid non-empty device identifier."
+                )
+
+            if storage_backend != "sqlite":
+                raise ConfigurationError(
+                    "sync.enabled requires storage.backend to be explicitly set to "
+"sqlite."
+                )
+
+            if not tls_enabled:
+                raise ConfigurationError("sync.enabled requires Control Plane TLS.")
+
+            if not authentication_enabled:
+                raise ConfigurationError(
+                    "sync.enabled requires Control Plane authentication."
                 )
 
     @staticmethod

@@ -49,6 +49,26 @@ class Kernel:
         """Register a service."""
         with self._lock:
             self._registry.register(service)
+            try:
+                self._lifecycle.bind(service)
+            except BaseException:
+                self._registry.unregister(service.name)
+                raise
+
+    def unregister(self, name: str) -> None:
+        """Unregister a service only after it has stopped and been unbound."""
+        with self._lock:
+            service = self._registry.get(name)
+            if any(
+                name in candidate.dependencies
+                for candidate in self._registry.services()
+                if candidate is not service
+            ):
+                raise RuntimeError(
+                    "A service with registered dependents cannot be removed."
+                )
+            self._lifecycle.unbind(service)
+            self._registry.unregister(name)
 
     def boot(self) -> None:
         """
@@ -87,8 +107,13 @@ class Kernel:
         Shutdown happens in reverse dependency order.
         """
         with self._lock:
-            services = self._resolver.resolve(self._registry)
-            first_error: Exception | None = None
+            try:
+                services = self._resolver.resolve(self._registry)
+            except Exception as exc:
+                services = self._registry.services()
+                first_error: Exception | None = exc
+            else:
+                first_error = None
 
             for service in reversed(services):
                 try:
@@ -99,6 +124,11 @@ class Kernel:
                     if first_error is None:
                         first_error = exc
 
+            try:
+                self._lifecycle.release_stopped()
+            except Exception as exc:
+                if first_error is None:
+                    first_error = exc
             if first_error is not None:
                 raise first_error
 

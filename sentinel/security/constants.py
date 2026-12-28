@@ -30,6 +30,7 @@ class Permission(Enum):
     EXECUTE = "execute"
     DELETE = "delete"
     CONFIGURE = "configure"
+    APPROVE = "approve"
 
 
 class AuthenticationStatus(Enum):

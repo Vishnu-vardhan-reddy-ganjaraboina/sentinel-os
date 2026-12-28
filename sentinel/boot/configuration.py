@@ -75,8 +75,5 @@ class BootConfiguration:
         return self._configuration.as_dict()
 
     def __repr__(self) -> str:
-        return (
-            "BootConfiguration("
-            f"configuration={self._configuration.as_dict()!r}"
-            ")"
-        )
+        """Return a representation that does not disclose configuration values."""
+        return "BootConfiguration(configuration=<redacted>)"

@@ -25,4 +25,9 @@ def test_kernel_command_order_is_stable() -> None:
         KernelCommand.SERVICE_START,
         KernelCommand.SERVICE_STOP,
         KernelCommand.SERVICE_RESTART,
+        KernelCommand.SESSION_CREATE,
+        KernelCommand.SESSION_REVOKE,
+        KernelCommand.APPROVAL_LIST,
+        KernelCommand.APPROVAL_GET,
+        KernelCommand.APPROVAL_DECIDE,
     ]

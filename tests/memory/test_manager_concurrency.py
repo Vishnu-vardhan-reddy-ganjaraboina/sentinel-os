@@ -1,6 +1,7 @@
-﻿from threading import Event, Thread
+from threading import Event, Thread
 
 from sentinel.memory.entry import BaseMemoryEntry
+from sentinel.memory.interfaces import MemoryEntry
 from sentinel.memory.manager import MemoryManager
 
 
@@ -26,7 +27,7 @@ def test_manager_get_can_overlap_remove() -> None:
     manager = MemoryManager()
     manager.store.add(entry)
 
-    result: list[BaseMemoryEntry] = []
+    result: list[MemoryEntry] = []
     errors: list[Exception] = []
 
     def read() -> None:

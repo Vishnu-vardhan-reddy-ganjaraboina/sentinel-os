@@ -140,3 +140,68 @@ def test_resolver_without_discovery_preserves_default_behavior() -> None:
     assert intent.capability_id is None
     assert dict(intent.arguments) == {}
     assert dict(intent.context) == {}
+
+
+def test_supplied_capability_arguments_satisfy_required_fields() -> None:
+    capability = ResolverDiscoveryCapability(
+        "database.query",
+        "Database Query",
+        input_schema={
+            "type": "object",
+            "properties": {"table": {"type": "string"}},
+            "required": ["table"],
+            "additionalProperties": False,
+        },
+    )
+    resolver, _ = make_resolver(capability)
+
+    intent = resolver.resolve(
+        "database query",
+        context={"capability_arguments": {"table": "schools"}},
+    )
+
+    assert intent.capability_id == "database.query"
+    assert dict(intent.arguments) == {"table": "schools"}
+    discovery = intent.context["capability_discovery"]
+    assert discovery["selected"] is True
+    assert discovery["selection_reason"] == "eligible"
+    assert "missing_required_arguments" not in discovery
+
+
+def test_invalid_supplied_capability_arguments_are_not_selected() -> None:
+    capability = ResolverDiscoveryCapability(
+        "database.query",
+        "Database Query",
+        input_schema={
+            "type": "object",
+            "properties": {"table": {"type": "string"}},
+            "required": ["table"],
+            "additionalProperties": False,
+        },
+    )
+    resolver, _ = make_resolver(capability)
+
+    intent = resolver.resolve(
+        "database query",
+        context={"capability_arguments": {"unknown": "value"}},
+    )
+
+    assert intent.capability_id is None
+    assert dict(intent.arguments) == {"unknown": "value"}
+    discovery = intent.context["capability_discovery"]
+    assert discovery["selected"] is False
+    assert discovery["selection_reason"] == "arguments_required_or_schema_invalid"
+
+
+def test_non_dictionary_supplied_capability_arguments_are_rejected() -> None:
+    resolver = DefaultIntentResolver()
+
+    try:
+        resolver.resolve(
+            "database query",
+            context={"capability_arguments": ["not", "a", "mapping"]},
+        )
+    except TypeError as exc:
+        assert "capability_arguments" in str(exc)
+    else:
+        raise AssertionError("Expected invalid capability arguments to be rejected")

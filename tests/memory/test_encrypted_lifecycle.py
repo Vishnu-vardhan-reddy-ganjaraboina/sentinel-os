@@ -57,7 +57,7 @@ def test_schema_migration_retention_and_backup_restore(tmp_path):
     backend = SQLiteBackend(db)
     store = PersistentMemoryStore(backend)
     lifecycle = MemoryLifecycle(store)
-    assert lifecycle.migrate() == 1
+    assert lifecycle.migrate() == 2
     store.add(BaseMemoryEntry("keep", "recent", ttl=None))
     old = BaseMemoryEntry("old", "stale", ttl=None)
     old._created_at = datetime.now(UTC) - timedelta(days=40)
@@ -172,3 +172,12 @@ def test_restore_rejects_corrupt_backup_without_replacing_destination(tmp_path):
         MemoryLifecycle.restore(corrupt, destination)
 
     assert destination.read_bytes() == b"preserve-existing-target"
+
+
+def test_schema_v2_migration_is_idempotent(tmp_path):
+    backend = SQLiteBackend(tmp_path / "memory.db")
+    lifecycle = MemoryLifecycle(PersistentMemoryStore(backend))
+    assert lifecycle.migrate() == 2
+    assert lifecycle.migrate() == 2
+    assert backend.get("sentinel:memory:schema_version") == "2"
+    backend.close()

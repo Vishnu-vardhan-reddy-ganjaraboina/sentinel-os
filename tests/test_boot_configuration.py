@@ -110,11 +110,24 @@ def test_invalid_constructor_configuration() -> None:
 
 
 def test_repr() -> None:
+    marker = "SENTINEL_REPR_TEST_SECRET_92841"
     boot = BootConfiguration(
-        Configuration.from_dict({"feature": {"enabled": True}})
+        Configuration.from_dict(
+            {
+                "feature": {"enabled": True},
+                "service": {
+                    "api_key": marker,
+                    "password": marker,
+                    "token": marker,
+                },
+            }
+        )
     )
 
     representation = repr(boot)
 
     assert "BootConfiguration" in representation
-    assert "feature" in representation
+    assert "<redacted>" in representation
+    assert "feature" not in representation
+    assert "enabled" not in representation
+    assert marker not in representation

@@ -7,7 +7,9 @@ from sentinel.capabilities.constants import CapabilityCategory
 from sentinel.capabilities.exceptions import (
     CapabilityDisabledError,
 )
+from sentinel.capabilities.manager import CapabilityManager
 from sentinel.capabilities.metadata import CapabilityMetadata
+from tests.security_fixtures import capability_rule, identity, policy_for
 
 
 class DummyCapability(BaseCapability):
@@ -26,6 +28,14 @@ class DummyCapability(BaseCapability):
         return kwargs
 
 
+def authorized_manager(capability: BaseCapability) -> CapabilityManager:
+    manager = CapabilityManager(
+        action_policy=policy_for(capability_rule(capability.id))
+    )
+    manager.register(capability)
+    return manager
+
+
 def test_properties():
     capability = DummyCapability()
 
@@ -37,7 +47,8 @@ def test_properties():
 def test_execute():
     capability = DummyCapability()
 
-    result = capability.execute(value=10)
+    manager = authorized_manager(capability)
+    result = manager.execute("dummy.echo", identity=identity, value=10)
 
     assert result["value"] == 10
 
@@ -49,7 +60,15 @@ def test_disable():
 
     assert capability.enabled is False
 
+    manager = authorized_manager(capability)
     with pytest.raises(CapabilityDisabledError):
+        manager.execute("dummy.echo", identity=identity)
+
+
+def test_direct_capability_execution_requires_manager_policy():
+    capability = DummyCapability()
+
+    with pytest.raises(PermissionError, match="authorized manager"):
         capability.execute()
 
 
@@ -72,8 +91,9 @@ def test_disabled_error_is_not_transformed() -> None:
 
     capability.disable()
 
+    manager = authorized_manager(capability)
     with pytest.raises(CapabilityDisabledError):
-        capability.execute()
+        manager.execute("dummy.echo", identity=identity)
 
 def test_disable_rejects_new_execution_but_allows_admitted_run() -> None:
     entered_run = Event()
@@ -87,12 +107,15 @@ def test_disable_rejects_new_execution_but_allows_admitted_run() -> None:
             return kwargs
 
     capability = BlockingCapability()
+    manager = authorized_manager(capability)
     result_holder = {}
     error_holder = {}
 
     def execute_in_thread() -> None:
         try:
-            result_holder["result"] = capability.execute(value=10)
+            result_holder["result"] = manager.execute(
+                "dummy.echo", identity=identity, value=10
+            )
         except Exception as exc:
             error_holder["error"] = exc
 
@@ -105,7 +128,7 @@ def test_disable_rejects_new_execution_but_allows_admitted_run() -> None:
         capability.disable()
 
         with pytest.raises(CapabilityDisabledError):
-            capability.execute(value=20)
+            manager.execute("dummy.echo", identity=identity, value=20)
 
         release_run.set()
         worker.join(timeout=5)
@@ -179,10 +202,11 @@ def test_concurrent_execution_and_disable() -> None:
     from concurrent.futures import ThreadPoolExecutor
 
     capability = DummyCapability()
+    manager = authorized_manager(capability)
 
     def execute() -> None:
         try:
-            capability.execute(value=1)
+            manager.execute("dummy.echo", identity=identity, value=1)
         except CapabilityDisabledError:
             pass
 

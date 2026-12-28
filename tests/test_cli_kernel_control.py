@@ -237,3 +237,18 @@ def test_kernel_control_passes_tls_and_credentials(
     assert context.check_hostname is True
     assert captured["credentials"].username == "test-admin"
     assert captured["credentials"].secret == "test-secret-value"
+
+
+def test_kernel_control_requires_tls_credentials_when_secure_is_required(
+    tmp_path,
+) -> None:
+    registry = ControlPlaneEndpointRegistry(
+        tmp_path / "kernel-control.json"
+    )
+    registry.publish(
+        ControlPlaneEndpoint(version=1, host="127.0.0.1", port=53142)
+    )
+    adapter = CLIKernelControl(endpoint_registry=registry, environ={})
+
+    with pytest.raises(RuntimeError, match="Secure Control Plane access is required"):
+        adapter.execute(KernelCommand.SYSTEM_STATUS, require_secure=True)

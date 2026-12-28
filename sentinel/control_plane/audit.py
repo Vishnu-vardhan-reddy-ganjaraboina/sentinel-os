@@ -7,6 +7,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from pathlib import Path
 from threading import RLock
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
@@ -28,10 +29,7 @@ def _freeze_value(value: Any) -> Any:
 
 def _freeze_mapping(value: Mapping[str, Any]) -> Mapping[str, Any]:
     """Return a read-only mapping with recursively frozen values."""
-    return MappingProxyType({
-        key: _freeze_value(item)
-        for key, item in value.items()
-    })
+    return MappingProxyType({key: _freeze_value(item) for key, item in value.items()})
 
 
 @dataclass(frozen=True, slots=True)
@@ -47,9 +45,7 @@ class ControlAuditEvent:
     caller_type: str
     command: str
     success: bool
-    timestamp: datetime = field(
-        default_factory=lambda: datetime.now(UTC)
-    )
+    timestamp: datetime = field(default_factory=lambda: datetime.now(UTC))
     data: Mapping[str, Any] = field(default_factory=dict)
     error: str | None = None
 
@@ -79,19 +75,13 @@ class ControlAuditEvent:
             raise TypeError("error must be a string or None.")
 
         if self.success and self.error is not None:
-            raise ValueError(
-                "Successful audit events cannot contain an error."
-            )
+            raise ValueError("Successful audit events cannot contain an error.")
 
         if not self.success and not self.error:
-            raise ValueError(
-                "Failed audit events must contain an error."
-            )
+            raise ValueError("Failed audit events must contain an error.")
 
         if self.timestamp.tzinfo is None:
-            raise ValueError(
-                "timestamp must be timezone-aware."
-            )
+            raise ValueError("timestamp must be timezone-aware.")
 
         if not isinstance(self.data, Mapping):
             raise TypeError("data must be a mapping.")
@@ -112,6 +102,7 @@ class ControlAuditRecorder:
         Record an audit event.
         """
         raise NotImplementedError
+
 
 class InMemoryControlAuditRecorder(ControlAuditRecorder):
     """
@@ -142,9 +133,7 @@ class InMemoryControlAuditRecorder(ControlAuditRecorder):
         Record an audit event.
         """
         if not isinstance(event, ControlAuditEvent):
-            raise TypeError(
-                "event must be a ControlAuditEvent."
-            )
+            raise TypeError("event must be a ControlAuditEvent.")
 
         with self._lock:
             self._events.append(event)
@@ -155,6 +144,43 @@ class InMemoryControlAuditRecorder(ControlAuditRecorder):
         """
         with self._lock:
             self._events.clear()
+
+
+class SQLiteControlAuditRecorder(ControlAuditRecorder):
+    """Persist Control Plane audit events using short-lived SQLite stores.
+
+    Each write owns and closes its SQLite connection. This keeps database
+    handles out of the System lifecycle while retaining the existing durable
+    store schema and transaction behavior.
+    """
+
+    def __init__(self, database: str | Path) -> None:
+        if not isinstance(database, (str, Path)) or not str(database).strip():
+            raise ValueError("database must be a non-empty path.")
+        self._database = Path(database).expanduser().resolve()
+        self._lock = RLock()
+
+    @property
+    def database(self) -> Path:
+        """Return the resolved SQLite database path."""
+        return self._database
+
+    def record(self, event: ControlAuditEvent) -> None:
+        """Persist one audit event and release its database connection."""
+        if not isinstance(event, ControlAuditEvent):
+            raise TypeError("event must be a ControlAuditEvent.")
+
+        from sentinel.control_plane.sqlite_audit_store import (
+            SQLiteControlAuditStore,
+        )
+
+        with self._lock:
+            store = SQLiteControlAuditStore(self._database)
+            try:
+                store.append(event)
+            finally:
+                store.close()
+
 
 class PersistentControlAuditRecorder(ControlAuditRecorder):
     """
@@ -179,8 +205,6 @@ class PersistentControlAuditRecorder(ControlAuditRecorder):
         Persist an audit event.
         """
         if not isinstance(event, ControlAuditEvent):
-            raise TypeError(
-                "event must be a ControlAuditEvent."
-            )
+            raise TypeError("event must be a ControlAuditEvent.")
 
         self._store.append(event)

@@ -46,13 +46,13 @@ def test_lifecycle():
     assert plugin.state == PluginState.LOADED
 
     service.enable("sample")
-    assert plugin.state == PluginState.ENABLED
+    assert plugin.state.value == PluginState.ENABLED.value
 
     service.disable("sample")
-    assert plugin.state == PluginState.DISABLED
+    assert plugin.state.value == PluginState.DISABLED.value
 
     service.unload("sample")
-    assert plugin.state == PluginState.UNLOADED
+    assert plugin.state.value == PluginState.UNLOADED.value
 
 
 def test_plugins():

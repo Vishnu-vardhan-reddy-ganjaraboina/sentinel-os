@@ -54,7 +54,7 @@ def test_get():
 
     registry.register(capability)
 
-    assert registry.get(capability.id) is capability
+    assert registry.get(capability.id).capability_id == capability.id
 
 
 def test_unregister():
@@ -133,7 +133,7 @@ def test_list_returns_snapshot() -> None:
     registry.register(DummyCapability("second"))
 
     assert len(snapshot) == 1
-    assert snapshot[0] is first
+    assert snapshot[0].capability_id == first.id
 
 
 def test_list_by_category_returns_snapshot() -> None:
@@ -149,7 +149,7 @@ def test_list_by_category_returns_snapshot() -> None:
     registry.register(DummyCapability("second"))
 
     assert len(snapshot) == 1
-    assert snapshot[0] is first
+    assert snapshot[0].capability_id == first.id
 
 
 def test_iteration_uses_snapshot() -> None:
@@ -162,7 +162,7 @@ def test_iteration_uses_snapshot() -> None:
 
     registry.register(DummyCapability("second"))
 
-    assert list(iterator) == [first]
+    assert [item.capability_id for item in iterator] == [first.id]
 
 
 def test_iteration_survives_clear() -> None:
@@ -178,7 +178,7 @@ def test_iteration_survives_clear() -> None:
 
     registry.clear()
 
-    assert list(iterator) == [first, second]
+    assert {item.capability_id for item in iterator} == {first.id, second.id}
 
 
 def test_contains() -> None:

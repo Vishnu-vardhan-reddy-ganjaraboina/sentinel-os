@@ -24,9 +24,10 @@ def test_production_bootstrap_registers_admin_with_limited_permissions():
     assert identity.has_role(Role.ADMIN)
     assert service.authorize(identity, Permission.READ)
     assert service.authorize(identity, Permission.EXECUTE)
+    assert service.authorize(identity, Permission.APPROVE)
+    assert service.authorize(identity, Permission.CONFIGURE)
     assert not service.authorize(identity, Permission.WRITE)
     assert not service.authorize(identity, Permission.DELETE)
-    assert not service.authorize(identity, Permission.CONFIGURE)
 
 
 @pytest.mark.parametrize(

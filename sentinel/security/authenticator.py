@@ -8,7 +8,7 @@ import hashlib
 import hmac
 import os
 from dataclasses import dataclass
-from threading import RLock
+from threading import BoundedSemaphore, RLock
 
 from sentinel.security.credentials import SecurityCredentials
 from sentinel.security.interfaces import Authenticator, Credentials
@@ -17,6 +17,7 @@ _PBKDF2_ITERATIONS = 600_000
 _SALT_SIZE = 16
 _DIGEST_SIZE = 32
 _DUMMY_SALT = b"sentinel-auth-dummy"
+_MAX_CONCURRENT_AUTHENTICATIONS = 8
 
 
 @dataclass(frozen=True, slots=True)
@@ -42,6 +43,9 @@ class SecurityAuthenticator(Authenticator):
     def __init__(self) -> None:
         self._credentials: dict[str, _CredentialRecord] = {}
         self._lock = RLock()
+        self._authentication_slots = BoundedSemaphore(
+            _MAX_CONCURRENT_AUTHENTICATIONS
+        )
 
     @staticmethod
     def _derive(
@@ -166,23 +170,29 @@ class SecurityAuthenticator(Authenticator):
         self,
         credentials: Credentials,
     ) -> tuple[bool, _CredentialRecord | None]:
-        """Authenticate credentials and return the verified record snapshot."""
-        with self._lock:
-            stored = self._credentials.get(credentials.username)
-
-        if stored is None:
-            self._derive(
-                credentials.secret,
-                _DUMMY_SALT,
-            )
+        """Authenticate credentials within the bounded derivation capacity."""
+        if not self._authentication_slots.acquire(blocking=False):
             return False, None
 
-        candidate = self._derive(
-            credentials.secret,
-            stored.salt,
-        )
+        try:
+            with self._lock:
+                stored = self._credentials.get(credentials.username)
 
-        return hmac.compare_digest(stored.digest, candidate), stored
+            if stored is None:
+                self._derive(
+                    credentials.secret,
+                    _DUMMY_SALT,
+                )
+                return False, None
+
+            candidate = self._derive(
+                credentials.secret,
+                stored.salt,
+            )
+
+            return hmac.compare_digest(stored.digest, candidate), stored
+        finally:
+            self._authentication_slots.release()
 
     def exists(
         self,

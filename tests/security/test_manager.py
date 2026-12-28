@@ -1173,3 +1173,32 @@ def test_manager_does_not_expose_mutable_security_components():
 
     assert not hasattr(manager, "authenticator")
     assert not hasattr(manager, "authorizer")
+
+
+
+def test_is_registered_identity_requires_exact_registered_object():
+    manager = SecurityManager()
+    registered = SecurityIdentity("owner-1", "Owner", {Role.USER})
+    manager.register_identity(
+        registered,
+        SecurityCredentials("owner", "password123"),
+    )
+
+    forged_same_id = SecurityIdentity("owner-1", "Forged", {Role.USER})
+
+    assert manager.is_registered_identity(registered) is True
+    assert manager.is_registered_identity(forged_same_id) is False
+    assert manager.is_registered_identity(None) is False
+
+
+def test_is_registered_identity_becomes_false_after_unregister():
+    manager = SecurityManager()
+    identity = SecurityIdentity("owner-1", "Owner", {Role.USER})
+    manager.register_identity(
+        identity,
+        SecurityCredentials("owner", "password123"),
+    )
+
+    assert manager.is_registered_identity(identity) is True
+    manager.unregister_identity(identity.id, "owner")
+    assert manager.is_registered_identity(identity) is False

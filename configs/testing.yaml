@@ -1,0 +1,12 @@
+# Lightweight, non-production profile for local tests and examples.
+runtime:
+  environment: test
+
+logging:
+  level: WARNING
+
+storage:
+  backend: memory
+
+knowledge:
+  backend: memory

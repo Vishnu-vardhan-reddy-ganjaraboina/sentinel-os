@@ -135,4 +135,4 @@ def test_archive_then_delete() -> None:
 
     entry.delete()
 
-    assert entry.status == MemoryStatus.DELETED
+    assert entry.status.value == MemoryStatus.DELETED.value

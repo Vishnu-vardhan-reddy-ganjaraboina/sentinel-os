@@ -15,6 +15,8 @@ from sentinel.plugins.interfaces import (
     Plugin,
     PluginLoader,
 )
+from sentinel.security.action_policy import ActionApproval, ActionOrigin
+from sentinel.security.identity import SecurityIdentity
 
 
 class SentinelPluginLoader(PluginLoader):
@@ -33,7 +35,14 @@ class SentinelPluginLoader(PluginLoader):
                 "plugin must implement Plugin"
             )
 
-    def load(self, plugin: Plugin) -> None:
+    def load(
+        self,
+        plugin: Plugin,
+        *,
+        identity: SecurityIdentity | None = None,
+        approval: ActionApproval | None = None,
+        origin: ActionOrigin = ActionOrigin.USER,
+    ) -> None:
         self._validate_plugin(plugin)
 
         if plugin.state != PluginState.REGISTERED:
@@ -43,7 +52,10 @@ class SentinelPluginLoader(PluginLoader):
             )
 
         try:
-            plugin.load()
+            if identity is None and approval is None and origin is ActionOrigin.USER:
+                plugin.load()
+            else:
+                plugin.load(identity=identity, approval=approval, origin=origin)
         except PluginLoadError:
             raise
         except Exception as exc:
@@ -51,7 +63,14 @@ class SentinelPluginLoader(PluginLoader):
                 f"Failed to load plugin '{plugin.name}'."
             ) from exc
 
-    def enable(self, plugin: Plugin) -> None:
+    def enable(
+        self,
+        plugin: Plugin,
+        *,
+        identity: SecurityIdentity | None = None,
+        approval: ActionApproval | None = None,
+        origin: ActionOrigin = ActionOrigin.USER,
+    ) -> None:
         self._validate_plugin(plugin)
 
         if plugin.state != PluginState.LOADED:
@@ -61,7 +80,10 @@ class SentinelPluginLoader(PluginLoader):
             )
 
         try:
-            plugin.enable()
+            if identity is None and approval is None and origin is ActionOrigin.USER:
+                plugin.enable()
+            else:
+                plugin.enable(identity=identity, approval=approval, origin=origin)
         except PluginEnableError:
             raise
         except Exception as exc:
@@ -69,7 +91,14 @@ class SentinelPluginLoader(PluginLoader):
                 f"Failed to enable plugin '{plugin.name}'."
             ) from exc
 
-    def disable(self, plugin: Plugin) -> None:
+    def disable(
+        self,
+        plugin: Plugin,
+        *,
+        identity: SecurityIdentity | None = None,
+        approval: ActionApproval | None = None,
+        origin: ActionOrigin = ActionOrigin.USER,
+    ) -> None:
         self._validate_plugin(plugin)
 
         if plugin.state != PluginState.ENABLED:
@@ -79,7 +108,10 @@ class SentinelPluginLoader(PluginLoader):
             )
 
         try:
-            plugin.disable()
+            if identity is None and approval is None and origin is ActionOrigin.USER:
+                plugin.disable()
+            else:
+                plugin.disable(identity=identity, approval=approval, origin=origin)
         except PluginDisableError:
             raise
         except Exception as exc:
@@ -87,7 +119,14 @@ class SentinelPluginLoader(PluginLoader):
                 f"Failed to disable plugin '{plugin.name}'."
             ) from exc
 
-    def unload(self, plugin: Plugin) -> None:
+    def unload(
+        self,
+        plugin: Plugin,
+        *,
+        identity: SecurityIdentity | None = None,
+        approval: ActionApproval | None = None,
+        origin: ActionOrigin = ActionOrigin.USER,
+    ) -> None:
         self._validate_plugin(plugin)
 
         if plugin.state not in (
@@ -100,7 +139,10 @@ class SentinelPluginLoader(PluginLoader):
             )
 
         try:
-            plugin.unload()
+            if identity is None and approval is None and origin is ActionOrigin.USER:
+                plugin.unload()
+            else:
+                plugin.unload(identity=identity, approval=approval, origin=origin)
         except PluginUnloadError:
             raise
         except Exception as exc:

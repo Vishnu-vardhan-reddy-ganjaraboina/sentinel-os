@@ -39,10 +39,12 @@ def create_credentials(
 
 def create_context(
     caller_id: str = "user-1",
+    identity: SecurityIdentity | None = None,
 ) -> ControlContext:
     return ControlContext(
         caller_id=caller_id,
         caller_type="api",
+        authenticated_identity=identity,
     )
 
 
@@ -88,7 +90,7 @@ def test_identity_with_read_permission_is_allowed() -> None:
 
     authorizer = SecurityControlAuthorizer(security)
 
-    context = create_context()
+    context = create_context(identity=identity)
 
     assert authorizer.is_allowed(
         context,
@@ -108,7 +110,7 @@ def test_identity_without_read_permission_is_denied() -> None:
 
     authorizer = SecurityControlAuthorizer(security)
 
-    context = create_context()
+    context = create_context(identity=identity)
 
     assert authorizer.is_allowed(
         context,
@@ -133,7 +135,7 @@ def test_control_permission_uses_execute_permission() -> None:
 
     authorizer = SecurityControlAuthorizer(security)
 
-    context = create_context()
+    context = create_context(identity=identity)
 
     assert authorizer.is_allowed(
         context,
@@ -158,7 +160,7 @@ def test_control_permission_is_denied_without_execute_permission() -> None:
 
     authorizer = SecurityControlAuthorizer(security)
 
-    context = create_context()
+    context = create_context(identity=identity)
 
     assert authorizer.is_allowed(
         context,
@@ -202,6 +204,7 @@ def test_caller_id_resolves_security_identity() -> None:
 
     context = create_context(
         caller_id="caller-123",
+        identity=identity,
     )
 
     assert authorizer.is_allowed(
@@ -227,7 +230,7 @@ def test_require_succeeds_for_authorized_identity() -> None:
 
     authorizer = SecurityControlAuthorizer(security)
 
-    context = create_context()
+    context = create_context(identity=identity)
 
     authorizer.require(
         context,
@@ -247,7 +250,7 @@ def test_require_raises_for_unauthorized_identity() -> None:
 
     authorizer = SecurityControlAuthorizer(security)
 
-    context = create_context()
+    context = create_context(identity=identity)
 
     with pytest.raises(
         PermissionError,
@@ -271,7 +274,7 @@ def test_security_service_is_the_authorization_source() -> None:
 
     authorizer = SecurityControlAuthorizer(security)
 
-    context = create_context()
+    context = create_context(identity=identity)
 
 
 

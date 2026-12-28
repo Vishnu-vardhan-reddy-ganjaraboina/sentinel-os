@@ -4,8 +4,48 @@ import time
 import pytest
 
 from sentinel.execution.constants import TaskStatus
-from sentinel.execution.executor import DefaultExecutor
+from sentinel.execution.executor import (
+    DefaultExecutor as _DefaultExecutor,
+)
+from sentinel.execution.executor import (
+    TaskExecutionError,
+)
 from sentinel.execution.task import Task
+from sentinel.execution.task_invocation import TaskOperation, TaskResultPolicy
+from tests.security_fixtures import identity, policy_for, task_rule
+
+
+class DefaultExecutor(_DefaultExecutor):
+    """Test adapter supplies explicit operation registrations and policy rules."""
+
+    def __init__(self, max_workers=4, additional_operations=()):
+        operations = (
+            TaskOperation(
+                "executor.add", add, result_policy=TaskResultPolicy.OWNER_JSON
+            ),
+            TaskOperation("executor.sleeper", sleeper),
+            TaskOperation("executor.fail", fail),
+            *additional_operations,
+        )
+        super().__init__(
+            max_workers=max_workers,
+            action_policy=policy_for(
+                *(task_rule(operation.operation_id) for operation in operations)
+            ),
+            task_operations=operations,
+        )
+
+    def execute(self, task, **kwargs):
+        return super().execute(task, identity=identity, **kwargs)
+
+    def submit(self, callback, *args, **kwargs):
+        return super().submit(callback, *args, identity=identity, **kwargs)
+
+    def cancel(self, task_id, **kwargs):
+        return super().cancel(task_id, identity=identity, **kwargs)
+
+    def get_context(self, task_id, **kwargs):
+        return super().get_context(task_id, identity=identity, **kwargs)
 
 
 def add(a: int, b: int) -> int:
@@ -55,8 +95,11 @@ def test_failed_task() -> None:
 
     task = Task(callback=fail)
 
-    with pytest.raises(ValueError):
+    with pytest.raises(TaskExecutionError) as raised:
         executor.execute(task)
+    assert raised.value.exception_type == "ValueError"
+    assert raised.value.__context__ is None
+    assert "boom" not in str(raised.value)
 
     context = executor.get_context(task.task_id)
 
@@ -74,13 +117,22 @@ def test_cancel_unknown_task() -> None:
     executor.shutdown()
 
 def test_submit() -> None:
-    executor = DefaultExecutor()
     completed = threading.Event()
 
     def add_and_signal(a: int, b: int) -> int:
         result = add(a, b)
         completed.set()
         return result
+
+    executor = DefaultExecutor(
+        additional_operations=(
+            TaskOperation(
+                "executor.add_and_signal",
+                add_and_signal,
+                result_policy=TaskResultPolicy.OWNER_JSON,
+            ),
+        )
+    )
 
     try:
         task_id = executor.submit(add_and_signal, 4, 6)
@@ -117,6 +169,7 @@ def test_executor_stats() -> None:
     assert stats["completed"] == 1
     assert stats["failed"] == 0
     assert stats["cancelled"] == 0
+    assert stats["expired"] == 0
     assert stats["running"] == 0
 
     executor.shutdown()
@@ -146,14 +199,17 @@ def test_execute_after_shutdown_is_rejected() -> None:
 
 
 def test_cancel_running_task_returns_false() -> None:
-    executor = DefaultExecutor(max_workers=1)
-
     started = threading.Event()
     release = threading.Event()
 
     def blocking_task() -> None:
         started.set()
         release.wait(timeout=5)
+
+    executor = DefaultExecutor(
+        max_workers=1,
+        additional_operations=(TaskOperation("executor.blocking", blocking_task),),
+    )
 
     task_id = executor.submit(blocking_task)
 
@@ -167,18 +223,28 @@ def test_cancel_running_task_returns_false() -> None:
 
 
 def test_multiple_tasks_can_execute_concurrently() -> None:
-    executor = DefaultExecutor(max_workers=2)
-
     started_a = threading.Event()
     started_b = threading.Event()
     release = threading.Event()
 
-    def worker(started: threading.Event) -> None:
-        started.set()
+    def worker_a() -> None:
+        started_a.set()
         release.wait(timeout=5)
 
-    executor.submit(worker, started_a)
-    executor.submit(worker, started_b)
+    def worker_b() -> None:
+        started_b.set()
+        release.wait(timeout=5)
+
+    executor = DefaultExecutor(
+        max_workers=2,
+        additional_operations=(
+            TaskOperation("executor.worker_a", worker_a),
+            TaskOperation("executor.worker_b", worker_b),
+        ),
+    )
+
+    executor.submit(worker_a)
+    executor.submit(worker_b)
 
     assert started_a.wait(timeout=1)
     assert started_b.wait(timeout=1)
@@ -257,14 +323,17 @@ def test_get_context_is_safe_during_concurrent_submissions() -> None:
 
 
 def test_cancel_only_marks_context_when_future_cancels() -> None:
-    executor = DefaultExecutor(max_workers=1)
-
     started = threading.Event()
     release = threading.Event()
 
     def blocking_task() -> None:
         started.set()
         release.wait(timeout=5)
+
+    executor = DefaultExecutor(
+        max_workers=1,
+        additional_operations=(TaskOperation("executor.blocking", blocking_task),),
+    )
 
     try:
         first_task = executor.submit(blocking_task)
@@ -287,4 +356,22 @@ def test_cancel_only_marks_context_when_future_cancels() -> None:
 
     finally:
         release.set()
+        executor.shutdown()
+
+
+def test_direct_executor_without_policy_rejects_callback() -> None:
+    executed = False
+
+    def callback() -> None:
+        nonlocal executed
+        executed = True
+
+    executor = _DefaultExecutor(
+        task_operations=(TaskOperation("executor.callback", callback),)
+    )
+    try:
+        with pytest.raises(PermissionError, match="action policy"):
+            executor.execute(Task(callback=callback), identity=identity)
+        assert executed is False
+    finally:
         executor.shutdown()

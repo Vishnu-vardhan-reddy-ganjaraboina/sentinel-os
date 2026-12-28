@@ -22,9 +22,7 @@ def _to_json_compatible(value: object) -> object:
         result: dict[str, object] = {}
         for key, item in value.items():
             if not isinstance(key, str):
-                raise TypeError(
-                    "Audit data mapping keys must be strings."
-                )
+                raise TypeError("Audit data mapping keys must be strings.")
             result[key] = _to_json_compatible(item)
         return result
     if isinstance(value, (list, tuple)):
@@ -63,23 +61,26 @@ class SQLiteControlAuditStore(ControlAuditStore):
                 self._database,
                 check_same_thread=False,
             )
-
-            connection.execute(
-                """
-                CREATE TABLE IF NOT EXISTS control_audit_events (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    timestamp TEXT NOT NULL,
-                    caller_id TEXT NOT NULL,
-                    caller_type TEXT NOT NULL,
-                    command TEXT NOT NULL,
-                    success INTEGER NOT NULL,
-                    data TEXT NOT NULL,
-                    error TEXT
+            try:
+                connection.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS control_audit_events (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        timestamp TEXT NOT NULL,
+                        caller_id TEXT NOT NULL,
+                        caller_type TEXT NOT NULL,
+                        command TEXT NOT NULL,
+                        success INTEGER NOT NULL,
+                        data TEXT NOT NULL,
+                        error TEXT
+                    )
+                    """
                 )
-                """
-            )
+                connection.commit()
+            except BaseException:
+                connection.close()
+                raise
 
-            connection.commit()
             self._connection = connection
 
     def disconnect(self) -> None:
@@ -104,9 +105,7 @@ class SQLiteControlAuditStore(ControlAuditStore):
         Persist one audit event.
         """
         if not isinstance(event, ControlAuditEvent):
-            raise TypeError(
-                "event must be a ControlAuditEvent."
-            )
+            raise TypeError("event must be a ControlAuditEvent.")
 
         with self._lock:
             connection = self._ensure_connected()
@@ -167,19 +166,14 @@ class SQLiteControlAuditStore(ControlAuditStore):
 
             rows = cursor.fetchall()
 
-        return tuple(
-            self._event_from_row(row)
-            for row in rows
-        )
+        return tuple(self._event_from_row(row) for row in rows)
 
     def _ensure_connected(self) -> sqlite3.Connection:
         """
         Return the active database connection.
         """
         if self._connection is None:
-            raise RuntimeError(
-                "SQLite audit store is not connected."
-            )
+            raise RuntimeError("SQLite audit store is not connected.")
 
         return self._connection
 
@@ -218,9 +212,7 @@ class SQLiteControlAuditStore(ControlAuditStore):
         Return persisted audit events matching the supplied query.
         """
         if not isinstance(query, ControlAuditQuery):
-            raise TypeError(
-                "query must be a ControlAuditQuery."
-            )
+            raise TypeError("query must be a ControlAuditQuery.")
 
         sql = """
             SELECT
@@ -242,8 +234,8 @@ class SQLiteControlAuditStore(ControlAuditStore):
             parameters.append(query.caller_id)
 
         if query.caller_type is not None:
-           conditions.append("caller_type = ?")
-           parameters.append(query.caller_type)
+            conditions.append("caller_type = ?")
+            parameters.append(query.caller_type)
 
         if query.command is not None:
             conditions.append("command = ?")
@@ -280,7 +272,4 @@ class SQLiteControlAuditStore(ControlAuditStore):
 
             rows = cursor.fetchall()
 
-        return tuple(
-            self._event_from_row(row)
-            for row in rows
-        )
+        return tuple(self._event_from_row(row) for row in rows)

@@ -2,12 +2,43 @@
 
 from __future__ import annotations
 
+import os
 import sqlite3
+import tempfile
+import time
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from threading import Lock
 
 from sentinel.memory.persistent_store import PersistentMemoryStore
+
+_RESTORE_PUBLICATION_LOCKS_GUARD = Lock()
+_RESTORE_PUBLICATION_LOCKS: dict[Path, Lock] = {}
+
+def _restore_publication_lock(target: Path) -> Lock:
+    with _RESTORE_PUBLICATION_LOCKS_GUARD:
+        lock = _RESTORE_PUBLICATION_LOCKS.get(target)
+        if lock is None:
+            lock = Lock()
+            _RESTORE_PUBLICATION_LOCKS[target] = lock
+        return lock
+
+
+def _replace_restore_target(temporary: Path, target: Path) -> None:
+    """Publish a restore, retrying transient Windows file-lock errors."""
+    max_attempts = 8
+    for attempt in range(max_attempts):
+        try:
+            temporary.replace(target)
+            return
+        except OSError as exc:
+            winerror = getattr(exc, "winerror", None)
+            transient_windows_error = os.name == "nt" and winerror in {5, 32, 33}
+            if not transient_windows_error or attempt == max_attempts - 1:
+                raise
+            time.sleep(min(0.01 * (2**attempt), 0.2))
+
 
 
 @dataclass(frozen=True, slots=True)
@@ -29,7 +60,7 @@ class MemoryLifecycle:
     """Explicit maintenance operations; no implicit background scheduler."""
 
     _SCHEMA_KEY = "sentinel:memory:schema_version"
-    CURRENT_SCHEMA_VERSION = 1
+    CURRENT_SCHEMA_VERSION = 2
 
     def __init__(self, store: PersistentMemoryStore) -> None:
         self.store = store
@@ -38,7 +69,7 @@ class MemoryLifecycle:
         backend = self.store.backend
         with backend.atomic():
             if not backend.exists(self._SCHEMA_KEY):
-                backend.set(self._SCHEMA_KEY, str(self.CURRENT_SCHEMA_VERSION))
+                backend.set(self._SCHEMA_KEY, "1")
             raw_version = backend.get(self._SCHEMA_KEY)
             try:
                 version = int(raw_version)
@@ -48,7 +79,26 @@ class MemoryLifecycle:
                 ) from exc
             if version > self.CURRENT_SCHEMA_VERSION or version < 1:
                 raise RuntimeError(f"Unsupported memory schema version: {version!r}")
-            backend.set(self._SCHEMA_KEY, str(self.CURRENT_SCHEMA_VERSION))
+
+        # Version 2 adds explicit ownership metadata. BaseMemoryEntry.from_dict
+        # maps ownerless records to SYSTEM/LEGACY. Rewriting through the store
+        # preserves the configured storage adapter (including encryption).
+        # Each upsert is idempotent, so an interrupted migration can be retried.
+        if version < 2:
+            list_all = getattr(self.store, "list_all", None)
+            entries = list_all() if callable(list_all) else self.store.list()
+            upsert = getattr(self.store, "upsert", None)
+            if not callable(upsert):
+                raise RuntimeError(
+                    "Memory schema migration requires a store with upsert()."
+                )
+            for entry in entries:
+                upsert(entry)
+
+            # Publish the new version only after every record was rewritten.
+            # A failure leaves version 1 so the idempotent migration can retry.
+            with backend.atomic():
+                backend.set(self._SCHEMA_KEY, "2")
         return self.CURRENT_SCHEMA_VERSION
 
     def apply_retention(
@@ -60,7 +110,8 @@ class MemoryLifecycle:
         if current.tzinfo is None:
             raise ValueError("now must be timezone-aware")
         removed = 0
-        for entry in self.store.list():
+        list_all = getattr(self.store, "list_all", self.store.list)
+        for entry in list_all():
             age = current - entry.created_at
             status_age = current - entry.status_changed_at
             status = str(getattr(entry.status, "value", entry.status)).lower()
@@ -72,7 +123,7 @@ class MemoryLifecycle:
             if status == "deleted" and policy.purge_deleted_after is not None:
                 purge = purge or status_age >= policy.purge_deleted_after
             if purge:
-                self.store.remove(entry.id)
+                self.store.remove(entry.id, owner_id=entry.owner_id)
                 removed += 1
         return removed
 
@@ -82,7 +133,7 @@ class MemoryLifecycle:
         if source == target:
             raise ValueError("backup destination must differ from source")
         target.parent.mkdir(parents=True, exist_ok=True)
-        src = sqlite3.connect(f"file:{source.as_posix()}?mode=ro", uri=True)
+        src = sqlite3.connect(f"{source.as_uri()}?mode=ro", uri=True)
         dst = sqlite3.connect(target)
         try:
             src.backup(dst)
@@ -98,7 +149,8 @@ class MemoryLifecycle:
         source, target = Path(backup).resolve(), Path(destination).resolve()
         if not source.is_file() or source == target:
             raise ValueError("backup must exist and differ from restore destination")
-        check = sqlite3.connect(f"file:{source.as_posix()}?mode=ro", uri=True)
+
+        check = sqlite3.connect(f"{source.as_uri()}?mode=ro", uri=True)
         try:
             valid = check.execute("PRAGMA integrity_check").fetchone() == ("ok",)
             tables = {
@@ -113,21 +165,55 @@ class MemoryLifecycle:
                 )
         finally:
             check.close()
+
         target.parent.mkdir(parents=True, exist_ok=True)
-        temporary = target.with_suffix(target.suffix + ".restore-tmp")
-        if temporary.exists():
-            temporary.unlink()
-        src, dst = (
-            sqlite3.connect(f"file:{source.as_posix()}?mode=ro", uri=True),
-            sqlite3.connect(temporary),
+
+        # Each restore owns a unique temporary file on the destination filesystem.
+        descriptor, temporary_name = tempfile.mkstemp(
+            prefix=f".{target.name}.",
+            suffix=".restore-tmp",
+            dir=target.parent,
         )
+        os.close(descriptor)
+        temporary = Path(temporary_name)
+
         try:
-            src.backup(dst)
+            src = sqlite3.connect(f"{source.as_uri()}?mode=ro", uri=True)
+            try:
+                dst = sqlite3.connect(temporary)
+                try:
+                    src.backup(dst)
+                finally:
+                    dst.close()
+            finally:
+                src.close()
+
+            # Validate the copied database before publishing it.
+            verify = sqlite3.connect(
+                f"{temporary.resolve().as_uri()}?mode=ro", uri=True
+            )
+            try:
+                valid = verify.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+                tables = {
+                    row[0]
+                    for row in verify.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table'"
+                    )
+                }
+                if not valid or "storage" not in tables:
+                    raise RuntimeError(
+                        "Restored copy is not a valid Sentinel SQLite storage database"
+                    )
+            finally:
+                verify.close()
+
+            # Serialize publication to the same destination within this process.
+            publication_lock = _restore_publication_lock(target)
+            with publication_lock:
+                _replace_restore_target(temporary, target)
+            return target
         finally:
-            dst.close()
-            src.close()
-        temporary.replace(target)
-        return target
+            temporary.unlink(missing_ok=True)
 
     @staticmethod
     def compact_sqlite(database: str | Path) -> None:

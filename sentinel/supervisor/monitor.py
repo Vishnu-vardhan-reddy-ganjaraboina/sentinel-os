@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from threading import Event, RLock, Thread
+from threading import Event, RLock, Thread, current_thread
 
 from sentinel.process import ProcessHost
+from sentinel.process.state import ProcessState
 
 
 class SupervisorMonitor:
@@ -118,7 +119,9 @@ class SupervisorMonitor:
             thread = self._thread
             self._stop_event.set()
 
-        if thread is not None:
+        # A callback may request shutdown from the monitor thread itself.
+        # Joining the current thread would raise RuntimeError.
+        if thread is not None and thread is not current_thread():
             thread.join(timeout)
 
         with self._lock:
@@ -129,7 +132,20 @@ class SupervisorMonitor:
 
     def _run(self) -> None:
         while not self._stop_event.wait(self._interval):
-            if self._process.running:
+            process_state = self._process.state
+
+            # Do not attempt recovery while ProcessHost is transitioning.
+            if process_state in {
+                ProcessState.RUNNING,
+                ProcessState.STARTING,
+                ProcessState.STOPPING,
+            }:
+                continue
+
+            if process_state not in {
+                ProcessState.STOPPED,
+                ProcessState.FAILED,
+            }:
                 continue
 
             with self._lock:
@@ -144,5 +160,12 @@ class SupervisorMonitor:
                 except BaseException as exc:
                     with self._lock:
                         self._callback_error = exc
+
+            if self._stop_event.is_set():
+                return
+
+            # Continue monitoring when recovery restarted the process.
+            if self._process.running:
+                continue
 
             return

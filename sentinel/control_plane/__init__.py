@@ -33,6 +33,7 @@ __all__ = [
     "ControlAuditStore",
     "InMemoryControlAuditRecorder",
     "PersistentControlAuditRecorder",
+    "SQLiteControlAuditRecorder",
     "SQLiteControlAuditStore",
     "ControlAuditQuery",
     "ControlPlane",
@@ -44,9 +45,9 @@ from sentinel.control_plane.audit import (
     ControlAuditRecorder,
     InMemoryControlAuditRecorder,
     PersistentControlAuditRecorder,
+    SQLiteControlAuditRecorder,
 )
 from sentinel.control_plane.audit_store import ControlAuditStore
 from sentinel.control_plane.sqlite_audit_store import (
     SQLiteControlAuditStore,
 )
-

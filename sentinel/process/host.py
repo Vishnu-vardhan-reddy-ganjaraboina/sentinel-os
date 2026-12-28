@@ -28,8 +28,8 @@ class ProcessHost:
 
     ProcessHost owns process lifetime.
     BootManager owns Sentinel OS lifecycle.
-    ControlServer owns the local control endpoint.
-    ControlEndpointRegistry publishes endpoint metadata.
+    ControlServer owns the optional local process-control endpoint.
+    ControlEndpointRegistry publishes endpoint metadata when enabled.
 
     Lifecycle:
 
@@ -47,6 +47,7 @@ class ProcessHost:
         control_host: str = "127.0.0.1",
         control_port: int = 0,
         endpoint_registry: ControlEndpointRegistry | None = None,
+        enable_control_server: bool = True,
     ) -> None:
         if not isinstance(
             boot_manager,
@@ -75,7 +76,13 @@ class ProcessHost:
                 "ControlEndpointRegistry instance."
             )
 
+        if type(enable_control_server) is not bool:
+            raise TypeError(
+                "enable_control_server must be a Boolean."
+            )
+
         self._boot_manager = boot_manager
+        self._control_server_enabled = enable_control_server
 
         self._control_server = ControlServer(
             self,
@@ -101,8 +108,13 @@ class ProcessHost:
 
     @property
     def control_server(self) -> ControlServer:
-        """Return the managed ControlServer."""
+        """Return the managed ControlServer, whether enabled or not."""
         return self._control_server
+
+    @property
+    def control_server_enabled(self) -> bool:
+        """Return whether the unauthenticated process endpoint is enabled."""
+        return self._control_server_enabled
 
     @property
     def endpoint_registry(self) -> ControlEndpointRegistry:
@@ -129,7 +141,7 @@ class ProcessHost:
 
     def start(self) -> BootResult:
         """
-        Start Sentinel, its control endpoint, and endpoint publication.
+        Start Sentinel and, when enabled, its process-control endpoint.
         """
         with self._lock:
             if self._state == ProcessState.RUNNING:
@@ -154,32 +166,35 @@ class ProcessHost:
             self._stop_event.clear()
 
         try:
-            # Remove an endpoint left behind by a process that is no
-            # longer listening.
-            self._endpoint_registry.clear_if_stale()
+            if self._control_server_enabled:
+                # Remove an endpoint left behind by a process that is no
+                # longer listening.
+                self._endpoint_registry.clear_if_stale()
 
-            if self._endpoint_registry.exists():
-                raise ProcessStartupError(
-                    "Another Sentinel control endpoint is already active."
-                )
+                if self._endpoint_registry.exists():
+                    raise ProcessStartupError(
+                        "Another Sentinel control endpoint is already active."
+                    )
 
             result = self._boot_manager.start()
 
             try:
-                self._control_server.start()
+                if self._control_server_enabled:
+                    self._control_server.start()
 
-                endpoint = ControlEndpoint(
-                    host=self._control_server.host,
-                    port=self._control_server.port,
-                )
+                    endpoint = ControlEndpoint(
+                        host=self._control_server.host,
+                        port=self._control_server.port,
+                    )
 
-                self._endpoint_registry.save(endpoint)
+                    self._endpoint_registry.save(endpoint)
 
             except Exception:
-                try:
-                    self._control_server.stop()
-                except Exception:
-                    pass
+                if self._control_server_enabled:
+                    try:
+                        self._control_server.stop()
+                    except Exception:
+                        pass
 
                 try:
                     self._boot_manager.stop()
@@ -210,7 +225,7 @@ class ProcessHost:
 
     def stop(self) -> BootResult:
         """
-        Stop the control endpoint, endpoint publication, and Sentinel OS.
+        Stop the optional process-control endpoint and Sentinel OS.
         """
         with self._lock:
             if self._state != ProcessState.RUNNING:
@@ -227,7 +242,7 @@ class ProcessHost:
         except Exception as exc:
             control_error = exc
 
-        if control_error is None:
+        if self._control_server_enabled and control_error is None:
             try:
                 self._endpoint_registry.remove()
             except Exception as exc:
@@ -307,7 +322,19 @@ class ProcessHost:
 
         boot_health = self._boot_manager.health()
         control_running = self._control_server.running
-        endpoint_exists = self._endpoint_registry.exists()
+        endpoint_exists = (
+            self._endpoint_registry.exists()
+            if self._control_server_enabled
+            else False
+        )
+        control_healthy = (
+            (not self._control_server_enabled and not control_running)
+            or (
+                self._control_server_enabled
+                and control_running
+                and endpoint_exists
+            )
+        )
 
         return {
             "state": state.value,
@@ -315,16 +342,17 @@ class ProcessHost:
             "healthy": (
                 state == ProcessState.RUNNING
                 and boot_health.get("healthy") is True
-                and control_running
-                and endpoint_exists
+                and control_healthy
             ),
             "boot": boot_health,
             "control": {
+                "enabled": self._control_server_enabled,
                 "running": control_running,
                 "host": self._control_server.host,
                 "port": self._control_server.port,
             },
             "endpoint": {
+                "enabled": self._control_server_enabled,
                 "registered": endpoint_exists,
                 "path": str(self._endpoint_registry.path),
             },
@@ -353,6 +381,7 @@ class ProcessHost:
             "ProcessHost("
             f"state={self.state.value!r}, "
             f"running={self.running}, "
+            f"control_enabled={self._control_server_enabled}, "
             f"control={self._control_server.running}"
             ")"
         )

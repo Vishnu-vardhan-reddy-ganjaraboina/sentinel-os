@@ -22,6 +22,8 @@ from sentinel.control_plane.result import ControlResult
 from sentinel.control_plane.target import KernelControlTarget
 from sentinel.control_plane.validator import ControlRequestValidator
 from sentinel.kernel.exceptions import ServiceNotFoundError
+from sentinel.security.approval import ApprovalRequest, SQLiteApprovalService
+from sentinel.security.service import SecurityService
 
 _SENSITIVE_AUDIT_KEYS = {
     "password",
@@ -54,9 +56,11 @@ def _safe_audit_error(
     if error == "Permission denied: 'control' permission required.":
         return error
 
-    if error == "Service value must be a string.":
+    if error == "Control Plane is in read-only mode; command is disabled.":
         return error
 
+    if error == "Service value must be a string.":
+        return error
 
     return f"Command '{command.value}' failed."
 
@@ -72,21 +76,14 @@ def _sanitize_audit_value(value: Any) -> Any:
                 "_" + char.lower()
                 if char.isupper()
                 and index > 0
-                and (
-                    raw_key[index - 1].islower()
-                    or raw_key[index - 1].isdigit()
-                )
+                and (raw_key[index - 1].islower() or raw_key[index - 1].isdigit())
                 else char.lower()
                 for index, char in enumerate(raw_key)
             )
             key_parts = normalized_key.split("_")
 
-            sensitive = (
-                normalized_key in _SENSITIVE_AUDIT_KEYS
-                or any(
-                    part in _SENSITIVE_AUDIT_KEYS
-                    for part in key_parts
-                )
+            sensitive = normalized_key in _SENSITIVE_AUDIT_KEYS or any(
+                part in _SENSITIVE_AUDIT_KEYS for part in key_parts
             )
 
             if sensitive:
@@ -100,6 +97,30 @@ def _sanitize_audit_value(value: Any) -> Any:
         return [_sanitize_audit_value(item) for item in value]
 
     return value
+
+
+def _approval_payload(request: ApprovalRequest) -> dict[str, Any]:
+    """Serialize only non-secret approval metadata for the control client."""
+    return {
+        "approval_id": request.approval_id,
+        "principal_id": request.principal_id,
+        "action_type": request.action_type.value,
+        "operation": request.operation,
+        "resource": request.resource,
+        "arguments": dict(request.display_arguments),
+        "origin": request.origin.value,
+        "action_fingerprint": request.action_fingerprint,
+        "rule_fingerprint": request.rule_fingerprint,
+        "risk": request.risk.value,
+        "status": request.status.value,
+        "created_at": request.created_at.isoformat(),
+        "expires_at": request.expires_at.isoformat(),
+        "approver_id": request.approver_id,
+        "decided_at": (
+            None if request.decided_at is None else request.decided_at.isoformat()
+        ),
+    }
+
 
 class KernelController:
     """
@@ -123,6 +144,9 @@ class KernelController:
         "_context",
         "_audit_recorder",
         "_use_caller_policy",
+        "_security_service",
+        "_approval_service",
+        "_read_only",
     )
 
     def __init__(
@@ -132,12 +156,20 @@ class KernelController:
         context: ControlContext,
         audit_recorder: ControlAuditRecorder | None = None,
         use_caller_policy: bool = True,
+        security_service: SecurityService | None = None,
+        approval_service: SQLiteApprovalService | None = None,
+        read_only: bool = False,
     ) -> None:
+        if not isinstance(read_only, bool):
+            raise TypeError("read_only must be a Boolean.")
         self._target = target
         self._authorizer = authorizer
         self._context = context
         self._audit_recorder = audit_recorder
         self._use_caller_policy = use_caller_policy
+        self._security_service = security_service
+        self._approval_service = approval_service
+        self._read_only = read_only
 
     @property
     def target(self) -> KernelControlTarget:
@@ -223,6 +255,61 @@ class KernelController:
             )
         return self._audit_result(request, result)
 
+    def execute_unauthenticated_read_only_request(
+        self,
+        request: ControlRequest,
+    ) -> ControlResult:
+        """Execute only explicitly permitted anonymous read-only commands."""
+        readonly_context = ControlContext(
+            caller_id="unauthenticated-read-only",
+            caller_type=ControlCallerType.API,
+            metadata=request.context.metadata,
+            request_id=request.context.request_id,
+        )
+        readonly_request = ControlRequest(
+            command=request.command,
+            context=readonly_context,
+            data=request.data,
+        )
+
+        if not ControlPolicy.is_unauthenticated_read_only(
+            readonly_request.command
+        ):
+            result = ControlResult(
+                success=False,
+                command=readonly_request.command.value,
+                error="Authentication is required for this operation.",
+            )
+            return self._audit_result(readonly_request, result)
+
+        try:
+            ControlRequestValidator.validate(
+                readonly_request.command,
+                readonly_request.data,
+            )
+            return self._execute_and_audit(readonly_request)
+
+        except PermissionError as exc:
+            result = ControlResult(
+                success=False,
+                command=readonly_request.command.value,
+                error=str(exc),
+            )
+        except (TypeError, ValueError) as exc:
+            result = ControlResult(
+                success=False,
+                command=readonly_request.command.value,
+                error=str(exc),
+            )
+        except Exception as exc:
+            result = ControlResult(
+                success=False,
+                command=readonly_request.command.value,
+                error=str(exc),
+            )
+
+        return self._audit_result(readonly_request, result)
+
     def _authorize(
         self,
         request: ControlRequest,
@@ -234,6 +321,13 @@ class KernelController:
         ControlPolicy. The appropriate authorizer is then resolved
         for the request.
         """
+        if self._read_only and not ControlPolicy.is_read_only_command(
+            request.command
+        ):
+            raise PermissionError(
+                "Control Plane is in read-only mode; command is disabled."
+            )
+
         permission = ControlPolicy.required_permission(
             request.command,
         )
@@ -287,6 +381,7 @@ class KernelController:
             result = self._dispatch(
                 request.command,
                 request.data,
+                request.context,
             )
 
         except PermissionError as exc:
@@ -332,6 +427,7 @@ class KernelController:
         self,
         command: KernelCommand,
         data: Mapping[str, Any],
+        context: ControlContext,
     ) -> ControlResult:
         """
         Dispatch a validated and authorized command.
@@ -357,9 +453,108 @@ class KernelController:
         if command is KernelCommand.SERVICE_RESTART:
             return self._service_restart(data)
 
-        raise ValueError(
-            f"Unsupported control command: '{command.value}'."
-        )
+        if command is KernelCommand.SESSION_CREATE:
+            if self._security_service is None:
+                raise PermissionError("Session management is unavailable.")
+            identity = context.authenticated_identity
+            if identity is None:
+                raise PermissionError("An authenticated identity is required.")
+            ttl_seconds = data.get("ttl_seconds", 3600)
+            if isinstance(ttl_seconds, bool) or not isinstance(
+                ttl_seconds,
+                (int, float),
+            ):
+                raise ValueError("ttl_seconds must be a number.")
+            session = self._security_service.create_session_for_identity(
+                identity,
+                ttl_seconds=ttl_seconds,
+                correlation_id=context.request_id,
+            )
+            return ControlResult(
+                success=True,
+                command=command.value,
+                data={
+                    "session_id": session.session_id,
+                    "session_token": session.token,
+                    "expires_at": session.expires_at.isoformat(),
+                },
+            )
+
+        if command is KernelCommand.SESSION_REVOKE:
+            if self._security_service is None:
+                raise PermissionError("Session management is unavailable.")
+            identity = context.authenticated_identity
+            if identity is None or context.session_id is None:
+                raise PermissionError(
+                    "Only the authenticated session can revoke itself."
+                )
+            if not self._security_service.revoke_session_for_identity(
+                identity,
+                context.session_id,
+                correlation_id=context.request_id,
+            ):
+                raise PermissionError("Session is no longer active.")
+            return ControlResult(
+                success=True,
+                command=command.value,
+                data={"revoked": True},
+            )
+
+        if command is KernelCommand.APPROVAL_LIST:
+            if self._approval_service is None:
+                raise PermissionError("Approval service is unavailable.")
+            identity = context.authenticated_identity
+            if identity is None:
+                raise PermissionError("An authenticated approver is required.")
+            requests = self._approval_service.pending_requests(identity)
+            return ControlResult(
+                success=True,
+                command=command.value,
+                data={"requests": [_approval_payload(item) for item in requests]},
+            )
+
+        if command is KernelCommand.APPROVAL_GET:
+            if self._approval_service is None:
+                raise PermissionError("Approval service is unavailable.")
+            identity = context.authenticated_identity
+            approval_id = data.get("approval_id")
+            if identity is None or not isinstance(approval_id, str):
+                raise PermissionError(
+                    "An authenticated identity and request ID are required."
+                )
+            request = self._approval_service.get_request(approval_id, identity)
+            if request is None:
+                raise PermissionError("Approval request is unavailable.")
+            return ControlResult(
+                success=True,
+                command=command.value,
+                data=_approval_payload(request),
+            )
+
+        if command is KernelCommand.APPROVAL_DECIDE:
+            if self._approval_service is None:
+                raise PermissionError("Approval service is unavailable.")
+            identity = context.authenticated_identity
+            approval_id = data.get("approval_id")
+            approved = data.get("approved")
+            if identity is None or not isinstance(approval_id, str):
+                raise PermissionError(
+                    "An authenticated approver and request ID are required."
+                )
+            if not isinstance(approved, bool):
+                raise ValueError("approved must be a Boolean.")
+            request = self._approval_service.decide(
+                approval_id,
+                identity,
+                approved=approved,
+            )
+            return ControlResult(
+                success=True,
+                command=command.value,
+                data=_approval_payload(request),
+            )
+
+        raise ValueError(f"Unsupported control command: '{command.value}'.")
 
     def _system_status(self) -> ControlResult:
         """
@@ -496,9 +691,7 @@ class KernelController:
         service = data["service"]
 
         if not isinstance(service, str):
-            raise TypeError(
-                "Service value must be a string."
-            )
+            raise TypeError("Service value must be a string.")
 
         return service
 
@@ -538,6 +731,7 @@ class KernelController:
             error=_safe_audit_error(request.command, result.error),
             audit_error=result.audit_error,
         )
+
     def _record_audit(
         self,
         request: ControlRequest,

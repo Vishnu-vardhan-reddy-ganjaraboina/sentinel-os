@@ -8,12 +8,18 @@ bounded in-memory sinks so it cannot corrupt the protocol.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import importlib
+import importlib.abc
+import importlib.util
 import io
 import json
 import os
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
+from importlib.machinery import ModuleSpec, PathFinder
+from pathlib import Path
+from types import ModuleType
 from typing import Any, cast
 
 
@@ -46,13 +52,101 @@ class _BoundedSink(io.TextIOBase):
         return value
 
 
-def _resolve_callable(reference: str) -> Callable[..., Any]:
+class _PinnedSourceLoader(importlib.abc.Loader):
+    def __init__(self, origin: str, expected_sha256: str) -> None:
+        self._origin = origin
+        self._expected = expected_sha256
+
+    def create_module(self, spec: ModuleSpec) -> ModuleType | None:
+        return None
+
+    def exec_module(self, module: ModuleType) -> None:
+        path = Path(self._origin)
+        if path.is_symlink() or not path.is_file():
+            raise ImportError("Pinned plugin dependency is not a regular file.")
+        source = path.read_bytes()
+        if hashlib.sha256(source).hexdigest() != self._expected:
+            raise ImportError("Plugin dependency does not match trusted content.")
+        exec(compile(source, str(path), "exec"), module.__dict__)
+
+
+class _PinnedDependencyFinder(importlib.abc.MetaPathFinder):
+    def __init__(self, expected: dict[str, str]) -> None:
+        self._expected = expected
+
+    def find_spec(
+        self,
+        fullname: str,
+        path: Sequence[str] | None = None,
+        target: ModuleType | None = None,
+    ) -> ModuleSpec | None:
+        expected = self._expected.get(fullname)
+        if expected is None:
+            return None
+        search_path = path or [str(Path(item or ".").resolve()) for item in sys.path]
+        spec = PathFinder.find_spec(fullname, search_path)
+        if (
+            spec is None
+            or spec.origin is None
+            or not spec.origin.endswith(".py")
+            or Path(spec.origin).is_symlink()
+        ):
+            raise ImportError("Pinned plugin dependency source was not found.")
+        loader = _PinnedSourceLoader(spec.origin, expected)
+        return importlib.util.spec_from_file_location(
+            fullname,
+            spec.origin,
+            loader=loader,
+            submodule_search_locations=spec.submodule_search_locations,
+        )
+
+
+def _resolve_callable(
+    reference: str,
+    *,
+    expected_sha256: str | None = None,
+) -> Callable[..., Any]:
     module_name, separator, qualified_name = reference.partition(":")
     if not separator or not module_name or not qualified_name:
         raise ValueError("Callable reference must use 'module:qualified_name'.")
     if "<locals>" in qualified_name:
         raise ValueError("Local functions cannot be isolated worker entry points.")
-    value: Any = importlib.import_module(module_name)
+    if expected_sha256 is None:
+        value: Any = importlib.import_module(module_name)
+    else:
+        search_path = [str(Path(item or ".").resolve()) for item in sys.path]
+        parts = module_name.split(".")
+        parent_specs = []
+        spec = None
+        for index, _part in enumerate(parts):
+            fullname = ".".join(parts[: index + 1])
+            spec = PathFinder.find_spec(fullname, search_path)
+            if spec is None:
+                raise ValueError("Verified plugin source was not found.")
+            if index < len(parts) - 1:
+                locations = spec.submodule_search_locations
+                if locations is None:
+                    raise ValueError("Verified plugin parent is not a package.")
+                parent_specs.append(spec)
+                search_path = list(locations)
+        if spec is None or spec.origin is None or not spec.origin.endswith(".py"):
+            raise ValueError("Verified plugin entry point must be Python source.")
+        source_path = os.path.realpath(spec.origin)
+        if os.path.islink(spec.origin) or not os.path.isfile(source_path):
+            raise ValueError("Verified plugin source is not a regular file.")
+        with open(source_path, "rb") as source_file:
+            source = source_file.read()
+        if hashlib.sha256(source).hexdigest() != expected_sha256:
+            raise ValueError("Plugin source no longer matches trusted content.")
+        # Construct parent package objects without executing their __init__.py.
+        # Only the digest-verified entry source is executed at this boundary.
+        for parent_spec in parent_specs:
+            parent = importlib.util.module_from_spec(parent_spec)
+            sys.modules[parent_spec.name] = parent
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[module_name] = module
+        exec(compile(source, source_path, "exec"), module.__dict__)
+        value = module
     for part in qualified_name.split("."):
         value = getattr(value, part)
     if not callable(value):
@@ -100,6 +194,8 @@ def main() -> int:
         kwargs = request.get("kwargs", {})
         output_limit = request.get("max_output_chars", 16384)
         result_limit = request.get("max_result_bytes", 1_048_576)
+        expected_sha256 = request.get("expected_source_sha256")
+        dependency_hashes = request.get("dependency_hashes", {})
         if not isinstance(reference, str):
             raise TypeError("callable must be a string.")
         if not isinstance(args, list) or not isinstance(kwargs, dict):
@@ -112,6 +208,20 @@ def main() -> int:
             raise TypeError("max_result_bytes must be an integer.")
         if result_limit <= 0:
             raise ValueError("max_result_bytes must be positive.")
+        if expected_sha256 is not None and (
+            not isinstance(expected_sha256, str)
+            or len(expected_sha256) != 64
+            or any(char not in "0123456789abcdef" for char in expected_sha256)
+        ):
+            raise ValueError("expected_source_sha256 must be lowercase SHA-256.")
+        if not isinstance(dependency_hashes, dict) or any(
+            not isinstance(module, str)
+            or not isinstance(digest, str)
+            or len(digest) != 64
+            or any(char not in "0123456789abcdef" for char in digest)
+            for module, digest in dependency_hashes.items()
+        ):
+            raise ValueError("dependency_hashes must map modules to SHA-256 values.")
 
         stdout_sink = _BoundedSink(output_limit)
         stderr_sink = _BoundedSink(output_limit)
@@ -119,7 +229,23 @@ def main() -> int:
             contextlib.redirect_stdout(stdout_sink),
             contextlib.redirect_stderr(stderr_sink),
         ):
-            target = _resolve_callable(reference)
+            if dependency_hashes:
+                sys.meta_path.insert(0, _PinnedDependencyFinder(dependency_hashes))
+                # A module imported by worker bootstrap must not bypass the
+                # pin-aware finder through sys.modules cache hits.
+                pinned_roots = tuple(dependency_hashes)
+                for loaded_name in tuple(sys.modules):
+                    if any(
+                        loaded_name == pinned
+                        or loaded_name.startswith(pinned + ".")
+                        or pinned.startswith(loaded_name + ".")
+                        for pinned in pinned_roots
+                    ):
+                        sys.modules.pop(loaded_name, None)
+            target = _resolve_callable(
+                reference,
+                expected_sha256=expected_sha256,
+            )
             result = target(*args, **kwargs)
         response = {
             "ok": True,

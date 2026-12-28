@@ -1,4 +1,6 @@
+import stat
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -329,3 +331,123 @@ def test_len_returns_number_of_stored_values(
     assert len(backend) == 1
 
     backend.disconnect()
+
+
+def test_new_database_file_is_precreated_with_stable_identity(tmp_path: Path) -> None:
+    database = tmp_path / "new-database.sqlite3"
+    backend = SQLiteBackend(database)
+    try:
+        assert database.is_file()
+        assert backend.maintenance_identity().startswith(str(database.resolve()))
+    finally:
+        backend.close()
+
+
+def test_connect_closes_connection_when_database_identity_changes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sqlite3
+
+    real_connect = sqlite3.connect
+    opened_connections: list[sqlite3.Connection] = []
+
+    def tracked_connect(*args, **kwargs):
+        connection = real_connect(*args, **kwargs)
+        opened_connections.append(connection)
+        return connection
+
+    monkeypatch.setattr(
+        "sentinel.storage.backends.sqlite.sqlite3.connect",
+        tracked_connect,
+    )
+    monkeypatch.setattr(
+        SQLiteBackend,
+        "_precreate_database_file",
+        lambda self: (1, 1),
+    )
+    monkeypatch.setattr(
+        SQLiteBackend,
+        "_filesystem_identity",
+        lambda self: (1, 2),
+    )
+
+    with pytest.raises(
+        StorageConnectionError,
+        match="path changed while connecting",
+    ):
+        SQLiteBackend(tmp_path / "identity-change.sqlite3")
+
+    assert len(opened_connections) == 1
+
+    with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+        opened_connections[0].execute("SELECT 1")
+
+
+
+def test_validated_path_identity_rejects_symlink_mode(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    backend = SQLiteBackend.__new__(SQLiteBackend)
+    backend._database = tmp_path / "linked.sqlite3"
+
+    fake_stat = SimpleNamespace(
+        st_mode=stat.S_IFLNK | 0o777,
+        st_dev=1,
+        st_ino=2,
+        st_file_attributes=0,
+    )
+    monkeypatch.setattr(Path, "lstat", lambda self: fake_stat)
+
+    with pytest.raises(StorageConnectionError, match="symlink or reparse point"):
+        backend._validated_path_identity()
+
+
+def test_validated_path_identity_rejects_windows_reparse_point(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    backend = SQLiteBackend.__new__(SQLiteBackend)
+    backend._database = tmp_path / "reparse.sqlite3"
+
+    fake_stat = SimpleNamespace(
+        st_mode=stat.S_IFREG | 0o600,
+        st_dev=1,
+        st_ino=2,
+        st_file_attributes=0x0400,
+    )
+    monkeypatch.setattr(Path, "lstat", lambda self: fake_stat)
+
+    with pytest.raises(StorageConnectionError, match="symlink or reparse point"):
+        backend._validated_path_identity()
+
+
+def test_precreate_rejects_path_descriptor_identity_mismatch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    backend = SQLiteBackend.__new__(SQLiteBackend)
+    backend._database = tmp_path / "identity-mismatch.sqlite3"
+
+    monkeypatch.setattr(
+        backend,
+        "_validated_path_identity",
+        lambda: (999, 999),
+    )
+
+    with pytest.raises(StorageConnectionError, match="path changed while opening"):
+        backend._precreate_database_file()
+
+
+def test_database_path_preserves_final_component_before_validation(
+    tmp_path: Path,
+) -> None:
+    requested = tmp_path / "final-component.sqlite3"
+
+    backend = SQLiteBackend(requested)
+    try:
+        assert backend._database.name == requested.name
+        assert backend._database.parent == requested.parent.resolve()
+    finally:
+        backend.disconnect()

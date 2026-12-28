@@ -38,6 +38,7 @@ class ControlPlaneTransportClient:
         timeout: float = 5.0,
         ssl_context: ssl.SSLContext | None = None,
         credentials: SecurityCredentials | None = None,
+        session_token: str | None = None,
     ) -> None:
         if not isinstance(host, str) or not host.strip():
             raise ValueError("host must not be empty.")
@@ -73,7 +74,16 @@ class ControlPlaneTransportClient:
                 "credentials must be SecurityCredentials or None."
             )
 
-        if credentials is not None and ssl_context is None:
+        if credentials is not None and session_token is not None:
+            raise ValueError("provide credentials or a session token, not both.")
+        if session_token is not None and (
+            not isinstance(session_token, str) or not session_token
+        ):
+            raise ValueError("session_token must be a non-empty string.")
+
+        if (
+            credentials is not None or session_token is not None
+        ) and ssl_context is None:
             raise ValueError(
                 "TLS must be configured before sending credentials."
             )
@@ -93,6 +103,7 @@ class ControlPlaneTransportClient:
         self._timeout = float(timeout)
         self._ssl_context = ssl_context
         self._credentials = credentials
+        self._session_token = session_token
 
     @property
     def host(self) -> str:
@@ -117,6 +128,7 @@ class ControlPlaneTransportClient:
             message = ControlPlaneProtocol.encode_request(
                 request,
                 credentials=self._credentials,
+                session_token=self._session_token,
             )
 
             with socket.create_connection(

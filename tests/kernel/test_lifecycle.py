@@ -226,3 +226,19 @@ def test_concurrent_start_only_starts_once():
         isinstance(error, ServiceAlreadyRunningError)
         for error in errors
     )
+
+
+def test_state_queries_do_not_rebind_released_service():
+    manager = LifecycleManager(EventBus())
+    service = Dummy()
+
+    manager.start(service)
+    manager.stop(service)
+    manager.release_stopped()
+
+    assert service._lifecycle_owner is None
+    assert manager.state(service) is ServiceState.STOPPED
+    assert service._lifecycle_owner is None
+
+    assert not manager.is_running(service)
+    assert service._lifecycle_owner is None

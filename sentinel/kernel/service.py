@@ -28,7 +28,7 @@ from typing import Any
 class Service(ABC):
     """Abstract base class for all Sentinel services."""
 
-    __slots__ = ("_name", "_dependencies")
+    __slots__ = ("_name", "_dependencies", "_lifecycle_owner")
 
     def __init__(
         self,
@@ -56,6 +56,7 @@ class Service(ABC):
 
         self._name = name
         self._dependencies = tuple(dependencies)
+        self._lifecycle_owner: object | None = None
 
     @property
     def name(self) -> str:
@@ -96,6 +97,28 @@ class Service(ABC):
         return {
             "healthy": True,
         }
+
+    def _bind_lifecycle_authority(self, authority: object) -> None:
+        """Receive the owning kernel's lifecycle capability during registration."""
+        if authority is None:
+            raise TypeError("Lifecycle authority cannot be None.")
+        if self._lifecycle_owner is not None and self._lifecycle_owner is not authority:
+            raise PermissionError("Service belongs to another lifecycle owner.")
+        self._lifecycle_owner = authority
+
+    def _unbind_lifecycle_authority(self, authority: object) -> None:
+        """Release an exact lifecycle binding after the service has stopped."""
+        if authority is not self._lifecycle_owner:
+            raise PermissionError("Service lifecycle owner mismatch.")
+        self._lifecycle_owner = None
+
+    def _initialize_from_lifecycle(self, authority: object) -> None:
+        """Kernel-controlled initialization hook for services with gated lifecycle."""
+        self.initialize()
+
+    def _shutdown_from_lifecycle(self, authority: object) -> None:
+        """Kernel-controlled shutdown hook for services with gated lifecycle."""
+        self.shutdown()
 
     def __repr__(self) -> str:
         """Return a developer-friendly representation."""

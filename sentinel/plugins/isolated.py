@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
+from contextlib import AbstractContextManager
 
 from sentinel.execution.isolated_worker import IsolatedWorker
 from sentinel.plugins.constants import PluginState, PluginType
+from sentinel.plugins.dispatch import PluginDispatchIssuer, PluginHookPermit
 from sentinel.plugins.plugin import SentinelPlugin
 from sentinel.security.action_policy import (
     ActionApproval,
@@ -31,11 +33,18 @@ class IsolatedPlugin(SentinelPlugin):
         *,
         worker: IsolatedWorker,
         hooks: Mapping[str, str],
+        dispatch_issuer: PluginDispatchIssuer,
+        hook_hashes: Mapping[str, str] | None = None,
+        dependency_hashes: Mapping[str, str] | None = None,
         identity: SecurityIdentity,
         action_policy: ActionPolicy,
         plugin_type: PluginType = PluginType.USER,
         version: str = "1.0.0",
         timeout: float = 30.0,
+        publisher_id: str | None = None,
+        key_id: str | None = None,
+        manifest_digest: str | None = None,
+        dispatch_guard: Callable[[], AbstractContextManager[object]] | None = None,
     ) -> None:
         if not isinstance(worker, IsolatedWorker):
             raise TypeError("worker must be an IsolatedWorker.")
@@ -43,10 +52,14 @@ class IsolatedPlugin(SentinelPlugin):
             raise TypeError("identity must be a SecurityIdentity.")
         if not isinstance(action_policy, ActionPolicy):
             raise TypeError("action_policy must be an ActionPolicy.")
+        if not isinstance(dispatch_issuer, PluginDispatchIssuer):
+            raise TypeError("dispatch_issuer must be a PluginDispatchIssuer.")
         if worker.action_policy is not action_policy:
             raise ValueError("Plugin and worker must use the same ActionPolicy.")
         if timeout <= 0:
             raise ValueError("timeout must be greater than zero.")
+        if dispatch_guard is not None and not callable(dispatch_guard):
+            raise TypeError("dispatch_guard must be callable or None.")
         if not set(hooks).issubset(self._HOOKS):
             raise ValueError("hooks may only define load/enable/disable/unload.")
         if any(
@@ -58,8 +71,22 @@ class IsolatedPlugin(SentinelPlugin):
         self._worker = worker
         self._identity = identity
         self._action_policy = action_policy
+        self._dispatch_issuer = dispatch_issuer
         self._hooks = dict(hooks)
+        self._hook_hashes = {} if hook_hashes is None else dict(hook_hashes)
+        self._dependency_hashes = (
+            {} if dependency_hashes is None else dict(dependency_hashes)
+        )
         self._timeout = timeout
+        self.publisher_id = publisher_id
+        self.key_id = key_id
+        self.manifest_digest = manifest_digest
+        self._dispatch_guard = dispatch_guard
+        self.trust_classification = (
+            "publisher_authenticated"
+            if publisher_id is not None
+            else "host_approved_hash"
+        )
 
     def _dispatch(
         self,
@@ -74,6 +101,28 @@ class IsolatedPlugin(SentinelPlugin):
             )
         reference = self._hooks.get(operation)
         if reference is not None:
+            digest = self._hook_hashes.get(operation)
+            def issue_permit() -> PluginHookPermit:
+                return self._dispatch_issuer.issue(
+                    identity=identity,
+                    plugin_id=self.name,
+                    version=self.version,
+                    hook=operation,
+                    reference=reference,
+                    digest=digest,
+                    origin=origin,
+                    publisher_id=self.publisher_id,
+                    key_id=self.key_id,
+                    manifest_digest=self.manifest_digest,
+                )
+
+            if self._dispatch_guard is None:
+                permit = issue_permit()
+            else:
+                # The guard covers only trust revalidation and permit issuance;
+                # it is released before the worker executes plugin code.
+                with self._dispatch_guard():
+                    permit = issue_permit()
             self._worker._execute_plugin_hook(
                 reference,
                 identity=identity,
@@ -82,7 +131,13 @@ class IsolatedPlugin(SentinelPlugin):
                 plugin_name=self.name,
                 plugin_version=self.version,
                 hook=operation,
+                expected_source_sha256=digest,
+                dependency_hashes=self._dependency_hashes,
+                permit=permit,
                 timeout=self._timeout,
+                publisher_id=self.publisher_id,
+                key_id=self.key_id,
+                manifest_digest=self.manifest_digest,
             )
 
     def load(

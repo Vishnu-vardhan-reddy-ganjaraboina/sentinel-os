@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from pathlib import Path
 from typing import Any
 
 from sentinel.control_plane.adapter import KernelAdapter
 from sentinel.control_plane.audit import (
     ControlAuditEvent,
     InMemoryControlAuditRecorder,
+    SQLiteControlAuditRecorder,
 )
 from sentinel.control_plane.authorizer import ControlAuthorizer
 from sentinel.control_plane.callers import ControlCallerType
@@ -76,6 +78,7 @@ def create_controller(
         context,
     )
 
+
 def test_system_status_requires_read_permission() -> None:
     _, controller = create_controller({ControlPermission.READ})
 
@@ -128,9 +131,7 @@ def test_service_control_is_denied_without_control_permission() -> None:
     )
 
     assert result.success is False
-    assert result.error == (
-        "Permission denied: 'control' permission required."
-    )
+    assert result.error == ("Permission denied: 'control' permission required.")
     assert kernel.running("memory") is False
 
 
@@ -189,9 +190,7 @@ def test_missing_service_name_still_returns_failure() -> None:
     result = controller.execute(KernelCommand.SERVICE_STATUS)
 
     assert result.success is False
-    assert result.error == (
-        "Command requires a non-empty 'service' value."
-    )
+    assert result.error == ("Command requires a non-empty 'service' value.")
 
 
 def test_unknown_service_still_returns_failure() -> None:
@@ -205,6 +204,7 @@ def test_unknown_service_still_returns_failure() -> None:
     assert result.success is False
     assert result.error is not None
     assert "does-not-exist" in result.error
+
 
 def test_execute_builds_request_from_controller_context() -> None:
     _, controller = create_controller({ControlPermission.READ})
@@ -249,9 +249,8 @@ def test_execute_request_enforces_request_context_permission() -> None:
     result = controller.execute_request(request)
 
     assert result.success is False
-    assert result.error == (
-        "Permission denied: 'control' permission required."
-    )
+    assert result.error == ("Permission denied: 'control' permission required.")
+
 
 def test_successful_request_is_audited() -> None:
     recorder = InMemoryControlAuditRecorder()
@@ -300,9 +299,7 @@ def test_successful_request_is_audited() -> None:
 def test_denied_request_is_audited() -> None:
     recorder = InMemoryControlAuditRecorder()
 
-    kernel, controller = create_controller(
-        {ControlPermission.READ}
-    )
+    kernel, controller = create_controller({ControlPermission.READ})
 
     controller = KernelController(
         controller.target,
@@ -326,9 +323,7 @@ def test_denied_request_is_audited() -> None:
     assert event.command == str(KernelCommand.SERVICE_START)
     assert event.success is False
     assert event.data == {"service": "memory"}
-    assert event.error == (
-        "Permission denied: 'control' permission required."
-    )
+    assert event.error == ("Permission denied: 'control' permission required.")
 
     assert kernel.running("memory") is False
 
@@ -336,9 +331,7 @@ def test_denied_request_is_audited() -> None:
 def test_failed_request_is_audited() -> None:
     recorder = InMemoryControlAuditRecorder()
 
-    kernel, controller = create_controller(
-        {ControlPermission.READ}
-    )
+    kernel, controller = create_controller({ControlPermission.READ})
 
     controller = KernelController(
         controller.target,
@@ -368,9 +361,7 @@ def test_failed_request_is_audited() -> None:
 
 def test_audit_redacts_sensitive_nested_request_data() -> None:
     recorder = InMemoryControlAuditRecorder()
-    _, controller = create_controller(
-        {ControlPermission.READ}
-    )
+    _, controller = create_controller({ControlPermission.READ})
 
     controller = KernelController(
         controller.target,
@@ -426,11 +417,56 @@ def test_audit_redacts_sensitive_nested_request_data() -> None:
     assert "signing-secret" not in repr(event.data)
     assert "camel-signing-secret" not in repr(event.data)
 
+
+def test_sqlite_audit_persists_sanitized_request_data(
+    tmp_path: Path,
+) -> None:
+    from sentinel.control_plane.sqlite_audit_store import (
+        SQLiteControlAuditStore,
+    )
+
+    database = tmp_path / "control-plane-audit.sqlite3"
+    recorder = SQLiteControlAuditRecorder(database)
+    _, controller = create_controller({ControlPermission.READ})
+    controller = KernelController(
+        controller.target,
+        controller.authorizer,
+        controller.context,
+        audit_recorder=recorder,
+    )
+
+    result = controller.execute(
+        KernelCommand.SERVICE_STATUS,
+        {
+            "service": "memory",
+            "metadata": {
+                "access_token": "never-persist-this-token",
+                "owner": "test-user",
+            },
+        },
+    )
+    assert result.command == KernelCommand.SERVICE_STATUS.value
+
+    store = SQLiteControlAuditStore(database)
+    try:
+        events = store.events()
+    finally:
+        store.close()
+
+    assert len(events) == 1
+    assert events[0].data == {
+        "service": "memory",
+        "metadata": {
+            "access_token": "[REDACTED]",
+            "owner": "test-user",
+        },
+    }
+    assert "never-persist-this-token" not in repr(events[0].data)
+
+
 def test_audit_error_does_not_expose_unexpected_exception_text() -> None:
     recorder = InMemoryControlAuditRecorder()
-    kernel, controller = create_controller(
-        {ControlPermission.READ}
-    )
+    kernel, controller = create_controller({ControlPermission.READ})
 
     class FailingTarget:
         def service_names(self) -> tuple[str, ...]:
@@ -440,9 +476,7 @@ def test_audit_error_does_not_expose_unexpected_exception_text() -> None:
             return kernel.health()
 
         def service_state(self, service: str) -> ServiceState:
-            raise RuntimeError(
-                "backend failed with secret-value-do-not-log"
-            )
+            raise RuntimeError("backend failed with secret-value-do-not-log")
 
         def start_service(self, service: str) -> None:
             return kernel.start(service)
@@ -466,23 +500,17 @@ def test_audit_error_does_not_expose_unexpected_exception_text() -> None:
     )
 
     assert result.success is False
-    assert result.error == (
-        "Command 'service.status' failed."
-    )
+    assert result.error == ("Command 'service.status' failed.")
     assert "secret-value-do-not-log" not in result.error
 
     event = recorder.events[0]
     assert event.error is not None
     assert "secret-value-do-not-log" not in event.error
-    assert event.error == (
-        "Command 'service.status' failed."
-    )
+    assert event.error == ("Command 'service.status' failed.")
 
 
 def test_audit_recorder_is_optional() -> None:
-    _, controller = create_controller(
-        {ControlPermission.READ}
-    )
+    _, controller = create_controller({ControlPermission.READ})
 
     assert controller.audit_recorder is None
 
@@ -491,6 +519,7 @@ def test_audit_recorder_is_optional() -> None:
     )
 
     assert result.success is True
+
 
 def test_controller_can_use_context_derived_authorizer() -> None:
     context = ControlContext(
@@ -511,6 +540,7 @@ def test_controller_can_use_context_derived_authorizer() -> None:
     )
 
     assert result.success is True
+
 
 def test_ai_agent_cannot_control_service() -> None:
     context = ControlContext(
@@ -547,9 +577,7 @@ class FailingAuditRecorder:
 
 def test_audit_failure_does_not_hide_successful_operation() -> None:
     recorder = FailingAuditRecorder()
-    _, controller = create_controller(
-        {ControlPermission.READ}
-    )
+    _, controller = create_controller({ControlPermission.READ})
     controller = KernelController(
         controller.target,
         controller.authorizer,
@@ -571,9 +599,7 @@ def test_audit_failure_does_not_hide_successful_operation() -> None:
 
 def test_audit_failure_does_not_hide_denied_operation() -> None:
     recorder = FailingAuditRecorder()
-    _, controller = create_controller(
-        {ControlPermission.READ}
-    )
+    _, controller = create_controller({ControlPermission.READ})
     controller = KernelController(
         controller.target,
         controller.authorizer,
@@ -587,9 +613,7 @@ def test_audit_failure_does_not_hide_denied_operation() -> None:
     )
 
     assert result.success is False
-    assert result.error == (
-        "Permission denied: 'control' permission required."
-    )
+    assert result.error == ("Permission denied: 'control' permission required.")
     assert result.audit_error == "Audit recording failed."
     assert recorder.calls == 1
 
@@ -608,9 +632,7 @@ def test_api_caller_cannot_start_service_with_default_control_authorizer() -> No
     result = controller.execute_request(request)
 
     assert result.success is False
-    assert result.error == (
-        "Permission denied: 'control' permission required."
-    )
+    assert result.error == ("Permission denied: 'control' permission required.")
     assert kernel.running("memory") is False
 
 

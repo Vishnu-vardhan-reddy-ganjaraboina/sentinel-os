@@ -78,6 +78,7 @@ class ActionType(StrEnum):
     DEVICE = "device"
     WORKFLOW = "workflow"
     SCHEDULE = "schedule"
+    PROVIDER = "provider"
 
 
 class ActionRisk(StrEnum):
@@ -111,7 +112,7 @@ class ProposedAction:
     arguments: Mapping[str, Any]
     resource: str | None = None
     origin: ActionOrigin = ActionOrigin.USER
-    correlation_id: str = field(default_factory=lambda: uuid4().hex, init=False)
+    correlation_id: str = field(default_factory=lambda: uuid4().hex)
 
     def __post_init__(self) -> None:
         if not isinstance(self.principal_id, str) or not self.principal_id.strip():
@@ -124,6 +125,8 @@ class ProposedAction:
             raise TypeError("resource must be a string or None.")
         if not isinstance(self.origin, ActionOrigin):
             raise TypeError("origin must be an ActionOrigin.")
+        if not isinstance(self.correlation_id, str) or not self.correlation_id.strip():
+            raise ValueError("correlation_id must be a non-empty string.")
         if not isinstance(self.arguments, Mapping):
             raise TypeError("arguments must be a mapping.")
         try:
@@ -279,6 +282,19 @@ class ApprovalVerifier(Protocol):
 
 
 @dataclass(frozen=True, slots=True)
+class ActionPolicyPreview:
+    """Read-only policy simulation; it never admits or executes an action."""
+
+    matched: bool
+    permission_granted: bool
+    approval_required: bool
+    executable_without_approval: bool
+    reason: str | None = None
+    rule_fingerprint: str | None = None
+    risk: ActionRisk | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class ActionAuditEvent:
     """Minimal audit record that deliberately excludes arguments and output."""
 
@@ -414,6 +430,7 @@ class ActionPolicy:
             ActionType.DEVICE,
             ActionType.WORKFLOW,
             ActionType.SCHEDULE,
+            ActionType.PROVIDER,
         }:
             raise ActionPolicyError("Model-proposed host execution is not permitted.")
         rule = self._matching_rule(action)
@@ -475,6 +492,84 @@ class ActionPolicy:
             raise ActionPolicyError("Approval service returned an invalid reference.")
         return approval
 
+    def preview(
+        self,
+        identity: SecurityIdentity | None,
+        action: ProposedAction,
+    ) -> ActionPolicyPreview:
+        """Simulate an action decision without consuming approval or writing audit.
+
+        This method is suitable for a Policy Simulator UI. A positive preview is
+        informational only: execution must still use normal authorization,
+        one-use admission receipts, and execution-start auditing.
+        """
+        if not isinstance(action, ProposedAction):
+            return ActionPolicyPreview(
+                False, False, False, False, "Invalid action proposal."
+            )
+        if not isinstance(identity, SecurityIdentity):
+            return ActionPolicyPreview(
+                False, False, False, False, "An authenticated identity is required."
+            )
+        if action.principal_id != identity.id:
+            return ActionPolicyPreview(
+                False, False, False, False,
+                "Action principal does not match the authenticated identity.",
+            )
+        if (
+            action.origin is ActionOrigin.MODEL
+            and action.action_type in {
+                ActionType.COMMAND,
+                ActionType.PROCESS,
+                ActionType.TASK,
+                ActionType.WORKER,
+                ActionType.PLUGIN,
+                ActionType.DEVICE,
+                ActionType.WORKFLOW,
+                ActionType.SCHEDULE,
+                ActionType.PROVIDER,
+            }
+        ):
+            return ActionPolicyPreview(
+                False, False, False, False,
+                "Model-proposed host execution is not permitted.",
+            )
+        rule = self._matching_rule(action)
+        if rule is None:
+            return ActionPolicyPreview(
+                False, False, False, False, "No matching action rule is configured."
+            )
+        if rule.argument_schema is not None:
+            try:
+                Draft202012Validator(
+                    _thaw_json(rule.argument_schema)
+                ).validate(_thaw_json(action.arguments))
+            except ValidationError:
+                return ActionPolicyPreview(
+                    True, False, False, False,
+                    "Action arguments do not match the policy schema.",
+                    rule.fingerprint,
+                    rule.risk,
+                )
+        permission_granted = self._security.authorize(identity, rule.permission)
+        if not permission_granted:
+            return ActionPolicyPreview(
+                True, False, False, False,
+                "Identity lacks the required permission.",
+                rule.fingerprint,
+                rule.risk,
+            )
+        approval_required = rule.risk in {ActionRisk.HIGH, ActionRisk.CRITICAL}
+        return ActionPolicyPreview(
+            True,
+            True,
+            approval_required,
+            not approval_required,
+            "Explicit action approval is required." if approval_required else None,
+            rule.fingerprint,
+            rule.risk,
+        )
+
     def authorize(
         self,
         identity: SecurityIdentity | None,
@@ -534,6 +629,7 @@ class ActionPolicy:
                 ActionType.DEVICE,
                 ActionType.WORKFLOW,
                 ActionType.SCHEDULE,
+                ActionType.PROVIDER,
             }
         )
         if model_host_action:
@@ -690,6 +786,7 @@ class ActionPolicy:
             ActionType.DEVICE,
             ActionType.WORKFLOW,
             ActionType.SCHEDULE,
+            ActionType.PROVIDER,
         }:
             raise ActionPolicyError(
                 "Admission receipts are limited to supported execution actions."
@@ -938,7 +1035,8 @@ class ActionPolicy:
             )
         except Exception as exc:
             raise ActionPolicyError(
-                "Action completed, but outcome audit recording failed."
+                "Action outcome audit recording failed; the side effect may "
+                "have occurred."
             ) from exc
 
     def record_execution_started(

@@ -26,7 +26,14 @@ empty callable-module allowlist unless `execution.worker.allowed_modules` is
 configured. `execution.worker.limits`, `execution.worker.cwd`,
 `execution.worker.environment_allowlist`,
 `execution.worker.terminate_grace_seconds`, and
-`execution.worker.bubblewrap` are validated at composition. A worker ActionRule
+`execution.worker.bubblewrap` are validated at composition. Bubblewrap additionally
+requires `execution.worker.workspace_parent`, an existing directory writable only
+by the Sentinel service account. Bubblewrap rejects `execution.worker.cwd`; each
+execution receives a new empty private child directory under `workspace_parent`.
+The generated directory is included in the policy-bound working-directory
+snapshot and is removed after execution. If process termination cannot be
+confirmed, the directory is retained and its location is reported for operator
+investigation. Process-only workers retain the existing `cwd` behavior.
 must still be explicitly included in `security.action_policy.rules`; there is
 no production default rule. `Application` and `System.runtime` expose the same
 policy, durable audit recorder, approval verifier, and session-backed identity
@@ -38,7 +45,7 @@ This worker is not a complete sandbox. On Windows, Job Objects enforce
 memory/time and active-process limits, but do not provide filesystem, network,
 or credential isolation. On POSIX, the worker applies resource limits and
 process-group cleanup. Optional Linux Bubblewrap mode uses a read-only root
-view, a writable configured working directory, a private `/tmp`, and an
+view, a writable per-execution empty workspace, a private `/tmp`, and an
 unshared network namespace; it does not hide all host filesystem contents or
 change the worker's user credentials. Filesystem, credential, and process
 privilege containment require an external OS policy when these boundaries are
@@ -55,17 +62,38 @@ Hook policy operation names include plugin name, hook, and version. A trusted
 rule must narrow the callback and arguments. Existing callers default to
 `ActionOrigin.USER`; integrations handling model-proposed lifecycle actions
 must explicitly pass `ActionOrigin.MODEL` so the boundary can reject them.
-In-process plugin implementations still execute with host process privileges.
-Plugin registration does not yet verify package signatures or source
-integrity, declare a permission manifest, or enforce ActionPolicy for all
-in-process plugin callbacks. Plugin isolation and registration are not
-complete.
+In-process plugin implementations still execute with host process privileges
+and remain trusted-code interfaces. The secure isolated registration path
+requires an out-of-band host trust record binding plugin ID, version, exact
+lifecycle callable references, and SHA-256 source digests. The worker verifies
+the entry module bytes and executes those exact bytes after policy admission.
+Optional host `dependency_hashes` are policy-bound and checked against the
+Python source bytes loaded by the worker. This does not cover arbitrary dynamic
+imports, unpinned imports, package resources, native extensions, or external
+executables, nor package data selected at runtime; these remain part of the
+trusted host environment. Filesystem replacement outside the verified source
+loader is also outside this integrity boundary. A digest does not establish
+publisher identity. Permission
+declarations do not grant permissions. A separate SQLite plugin state store
+persists data-only registration metadata and revocations. Startup revalidates
+records against host trust and restores accepted plugins inactive without
+replaying hooks. Revocation blocks new admissions; an already admitted
+synchronous lifecycle hook or typed operation may finish. Typed operations are separately
+host-pinned and dispatched through ActionPolicy, one-use worker permits, and
+input/output JSON schemas. Workflow steps and scheduler occurrences carry only
+registered plugin operation references and use that same dispatcher with
+fresh admission. Workflow cancellation is propagated to the worker process;
+since side effects may already have occurred, cancellation after launch is
+recorded as uncertain. The secure isolated path remains process separation,
+not complete OS containment.
 
 ## Workflow, scheduler, and device status
 
-The existing workflow, scheduler, and device APIs do not yet share the
-ActionPolicy admission contract. Their managers and direct callback surfaces
-remain outside this stage's verified worker boundary. Device discovery is not
-authenticated enrollment, and no cross-device synchronization protocol is
-implemented here. Do not use these APIs for protected effects until their
-identity, ownership, approval, replay, and persistent audit paths are wired.
+Secure workflow and scheduler services admit declarative steps through
+ActionPolicy and route plugin steps through the typed plugin dispatcher. This
+does not secure the legacy callback-based AutomationService. Device discovery
+is not authenticated enrollment, and no cross-device synchronization protocol
+is implemented here. Model-originated operation submission is not exposed by
+the plugin service. External plugin side effects cannot be rolled back, and a
+running operation can only be stopped by terminating its worker process; the
+runtime reports that outcome as uncertain when launch may have occurred.

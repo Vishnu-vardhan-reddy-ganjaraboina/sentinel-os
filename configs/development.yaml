@@ -1,3 +1,6 @@
+runtime:
+  environment: development
+
 logging:
   level: INFO
   file: sentinel.log
@@ -11,3 +14,9 @@ brain:
 storage:
   backend: sqlite
   database: data/sentinel.db
+
+workflow:
+  database_path: data/sentinel-workflows.sqlite3
+
+scheduler:
+  database_path: data/sentinel-scheduler.sqlite3

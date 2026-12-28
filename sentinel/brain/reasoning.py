@@ -36,6 +36,14 @@ class ReasoningResult:
     usage: ModelUsage | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class PreparedReasoning:
+    """Immutable, bounded reasoning inputs prepared before provider admission."""
+
+    question: str
+    evidence: tuple[ReasoningEvidence, ...]
+
+
 class ReasoningProvider(ABC):
     @abstractmethod
     def generate(
@@ -77,6 +85,18 @@ class EvidenceGroundedReasoner:
         memories: list[Any] | None = None,
         knowledge: list[Any] | None = None,
     ) -> ReasoningResult:
+        prepared = self.prepare(question, memories=memories, knowledge=knowledge)
+        raw = self.provider.generate(prepared.question, prepared.evidence)
+        return self.validate(prepared, raw)
+
+    def prepare(
+        self,
+        question: str,
+        *,
+        memories: list[Any] | None = None,
+        knowledge: list[Any] | None = None,
+    ) -> PreparedReasoning:
+        """Snapshot bounded input data without invoking the provider."""
         if not isinstance(question, str) or not question.strip():
             raise ValueError("question must be non-empty")
         evidence: list[ReasoningEvidence] = []
@@ -103,7 +123,16 @@ class EvidenceGroundedReasoner:
                             str(reference) if reference is not None else None,
                         )
                     )
-        raw = self.provider.generate(question.strip(), tuple(evidence))
+        return PreparedReasoning(question.strip(), tuple(evidence))
+
+    def validate(
+        self,
+        prepared: PreparedReasoning,
+        raw: Any,
+    ) -> ReasoningResult:
+        """Validate provider output against the exact prepared input snapshot."""
+        if not isinstance(prepared, PreparedReasoning):
+            raise TypeError("prepared must be a PreparedReasoning value")
         if not isinstance(raw, dict):
             raise TypeError("reasoning provider must return a dictionary")
         answer = raw.get("answer")
@@ -128,7 +157,7 @@ class EvidenceGroundedReasoner:
             answer.strip(),
             tuple(steps),
             tuple(assumptions),
-            tuple(evidence),
+            prepared.evidence,
             confirmation,
             usage,
         )

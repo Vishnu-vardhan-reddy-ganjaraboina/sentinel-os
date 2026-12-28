@@ -23,12 +23,17 @@ class ControlPolicy:
     )
 
     @classmethod
+    def is_read_only_command(cls, command: KernelCommand) -> bool:
+        """Return whether a command is safe in the read-only Control Plane."""
+        return command in cls._UNAUTHENTICATED_READ_ONLY_COMMANDS
+
+    @classmethod
     def is_unauthenticated_read_only(
         cls,
         command: KernelCommand,
     ) -> bool:
         """Return whether a command is explicitly public and read-only."""
-        return command in cls._UNAUTHENTICATED_READ_ONLY_COMMANDS
+        return cls.is_read_only_command(command)
 
     _COMMAND_PERMISSIONS = {
         KernelCommand.SYSTEM_STATUS: ControlPermission.READ,

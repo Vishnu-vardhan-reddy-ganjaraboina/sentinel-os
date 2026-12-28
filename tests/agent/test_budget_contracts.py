@@ -1,4 +1,4 @@
-﻿import pytest
+import pytest
 
 from sentinel.agent import AgentBudget, AgentLimits
 
@@ -110,6 +110,7 @@ def test_budget_counters_cannot_exceed_limits():
             iterations_used=11,
         )
 
+
 def test_constructor_rejects_iteration_count_over_limit():
     with pytest.raises(ValueError):
         AgentBudget(
@@ -151,4 +152,3 @@ def test_constructor_rejects_invalid_retry_counters(retries):
             limits=AgentLimits(),
             retries_by_step=retries,
         )
-

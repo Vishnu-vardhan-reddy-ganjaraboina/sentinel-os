@@ -553,3 +553,195 @@ def test_timeout_terminates_and_reaps_child(
 
     assert len(started) == 1
     assert started[0].poll() is not None
+
+
+def test_command_does_not_inherit_unallowlisted_secrets(monkeypatch) -> None:
+    monkeypatch.setenv("SENTINEL_ADMIN_SECRET", "must-not-leak")
+    command = [
+        sys.executable,
+        "-c",
+        "import os; print(os.environ.get('SENTINEL_ADMIN_SECRET', 'absent'))",
+    ]
+    executor = CommandExecutor(action_policy=policy_for(*host_rules(command)))
+
+    result = executor.run(command, identity=identity)
+
+    assert result.succeeded
+    assert result.stdout.strip() == "absent"
+
+
+def test_command_receives_only_explicit_additional_environment(monkeypatch) -> None:
+    monkeypatch.setenv("SENTINEL_CHILD_SETTING", "allowed-value")
+    monkeypatch.setenv("SENTINEL_ADMIN_SECRET", "must-not-leak")
+    command = [
+        sys.executable,
+        "-c",
+        "import os; print(os.environ.get('SENTINEL_CHILD_SETTING')); "
+        "print('PATH' in os.environ); "
+        "print(os.environ.get('SENTINEL_ADMIN_SECRET', 'absent'))",
+    ]
+    executor = CommandExecutor(
+        action_policy=policy_for(*host_rules(command)),
+        environment_allowlist={"SENTINEL_CHILD_SETTING"},
+    )
+
+    result = executor.run(command, identity=identity)
+
+    assert result.succeeded
+    lines = result.stdout.splitlines()
+    assert lines[0] == "allowed-value"
+    assert lines[1] == "True"
+    assert lines[2] == "absent"
+
+
+@pytest.mark.skipif(
+    sys.platform != "linux", reason="Linux process-group integration test"
+)
+def test_command_parent_exit_terminates_descendant_holding_output_pipes(
+    tmp_path: Path,
+) -> None:
+    import time
+
+    pid_file = tmp_path / "inherited-pipe-child.pid"
+    command = [
+        sys.executable,
+        "-c",
+        "import pathlib,subprocess,sys; "
+        "child=subprocess.Popen([sys.executable,'-c','import time;time.sleep(60)']); "
+        f"pathlib.Path({str(pid_file)!r}).write_text(str(child.pid))",
+    ]
+    executor = CommandExecutor(
+        action_policy=policy_for(*host_rules(command)),
+        timeout=5.0,
+    )
+
+    result = executor.run(command, identity=identity)
+
+    assert result.succeeded
+    child_pid = int(pid_file.read_text(encoding="ascii"))
+
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline:
+        try:
+            os.kill(child_pid, 0)
+        except ProcessLookupError:
+            break
+
+        stat_path = f"/proc/{child_pid}/stat"
+        if os.path.exists(stat_path):
+            with open(stat_path, encoding="ascii") as stat_file:
+                state = stat_file.read().split()[2]
+            if state == "Z":
+                break
+        time.sleep(0.05)
+    else:
+        pytest.fail(
+            "Command returned while a descendant still held inherited output pipes."
+        )
+
+
+@pytest.mark.skipif(
+    sys.platform != "linux", reason="Linux process-group integration test"
+)
+def test_command_timeout_kills_descendants(tmp_path: Path) -> None:
+    import time
+
+    pid_file = tmp_path / "timeout-child.pid"
+    command = [
+        sys.executable,
+        "-c",
+        "import pathlib,subprocess,sys,time; "
+        "child=subprocess.Popen([sys.executable,'-c','import time;time.sleep(60)']); "
+        f"pathlib.Path({str(pid_file)!r}).write_text(str(child.pid)); "
+        "time.sleep(60)",
+    ]
+    executor = CommandExecutor(
+        action_policy=policy_for(*host_rules(command)),
+        timeout=2.0,
+    )
+
+    with pytest.raises(ExecutionTimeoutError):
+        executor.run(command, identity=identity)
+
+    child_pid = int(pid_file.read_text(encoding="ascii"))
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline:
+        try:
+            os.kill(child_pid, 0)
+        except ProcessLookupError:
+            break
+        stat_path = f"/proc/{child_pid}/stat"
+        if os.path.exists(stat_path):
+            with open(stat_path, encoding="ascii") as stat_file:
+                state = stat_file.read().split()[2]
+            if state == "Z":
+                break
+        time.sleep(0.05)
+    else:
+        pytest.fail("Timed-out command left a descendant process alive.")
+
+@pytest.mark.skipif(
+    sys.platform != "linux",
+    reason="Linux process-group integration test",
+)
+def test_process_group_cleanup_kills_descendant_after_leader_exits(
+    tmp_path,
+):
+    import os
+    import signal
+    import subprocess
+    import sys
+    import time
+
+    from sentinel.execution.command import _terminate_process_tree
+
+    pid_file = tmp_path / "orphaned-descendant.pid"
+    command = [
+        sys.executable,
+        "-c",
+        "import pathlib,subprocess,sys; "
+        "child=subprocess.Popen([sys.executable,'-c','import time;time.sleep(60)']); "
+        f"pathlib.Path({str(pid_file)!r}).write_text(str(child.pid))",
+    ]
+
+    process = subprocess.Popen(
+        command,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        start_new_session=True,
+    )
+
+    try:
+        assert process.wait(timeout=5) == 0
+        child_pid = int(pid_file.read_text(encoding="ascii"))
+
+        # The leader has exited, but its child still belongs to its process group.
+        _terminate_process_tree(process)
+
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            try:
+                os.kill(child_pid, 0)
+            except ProcessLookupError:
+                break
+
+            stat_path = Path(f"/proc/{child_pid}/stat")
+            if stat_path.exists():
+                fields = stat_path.read_text(encoding="ascii").split()
+                if len(fields) > 2 and fields[2] == "Z":
+                    break
+            time.sleep(0.05)
+        else:
+            pytest.fail("Descendant survived process-group cleanup.")
+    finally:
+        # Test cleanup only; the production helper is what the assertion tests.
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        if process.poll() is None:
+            process.kill()
+            process.wait(timeout=2)
+        for stream in (process.stdout, process.stderr):
+            if stream is not None:
+                stream.close()

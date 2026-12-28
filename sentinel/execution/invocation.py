@@ -6,7 +6,7 @@ import hashlib
 import json
 import math
 import os
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -131,8 +131,8 @@ def resolve_executable_identity(
 class NormalizedInvocation:
     """One immutable action snapshot shared by authorization and execution.
 
-    The captured full environment is passed to the child, so it may contain
-    secrets available to that process. Canonical executable paths prevent a
+    Only platform-required environment variables and explicitly allowlisted
+    additions are passed to the child. Canonical executable paths prevent a
     later PATH lookup, but do not prevent replacement of the file at that path
     between resolution and process creation. This is not an OS sandbox.
     """
@@ -222,6 +222,16 @@ class NormalizedInvocation:
         return value
 
 
+def _default_environment_allowlist() -> frozenset[str]:
+    """Return the small set of environment variables needed by native tools."""
+    common = {"PATH"}
+    if os.name == "nt":
+        common.update({"SYSTEMROOT", "WINDIR", "TEMP", "TMP", "PATHEXT"})
+    else:
+        common.update({"LANG", "LC_ALL", "LC_CTYPE", "TZ"})
+    return frozenset(common)
+
+
 def normalize_invocation(
     command: Sequence[str],
     *,
@@ -229,6 +239,7 @@ def normalize_invocation(
     identity: SecurityIdentity | None,
     cwd: str | Path | None,
     options: Mapping[str, str | int | float | bool | None],
+    environment_allowlist: Collection[str] | None = None,
 ) -> NormalizedInvocation:
     """Capture caller inputs once and create the action that binds them."""
     if action_type not in {ActionType.COMMAND, ActionType.PROCESS}:
@@ -246,11 +257,39 @@ def normalize_invocation(
         raise ValueError("Command must be a non-empty sequence of strings.")
 
     working_directory = _working_directory(cwd)
-    # Preserve the pre-existing Popen(env=None) behavior while binding it to
-    # authorization. The child still receives every inherited value, including
-    # secrets; only the digest enters the action and audit records. An allowlist
-    # requires a separately designed application configuration migration.
-    environment = tuple(sorted(dict(os.environ).items()))
+    # Never pass the full Sentinel process environment to a child: it may
+    # contain administrator credentials, API keys, or signing material.
+    # Callers may explicitly extend this narrow platform baseline.
+    if environment_allowlist is not None and (
+        not isinstance(environment_allowlist, Collection)
+        or isinstance(environment_allowlist, (str, bytes))
+    ):
+        raise TypeError("environment_allowlist must be a collection of names.")
+    allowed_names = (
+        _default_environment_allowlist()
+        if environment_allowlist is None
+        else _default_environment_allowlist() | frozenset(environment_allowlist)
+    )
+    if any(
+        not isinstance(name, str)
+        or not name
+        or "=" in name
+        or "\x00" in name
+        for name in allowed_names
+    ):
+        raise ValueError("environment_allowlist must contain valid variable names.")
+    if os.name == "nt":
+        allowed_normalized = {name.casefold() for name in allowed_names}
+        captured = {
+            key: value for key, value in os.environ.items()
+            if key.casefold() in allowed_normalized
+        }
+    else:
+        captured = {
+            key: value for key, value in os.environ.items()
+            if key in allowed_names
+        }
+    environment = tuple(sorted(captured.items()))
     environment_mapping = dict(environment)
     executable_path = resolve_executable_identity(
         requested_argv[0],

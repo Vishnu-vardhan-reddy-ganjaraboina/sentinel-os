@@ -86,3 +86,10 @@ Optional local multilingual semantic embeddings can be enabled using the
 ## License
 
 Sentinel OS is licensed under the [MIT License](LICENSE).
+## Security and production deployment
+
+Sentinel's security boundaries, current limitations, and production storage setup are
+documented in [SECURITY.md](SECURITY.md), the [threat model](docs/security/threat-model.md),
+and the [production storage guide](docs/security/production-storage.md). The security
+capability roadmap distinguishes implemented controls from integrations that are not
+yet production-ready.

@@ -7,6 +7,7 @@ import os
 import subprocess
 import sys
 import time
+from pathlib import Path
 from typing import Any
 
 print("fixture-import-noise")
@@ -47,6 +48,27 @@ def write_large_file(path: str, size: int) -> None:
 
 def plugin_hook(plugin_name: str) -> bool:
     return bool(plugin_name)
+
+
+def plugin_echo_operation(arguments: dict[str, object]) -> dict[str, object]:
+    message = str(arguments["message"])
+    if message == "__crash__":
+        os._exit(37)
+    if message.startswith("__crash_marker__:"):
+        marker = Path(message.partition(":")[2])
+        marker.write_text("effect completed", encoding="ascii")
+        os._exit(37)
+    if message == "__sleep__":
+        time.sleep(10)
+    if message.startswith("__sleep_marker__:"):
+        marker = Path(message.partition(":")[2])
+        marker.write_text("started", encoding="ascii")
+        time.sleep(10)
+    if message.startswith("__revoke_marker__:"):
+        marker = Path(message.partition(":")[2])
+        marker.write_text("admitted", encoding="ascii")
+        time.sleep(1)
+    return {"echo": message}
 
 
 

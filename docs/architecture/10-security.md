@@ -38,14 +38,25 @@ and must receive the same registered identity and policy.
 
 ## Production policy and approval
 
-Production authentication requires explicit, non-empty
-`security.action_policy.rules`. Startup fails if the rules are missing, TLS is
-disabled, the durable audit database cannot be constructed, or a high-risk
-policy does not use the composed approval service. There is no production
-allow-all or in-memory fallback. The default audit path is
-`data/action-audit.sqlite3`; set `security.action_policy.audit_database` to an
-absolute path or a path rooted in the service's controlled working directory.
-Restrict filesystem access to this database and its parent directory.
+Production authentication requires an explicit action-policy decision. The
+normal mode requires non-empty `security.action_policy.rules`. A deliberately
+read-only deployment may instead set `security.action_policy.deny_all: true`
+and omit `rules`; this creates an empty, audited ActionPolicy that denies every
+ActionPolicy-governed operation. It is not an allow-all or an implicit fallback.
+The `control_plane.read_only: true` setting additionally restricts the Control
+Plane to authenticated `system.status`, `system.health`, `service.list`, and
+`service.status` requests; anonymous status access, service lifecycle, session
+mutation, and approval commands are denied. This setting requires authentication
+and the explicit deny-all policy. Startup also fails if TLS is disabled, the
+durable audit database cannot be constructed, or a high-risk allow rule does
+not use the composed approval service. The default ActionPolicy audit path is
+`data/action-audit.sqlite3`; set
+`security.action_policy.audit_database` to an absolute path or a path rooted in
+the service's controlled working directory. Control Plane request auditing uses
+a separate database, defaulting to `data/control-plane-audit.sqlite3`; set
+`control_plane.audit_database` to override it. Both paths use the configured
+production data-path resolver. Restrict filesystem access to both databases
+and their parent directories.
 
 Example rule shape (replace the operation, resource, schema, permission, and
 risk with the exact actions the deployment intends to permit):
@@ -91,12 +102,54 @@ action fingerprint, and policy-rule fingerprint, and only one concurrent
 consumer can succeed. High-risk actions fail closed if approval or audit
 services are unavailable.
 
+## Process-level control endpoint
+
+The legacy `ControlServer` is a separate loopback TCP endpoint from the
+authenticated Kernel Control Plane. Its protocol provides process status,
+health, and shutdown-request commands, and it does not provide TLS or caller
+authentication. It remains enabled by default for development and existing
+`ProcessHost` callers. The CLI disables this endpoint whenever
+`runtime.environment` is `production`; production status and health are read
+through the TLS-authenticated Kernel Control Plane instead. Remote process
+shutdown is intentionally unavailable in this production profile. Stop the
+foreground production process with `Ctrl+C` in the console that started it.
+
+This is a local application boundary, not an OS security boundary: a user or
+process already running with the same Windows account can generally inspect
+or interfere with that account's process and files. Keep the production host
+under a dedicated account when stronger local-user isolation is required.
+
+## Control Plane request audit
+
+When production authentication or configured ActionPolicy rules require durable
+security auditing, `SystemFactory` wires a SQLite-backed recorder into the
+Kernel Control Plane controller. The default database is
+`data/control-plane-audit.sqlite3`, independently resolved through the
+production data-path resolver. It is intentionally separate from the
+ActionPolicy hash-chain database.
+
+Control Plane audit events include the caller, command, outcome, sanitized
+request data, and a bounded error description. Sensitive request fields are
+redacted before the recorder receives the event. Command response data is not
+stored, so session tokens returned by session creation are not copied into
+these audit records. The SQLite recorder opens and closes its connection for
+each event, avoiding a database handle that must be retained across System
+shutdown and restart.
+
+If recording fails, the controller returns the original command outcome with
+`audit_error` set. This is post-dispatch reporting and does not roll back a
+command that already ran. Effectful operations must continue to rely on the
+separate ActionPolicy audit admission checks; the Control Plane request audit
+is supplementary evidence, not a transactional side-effect gate.
+
 ## Action audit
 
-The normal authenticated `SystemFactory` composition connects one
-`SQLiteActionAuditRecorder` to `SecurityService`, `ActionPolicy`, and
-`SQLiteApprovalService`. Authentication, session, authorization, approval,
-admission, execution-start, and outcome events use action/request correlation
+When authenticated `SystemFactory` composition creates its `ActionPolicy`
+from configured rules or the explicit deny-all setting, it passes the same
+`SQLiteActionAuditRecorder` instance to `SecurityService`, `ActionPolicy`, and
+`SQLiteApprovalService`. A caller-injected `ActionPolicy` retains its supplied
+recorder; the factory validates its durable audit database path.
+Authentication, session, authorization, approval, admission, execution-start, and outcome events use action/request correlation
 IDs where available. The execution boundaries record `execution_started`
 before a command/process launch or task/capability callback; failure to write
 that event prevents the side effect from starting. Action records contain
@@ -131,11 +184,13 @@ preempt an already admitted callback or process.
 
 ActionPolicy coverage does not mean all system effects are protected. Plugins,
 workflows, devices, scheduler, and arbitrary isolated-worker paths are not
-uniformly integrated. The worker still inherits environment data unless its
-explicit worker configuration restricts it, and process isolation does not
-provide general filesystem, network, credential, or privilege confinement.
-No desktop or cross-device approval experience is implemented. Do not treat
-the current application as a general-purpose sandbox.
+uniformly integrated. The Control Plane read-only setting restricts commands
+at that remote boundary; it does not make trusted in-process APIs read-only.
+The worker still inherits environment data unless its explicit worker
+configuration restricts it, and process isolation does not provide general
+filesystem, network, credential, or privilege confinement. No desktop or
+cross-device approval experience is implemented. Do not treat the current
+application as a general-purpose sandbox.
 
 ## TLS and filesystem path configuration
 
@@ -146,16 +201,28 @@ uses the supplied path from the process working directory.
 
 The same working-directory convention applies to relative paths configured
 for the Control Plane TLS certificate (`control_plane.tls.certfile`) and
-private key (`control_plane.tls.keyfile`). `SystemFactory` passes these paths
-to Python's SSL certificate loader. The application does not currently
-resolve them relative to the configuration file or enforce a dedicated
-working directory.
+private key (`control_plane.tls.keyfile`). `SystemFactory` passes the resolved
+paths to Python's SSL certificate loader. These paths are not resolved
+relative to the configuration file.
 
-The TLS configuration validator checks that enabled TLS has non-empty
+When TLS is enabled, `SystemFactory` supports the environment variables
+`SENTINEL_CONTROL_PLANE_TLS_CERTFILE` and
+`SENTINEL_CONTROL_PLANE_TLS_KEYFILE`. When both are set, they override the
+corresponding YAML paths. They must be supplied together; setting only one
+causes startup to fail. When neither is set, the YAML paths are used.
+
+The production example uses relative placeholder paths so it is portable
+across installations. Deployment operators should normally set both
+environment variables to deployment-specific absolute paths. The TLS
+configuration validator checks that enabled TLS has non-empty YAML
 certificate and key path strings. Actual certificate loading occurs during
-system construction. Deployment operators must ensure that both files exist,
-are readable by the Sentinel service account, contain a valid certificate
-and corresponding private key, and are maintained securely.
+system construction. The SSL loader validates that the files can be loaded
+and that the certificate and private key correspond. Startup fails if
+certificate loading fails.
+
+Both files must exist and be readable by the Sentinel service account.
+Maintain the private key securely and never commit production private keys,
+passwords, or other deployment secrets to source control.
 
 Restrict access to the TLS private key to the Sentinel service account and
 other explicitly authorized administrators. Do not commit production private
@@ -169,8 +236,10 @@ database path matches the action audit recorder's database path.
 
 For production deployments:
 
-- Prefer absolute paths for TLS certificates and private keys.
-- Prefer absolute paths for the action audit database.
+- Set both TLS environment variables to absolute deployment-specific
+  certificate and private-key paths; do not rely on the example relative paths
+  for a production installation.
+- Prefer absolute paths for the ActionPolicy and Control Plane audit databases.
 - Ensure the Sentinel service starts with an explicitly controlled working
   directory when any relative paths are used.
 - Restrict filesystem permissions on TLS private keys, audit databases,

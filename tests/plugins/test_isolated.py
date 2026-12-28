@@ -2,6 +2,7 @@ import pytest
 
 from sentinel.execution.isolated_worker import IsolatedWorker
 from sentinel.plugins.constants import PluginState
+from sentinel.plugins.dispatch import PluginDispatchAuthority
 from sentinel.plugins.exceptions import PluginLoadError
 from sentinel.plugins.isolated import IsolatedPlugin
 from sentinel.plugins.manager import PluginManager
@@ -16,15 +17,19 @@ def test_isolated_plugin_lifecycle_hooks_run_in_worker():
             for hook in ("load", "enable", "disable", "unload")
         )
     )
+    worker = IsolatedWorker(
+        allowed_modules={"tests.execution.worker_fixtures"},
+        action_policy=policy,
+    )
+    dispatch = PluginDispatchAuthority()
+    worker._configure_plugin_dispatch_consumer(dispatch.consumer())  # noqa: SLF001
     plugin = IsolatedPlugin(
         "isolated-test",
-        worker=IsolatedWorker(
-            allowed_modules={"tests.execution.worker_fixtures"},
-            action_policy=policy,
-        ),
+        worker=worker,
         hooks={
             "load": "tests.execution.worker_fixtures:plugin_hook",
         },
+        dispatch_issuer=dispatch.issuer(),
         identity=identity,
         action_policy=policy,
     )
@@ -41,13 +46,17 @@ def test_isolated_plugin_lifecycle_hooks_run_in_worker():
 
 def test_isolated_plugin_lifecycle_requires_explicit_owner_identity():
     policy = policy_for(plugin_hook_rule("isolated-test", "load"))
+    worker = IsolatedWorker(
+        allowed_modules={"tests.execution.worker_fixtures"},
+        action_policy=policy,
+    )
+    dispatch = PluginDispatchAuthority()
+    worker._configure_plugin_dispatch_consumer(dispatch.consumer())  # noqa: SLF001
     plugin = IsolatedPlugin(
         "isolated-test",
-        worker=IsolatedWorker(
-            allowed_modules={"tests.execution.worker_fixtures"},
-            action_policy=policy,
-        ),
+        worker=worker,
         hooks={"load": "tests.execution.worker_fixtures:plugin_hook"},
+        dispatch_issuer=dispatch.issuer(),
         identity=identity,
         action_policy=policy,
     )
@@ -71,10 +80,13 @@ def test_model_origin_is_preserved_and_denied_for_plugin_hook(monkeypatch):
         allowed_modules={"tests.execution.worker_fixtures"},
         action_policy=policy,
     )
+    dispatch = PluginDispatchAuthority()
+    worker._configure_plugin_dispatch_consumer(dispatch.consumer())  # noqa: SLF001
     plugin = IsolatedPlugin(
         "isolated-test",
         worker=worker,
         hooks={"load": "tests.execution.worker_fixtures:plugin_hook"},
+        dispatch_issuer=dispatch.issuer(),
         identity=identity,
         action_policy=policy,
     )

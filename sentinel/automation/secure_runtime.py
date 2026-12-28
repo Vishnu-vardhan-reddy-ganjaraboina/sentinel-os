@@ -13,6 +13,7 @@ import re
 import sqlite3
 import time
 from collections.abc import Callable, Mapping
+from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -22,9 +23,15 @@ from typing import Any
 from uuid import uuid4
 
 from sentinel.execution.constants import TaskStatus
+from sentinel.execution.exceptions import (
+    ExecutionTimeoutError,
+    ProcessError,
+    TaskCancelledError,
+)
 from sentinel.execution.runtime import ExecutionRuntimeService
 from sentinel.execution.task import TaskInput
 from sentinel.kernel.service import Service
+from sentinel.plugins.secure_runtime import SecurePluginRuntimeService
 from sentinel.security.action_policy import (
     ActionApproval,
     ActionAuditEvent,
@@ -57,6 +64,8 @@ class WorkflowStep:
     operation_id: str
     input: TaskInput
     operation_version: str = "1"
+    plugin_id: str | None = None
+    plugin_version: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.step_id, str) or not re.fullmatch(
@@ -73,6 +82,19 @@ class WorkflowStep:
             raise ValueError("operation_version must be a stable version.")
         if not isinstance(self.input, TaskInput):
             raise TypeError("workflow step input must be a TaskInput.")
+        if (self.plugin_id is None) != (self.plugin_version is None):
+            raise ValueError("plugin steps require both plugin ID and version.")
+        if self.plugin_id is not None and (
+            not isinstance(self.plugin_id, str)
+            or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", self.plugin_id)
+            or not isinstance(self.plugin_version, str)
+            or not re.fullmatch(
+                r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", self.plugin_version
+            )
+        ):
+            raise ValueError("workflow plugin reference is invalid.")
+        if self.plugin_id is not None and self.input.args:
+            raise ValueError("plugin workflow inputs must use named JSON arguments.")
         if "sentinel_workflow" in self.input.metadata:
             raise ValueError("workflow metadata is reserved.")
 
@@ -113,6 +135,14 @@ class WorkflowSpec:
                     "operation_id": step.operation_id,
                     "operation_version": step.operation_version,
                     "input": step.input.canonical_json.decode("utf-8"),
+                    **(
+                        {
+                            "plugin_id": step.plugin_id,
+                            "plugin_version": step.plugin_version,
+                        }
+                        if step.plugin_id is not None
+                        else {}
+                    ),
                 }
                 for step in self.steps
             ],
@@ -142,6 +172,10 @@ class _ActiveRun:
     session_token: str = field(repr=False)
     approvals: Mapping[str, ActionApproval] | None = field(repr=False)
     task_approvals: Mapping[str, ActionApproval] | None = field(repr=False)
+    plugin_approvals: Mapping[str, ActionApproval] | None = field(
+        default=None,
+        repr=False,
+    )
     start_at: int = 0
     task_id: str | None = None
     dispatched: bool = False
@@ -163,9 +197,14 @@ class SecureWorkflowRuntimeService(Service):
         poll_interval: float = 0.01,
         step_timeout: float = 300.0,
         prepared_run_ttl_seconds: float = 30.0,
+        plugins: SecurePluginRuntimeService | None = None,
     ) -> None:
-        super().__init__("workflows", dependencies=("execution",))
+        if plugins is not None and not isinstance(plugins, SecurePluginRuntimeService):
+            raise TypeError("plugins must be a SecurePluginRuntimeService or None.")
+        dependencies = ("execution",) if plugins is None else ("execution", "plugins")
+        super().__init__("workflows", dependencies=dependencies)
         self._execution = execution
+        self._plugins = plugins
         self._security = security_service
         self._policy = action_policy
         self._resolve = identity_resolver
@@ -189,7 +228,7 @@ class SecureWorkflowRuntimeService(Service):
         self._closed = False
         if self._database is None:
             return
-        with self._connect() as connection:
+        with closing(self._connect()) as connection, connection:
             connection.execute(
                 "UPDATE workflow_runs SET status=?, task_id=NULL, updated_at=? "
                 "WHERE status IN (?, ?) ",
@@ -245,10 +284,15 @@ class SecureWorkflowRuntimeService(Service):
             raise TypeError("spec must be a WorkflowSpec.")
         identity = self._authenticated(session_token)
         for step in spec.steps:
-            if (
-                self._execution.operation_version(step.operation_id)
-                != step.operation_version
-            ):
+            if step.plugin_id is None:
+                current_version = self._execution.operation_version(step.operation_id)
+            else:
+                current_version = self._validate_plugin_step(
+                    session_token,
+                    step,
+                    require_enabled=False,
+                )
+            if current_version != step.operation_version:
                 raise ValueError("workflow operation or version is not registered.")
         key = (spec.workflow_id, spec.version)
         owner = identity.id
@@ -288,6 +332,7 @@ class SecureWorkflowRuntimeService(Service):
         *,
         approvals: Mapping[str, ActionApproval] | None = None,
         task_approvals: Mapping[str, ActionApproval] | None = None,
+        plugin_approvals: Mapping[str, ActionApproval] | None = None,
         workflow_approval: ActionApproval | None = None,
     ) -> WorkflowRun:
         """Execute sequentially; each step gets a fresh Task admission."""
@@ -297,6 +342,7 @@ class SecureWorkflowRuntimeService(Service):
             version,
             approvals=approvals,
             task_approvals=task_approvals,
+            plugin_approvals=plugin_approvals,
             workflow_approval=workflow_approval,
         )
         self.dispatch(session_token, run.run_id)
@@ -310,6 +356,7 @@ class SecureWorkflowRuntimeService(Service):
         *,
         approvals: Mapping[str, ActionApproval] | None = None,
         task_approvals: Mapping[str, ActionApproval] | None = None,
+        plugin_approvals: Mapping[str, ActionApproval] | None = None,
         workflow_approval: ActionApproval | None = None,
     ) -> WorkflowRun:
         """Authorize and persist a run without starting effectful work."""
@@ -340,6 +387,7 @@ class SecureWorkflowRuntimeService(Service):
                 session_token,
                 approvals,
                 task_approvals,
+                plugin_approvals,
             )
 
         action = ProposedAction(
@@ -422,6 +470,7 @@ class SecureWorkflowRuntimeService(Service):
                         session_token,
                         active.approvals,
                         active.task_approvals,
+                        active.plugin_approvals,
                         active.start_at,
                     ),
                     name=f"Workflow-{run_id[:8]}",
@@ -461,6 +510,7 @@ class SecureWorkflowRuntimeService(Service):
         *,
         approvals: Mapping[str, ActionApproval] | None = None,
         task_approvals: Mapping[str, ActionApproval] | None = None,
+        plugin_approvals: Mapping[str, ActionApproval] | None = None,
     ) -> WorkflowRun:
         """Resume an approval-waiting run and wait for its outcome."""
         if not self.prepare_resume(
@@ -468,6 +518,7 @@ class SecureWorkflowRuntimeService(Service):
             run_id,
             approvals=approvals,
             task_approvals=task_approvals,
+            plugin_approvals=plugin_approvals,
         ):
             result = self.get_run(session_token, run_id)
             if result is None:
@@ -483,6 +534,7 @@ class SecureWorkflowRuntimeService(Service):
         *,
         approvals: Mapping[str, ActionApproval] | None = None,
         task_approvals: Mapping[str, ActionApproval] | None = None,
+        plugin_approvals: Mapping[str, ActionApproval] | None = None,
     ) -> bool:
         """Prepare the next pending step without dispatching it."""
         identity = self._authenticated(session_token)
@@ -506,6 +558,7 @@ class SecureWorkflowRuntimeService(Service):
                 session_token,
                 approvals,
                 task_approvals,
+                plugin_approvals,
                 run.completed_steps,
             )
             self._active[run_id] = active
@@ -520,6 +573,7 @@ class SecureWorkflowRuntimeService(Service):
         session_token: str,
         approvals: Mapping[str, ActionApproval] | None,
         task_approvals: Mapping[str, ActionApproval] | None,
+        plugin_approvals: Mapping[str, ActionApproval] | None,
         start_at: int,
     ) -> WorkflowRun:
         completed = start_at
@@ -533,7 +587,15 @@ class SecureWorkflowRuntimeService(Service):
                 identity = self._authenticated(session_token)
                 if identity is not active.owner:
                     raise PermissionError("workflow owner changed during execution.")
-                current_version = self._execution.operation_version(step.operation_id)
+                current_version = (
+                    self._execution.operation_version(step.operation_id)
+                    if step.plugin_id is None
+                    else self._validate_plugin_step(
+                        session_token,
+                        step,
+                        require_enabled=True,
+                    )
+                )
                 if current_version != step.operation_version:
                     raise PermissionError("workflow operation version changed.")
                 step_input = _with_workflow_metadata(
@@ -561,6 +623,47 @@ class SecureWorkflowRuntimeService(Service):
                     _input_fingerprint(step_input),
                     run.run_id,
                 )
+                if step.plugin_id is not None:
+                    plugin_service = self._plugins
+                    if plugin_service is None or step.plugin_version is None:
+                        raise PermissionError(
+                            "workflow plugin execution is unavailable."
+                        )
+                    try:
+                        plugin_service.execute_operation(
+                            session_token,
+                            step.plugin_id,
+                            step.operation_id,
+                            dict(step_input.kwargs),
+                            approval=(
+                                None
+                                if plugin_approvals is None
+                                else plugin_approvals.get(step.step_id)
+                            ),
+                            cancel_event=active.cancel,
+                        )
+                    except TaskCancelledError as exc:
+                        if active.cancel.is_set():
+                            cancelled_status = (
+                                WorkflowRunStatus.UNCERTAIN
+                                if exc.side_effect_possible
+                                else WorkflowRunStatus.CANCELLED
+                            )
+                            return self._update_run(
+                                run.run_id,
+                                cancelled_status,
+                                None,
+                                completed,
+                            )
+                        raise
+                    completed += 1
+                    self._update_run(
+                        run.run_id,
+                        WorkflowRunStatus.RUNNING,
+                        None,
+                        completed,
+                    )
+                    continue
                 task_id: str | None = None
                 with active.lock:
                     if active.cancel.is_set():
@@ -607,7 +710,7 @@ class SecureWorkflowRuntimeService(Service):
                 else WorkflowRunStatus.FAILED
             )
             return self._update_run(run.run_id, status, None, completed)
-        except TimeoutError:
+        except (TimeoutError, ExecutionTimeoutError, ProcessError):
             return self._update_run(
                 run.run_id, WorkflowRunStatus.UNCERTAIN, None, completed
             )
@@ -706,7 +809,15 @@ class SecureWorkflowRuntimeService(Service):
         step = next((item for item in spec.steps if item.step_id == step_id), None)
         if step is None:
             raise KeyError("workflow step not found.")
-        operation_version = self._execution.operation_version(step.operation_id)
+        operation_version = (
+            self._execution.operation_version(step.operation_id)
+            if step.plugin_id is None
+            else self._validate_plugin_step(
+                session_token,
+                step,
+                require_enabled=False,
+            )
+        )
         if operation_version != step.operation_version:
             raise PermissionError("workflow operation version changed.")
         snapshot = _with_workflow_metadata(
@@ -748,6 +859,30 @@ class SecureWorkflowRuntimeService(Service):
             raise PermissionError("workflow ActionPolicy is unavailable.")
         return self._policy
 
+    def _validate_plugin_step(
+        self,
+        session_token: str,
+        step: WorkflowStep,
+        *,
+        require_enabled: bool,
+    ) -> str:
+        plugin_service = self._plugins
+        if plugin_service is None or step.plugin_id is None:
+            raise PermissionError("workflow plugin execution is unavailable.")
+        metadata = plugin_service.get_plugin(session_token, step.plugin_id)
+        if metadata is None or metadata.version != step.plugin_version:
+            raise PermissionError("workflow plugin version is stale or unavailable.")
+        if require_enabled and metadata.state != "enabled":
+            raise PermissionError("workflow plugin is not enabled.")
+        operation_version = plugin_service.operation_version(
+            session_token,
+            step.plugin_id,
+            step.operation_id,
+        )
+        if operation_version is None:
+            raise PermissionError("workflow plugin operation is unavailable.")
+        return operation_version
+
     @staticmethod
     def _step_action(
         identity: SecurityIdentity,
@@ -756,21 +891,25 @@ class SecureWorkflowRuntimeService(Service):
         operation_version: str,
         snapshot: TaskInput,
     ) -> ProposedAction:
+        arguments: dict[str, object] = {
+            "workflow_id": spec.workflow_id,
+            "workflow_version": spec.version,
+            "workflow_fingerprint": spec.fingerprint,
+            "step_id": step.step_id,
+            "operation_id": step.operation_id,
+            "operation_version": operation_version,
+            "input": json.loads(snapshot.canonical_json),
+        }
+        if step.plugin_id is not None:
+            arguments["plugin_id"] = step.plugin_id
+            arguments["plugin_version"] = step.plugin_version
         return ProposedAction(
             principal_id=identity.id,
             action_type=ActionType.WORKFLOW,
             operation="workflow:step@1",
             resource=f"workflow:{spec.workflow_id}@{spec.version}:step:{step.step_id}",
             origin=ActionOrigin.USER,
-            arguments={
-                "workflow_id": spec.workflow_id,
-                "workflow_version": spec.version,
-                "workflow_fingerprint": spec.fingerprint,
-                "step_id": step.step_id,
-                "operation_id": step.operation_id,
-                "operation_version": operation_version,
-                "input": json.loads(snapshot.canonical_json),
-            },
+            arguments=arguments,
         )
 
     def _wait_task(self, task_id: str, token: str, active: _ActiveRun) -> Any:
@@ -801,7 +940,7 @@ class SecureWorkflowRuntimeService(Service):
         if self._database is None:
             return
         self._database.parent.mkdir(parents=True, exist_ok=True)
-        with self._connect() as connection:
+        with closing(self._connect()) as connection, connection:
             connection.executescript(
                 "CREATE TABLE IF NOT EXISTS secure_workflows ("
                 "workflow_id TEXT NOT NULL, version TEXT NOT NULL, "
@@ -875,7 +1014,7 @@ class SecureWorkflowRuntimeService(Service):
             connection.close()
 
     def _save_run(self, run: WorkflowRun) -> None:
-        with self._connect() as connection:
+        with closing(self._connect()) as connection, connection:
             connection.execute(
                 "INSERT INTO workflow_runs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) "
                 "ON CONFLICT(run_id) DO UPDATE SET status=excluded.status, "
@@ -895,7 +1034,7 @@ class SecureWorkflowRuntimeService(Service):
             )
 
     def _load_run(self, run_id: str) -> WorkflowRun | None:
-        with self._connect() as connection:
+        with closing(self._connect()) as connection, connection:
             row = connection.execute(
                 "SELECT run_id, workflow_id, version, owner_id, status, "
                 "completed_steps, created_at, updated_at, task_id "
@@ -1000,7 +1139,7 @@ class SecureWorkflowRuntimeService(Service):
                 )
             )
             self._runs[run_id] = updated
-        with self._connect() as connection:
+        with closing(self._connect()) as connection, connection:
             connection.execute(
                 "INSERT INTO workflow_history "
                 "(run_id, owner_id, operation, resource, fingerprint, created_at) "
@@ -1040,7 +1179,7 @@ class SecureWorkflowRuntimeService(Service):
         )
         self._policy.audit_recorder.record(event)
         if self._database is not None:
-            with self._connect() as connection:
+            with closing(self._connect()) as connection, connection:
                 connection.execute(
                     "INSERT INTO workflow_history "
                     "(run_id, owner_id, operation, resource, fingerprint, created_at) "

@@ -703,3 +703,52 @@ def test_device_enrollment_without_rule_is_denied() -> None:
 
     assert policy._receipts == {}
 
+
+
+def test_policy_preview_is_read_only_and_reports_low_risk_admission() -> None:
+    policy, registered, recorder = _command_policy()
+    invocation = _invocation(registered)
+
+    preview = policy.preview(registered, invocation.action)
+
+    assert preview.matched is True
+    assert preview.permission_granted is True
+    assert preview.approval_required is False
+    assert preview.executable_without_approval is True
+    assert preview.reason is None
+    assert recorder.events == ()
+
+
+def test_preview_marks_high_risk_action_as_approval_required() -> None:
+    security = SecurityManager()
+    security.grant(Role.USER, Permission.EXECUTE)
+    registered = SecurityIdentity("preview-high", "Preview High", {Role.USER})
+    security.register_identity(
+        registered, SecurityCredentials("preview-high", "test-only")
+    )
+    resource = "capability:example.delete@1"
+    rule = ActionRule(
+        ActionType.CAPABILITY,
+        "capability:example.delete",
+        ActionRisk.HIGH,
+        resource=resource,
+        permission=Permission.EXECUTE,
+    )
+    recorder = InMemoryActionAuditRecorder()
+    policy = ActionPolicy(security, (rule,), audit_recorder=recorder)
+    action = ProposedAction(
+        principal_id=registered.id,
+        action_type=ActionType.CAPABILITY,
+        operation="capability:example.delete",
+        resource=resource,
+        arguments={},
+    )
+
+    preview = policy.preview(registered, action)
+
+    assert preview.matched is True
+    assert preview.permission_granted is True
+    assert preview.approval_required is True
+    assert preview.executable_without_approval is False
+    assert preview.reason == "Explicit action approval is required."
+    assert recorder.events == ()

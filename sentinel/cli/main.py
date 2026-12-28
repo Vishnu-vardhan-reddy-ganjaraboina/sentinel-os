@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Sequence
+from importlib.resources import as_file, files
 from pathlib import Path
 from typing import Any
 
@@ -73,6 +74,10 @@ class CLI:
         self._kernel_control = CLIKernelControl(
             endpoint_registry=kernel_endpoint_registry,
         )
+        # Remote commands default to a fail-closed posture. Legacy plaintext
+        # process control is enabled only when a command explicitly loads a
+        # development configuration.
+        self._remote_runtime_environment: str | None = None
 
     @property
     def process(self) -> ProcessHost | None:
@@ -111,21 +116,34 @@ class CLI:
                 profile_name=args.profile,
             )
 
-        if args.command == "stop":
-            return self._stop()
-
-        if args.command == "status":
-            return self._status()
-
-        if args.command == "health":
+        if args.command in {"stop", "status", "health"}:
+            try:
+                self._remote_runtime_environment = self._load_remote_environment(
+                    args.config
+                )
+            except Exception as exc:
+                print(f"Unable to load deployment configuration: {exc}")
+                return 2
+            if args.command == "stop":
+                return self._stop()
+            if args.command == "status":
+                return self._status()
             return self._health()
 
-        if args.command == "system":
-            return self._kernel_system_command(
-                args.system_command,
-            )
+        if args.command in {"system", "service"}:
+            try:
+                self._remote_runtime_environment = self._load_remote_environment(
+                    args.config
+                )
+            except Exception as exc:
+                print(f"Unable to load deployment configuration: {exc}")
+                return 2
 
-        if args.command == "service":
+            if args.command == "system":
+                return self._kernel_system_command(
+                    args.system_command,
+                )
+
             return self._kernel_service_command(
                 args.service_command,
                 getattr(args, "name", None),
@@ -135,6 +153,23 @@ class CLI:
             f"Unknown command: {args.command}"
         )
         return 2
+
+    @staticmethod
+    def _load_start_configuration(
+        config_path: Path | None,
+    ) -> BootConfiguration:
+        """Load an explicit configuration or the packaged development default."""
+        configuration = BootConfiguration()
+        if config_path is None:
+            packaged_config = files("sentinel").joinpath(
+                "configs",
+                "development.yaml",
+            )
+            with as_file(packaged_config) as config_file:
+                configuration.load(config_file)
+        else:
+            configuration.load(config_path)
+        return configuration
 
     @staticmethod
     def _build_parser() -> argparse.ArgumentParser:
@@ -149,6 +184,19 @@ class CLI:
             required=True,
         )
 
+        def add_remote_config_argument(
+            command_parser: argparse.ArgumentParser,
+        ) -> None:
+            command_parser.add_argument(
+                "--config",
+                type=Path,
+                default=None,
+                help=(
+                    "Deployment configuration. Explicitly select "
+                    "development or production control-plane security."
+                ),
+            )
+
         # ------------------------------------------------------------------
         # Process-level commands
         # ------------------------------------------------------------------
@@ -161,10 +209,10 @@ class CLI:
         start_parser.add_argument(
             "--config",
             type=Path,
-            default=DEFAULT_CONFIG,
+            default=None,
             help=(
-                "Path to the Sentinel YAML configuration "
-                f"(default: {DEFAULT_CONFIG})."
+                "Path to the Sentinel YAML configuration. Defaults to "
+                "the packaged development configuration when omitted."
             ),
         )
 
@@ -174,20 +222,24 @@ class CLI:
             help="Boot profile name.",
         )
 
-        subparsers.add_parser(
-            "stop",
-            help="Stop Sentinel OS.",
-        )
-
-        subparsers.add_parser(
-            "status",
-            help="Show Sentinel OS process status.",
-        )
-
-        subparsers.add_parser(
-            "health",
-            help="Show Sentinel OS process health.",
-        )
+        for command, help_text in (
+            ("stop", "Stop Sentinel OS."),
+            ("status", "Show Sentinel OS process status."),
+            ("health", "Show Sentinel OS process health."),
+        ):
+            command_parser = subparsers.add_parser(
+                command,
+                help=help_text,
+            )
+            command_parser.add_argument(
+                "--config",
+                type=Path,
+                default=None,
+                help=(
+                    "Deployment configuration. Required to enable "
+                    "development-only legacy process control."
+                ),
+            )
 
         # ------------------------------------------------------------------
         # Kernel Control Plane commands
@@ -203,15 +255,17 @@ class CLI:
             required=True,
         )
 
-        system_subparsers.add_parser(
+        system_status_parser = system_subparsers.add_parser(
             "status",
             help="Show Kernel system status.",
         )
+        add_remote_config_argument(system_status_parser)
 
-        system_subparsers.add_parser(
+        system_health_parser = system_subparsers.add_parser(
             "health",
             help="Show Kernel system health.",
         )
+        add_remote_config_argument(system_health_parser)
 
         service_parser = subparsers.add_parser(
             "service",
@@ -223,10 +277,11 @@ class CLI:
             required=True,
         )
 
-        service_subparsers.add_parser(
+        service_list_parser = service_subparsers.add_parser(
             "list",
             help="List Kernel services.",
         )
+        add_remote_config_argument(service_list_parser)
 
         service_status_parser = service_subparsers.add_parser(
             "status",
@@ -237,6 +292,7 @@ class CLI:
             "name",
             help="Kernel service name.",
         )
+        add_remote_config_argument(service_status_parser)
 
         service_start_parser = service_subparsers.add_parser(
             "start",
@@ -247,6 +303,7 @@ class CLI:
             "name",
             help="Kernel service name.",
         )
+        add_remote_config_argument(service_start_parser)
 
         service_stop_parser = service_subparsers.add_parser(
             "stop",
@@ -257,6 +314,7 @@ class CLI:
             "name",
             help="Kernel service name.",
         )
+        add_remote_config_argument(service_stop_parser)
 
 
         # Replace the hidden compatibility parser with the real nested
@@ -270,8 +328,36 @@ class CLI:
             "name",
             help="Kernel service name.",
         )
+        add_remote_config_argument(service_restart_parser)
 
         return parser
+
+    @staticmethod
+    def _load_remote_environment(
+        config_path: Path | None,
+    ) -> str | None:
+        """Load an explicitly supplied deployment mode for remote commands."""
+        if config_path is None:
+            return None
+
+        configuration = BootConfiguration()
+        configuration.load(config_path)
+        value = configuration.get("runtime.environment", None)
+        if not isinstance(value, str) or not value.strip():
+            raise RuntimeError(
+                "runtime.environment must be explicitly set to "
+                "'development' or 'production'."
+            )
+        normalized = value.strip().lower()
+        if normalized not in {"development", "production"}:
+            raise RuntimeError(
+                f"Unsupported runtime.environment: {value!r}."
+            )
+        return normalized
+
+    @property
+    def _remote_requires_secure_control(self) -> bool:
+        return self._remote_runtime_environment != "development"
 
     # ------------------------------------------------------------------
     # Process lifecycle
@@ -279,7 +365,7 @@ class CLI:
 
     def _start(
         self,
-        config_path: Path,
+        config_path: Path | None,
         profile_name: str,
     ) -> int:
         """Start Sentinel OS and keep the process alive."""
@@ -287,13 +373,26 @@ class CLI:
             print("Sentinel OS is already running.")
             return 1
 
-        if self._remote_is_running():
-            print("Sentinel OS is already running.")
-            return 1
-
         try:
-            configuration = BootConfiguration()
-            configuration.load(config_path)
+            configuration = self._load_start_configuration(config_path)
+
+            runtime_environment = configuration.get(
+                "runtime.environment",
+            )
+            if not isinstance(runtime_environment, str):
+                raise RuntimeError(
+                    "runtime.environment must be explicitly set to "
+                    "'development' or 'production'."
+                )
+
+            normalized_environment = runtime_environment.strip().lower()
+            if normalized_environment not in {"development", "production"}:
+                raise RuntimeError(
+                    f"Unsupported runtime.environment: {runtime_environment!r}."
+                )
+
+            self._remote_runtime_environment = normalized_environment
+            production_mode = normalized_environment == "production"
 
             log_file_setting = configuration.get(
                 "logging.file",
@@ -310,6 +409,11 @@ class CLI:
             )
 
             profile = BootProfile(name=profile_name)
+
+            if self._remote_is_running():
+                print("Sentinel OS is already running.")
+                return 1
+
             infrastructure_configuration = configuration.configuration
             authentication_enabled = infrastructure_configuration.get(
                 "control_plane.authentication.enabled",
@@ -331,11 +435,17 @@ class CLI:
             process = ProcessHost(
                 boot_manager,
                 endpoint_registry=self._endpoint_registry,
+                enable_control_server=not production_mode,
             )
             self._process = process
 
             result = process.start()
             print(result.message)
+            if production_mode:
+                print(
+                    "Production mode: unauthenticated process control is "
+                    "disabled. Use Ctrl+C in this console for shutdown."
+                )
 
             try:
                 process.wait()
@@ -385,15 +495,35 @@ class CLI:
             print(result.message)
             return 0
 
-        client = self._remote_client()
+        client = (
+            self._remote_client()
+            if self._remote_runtime_environment == "development"
+            else None
+        )
 
         if client is None:
+            if self._kernel_control.endpoint_registry.registered:
+                print(
+                    "Remote process shutdown is disabled for this "
+                    "deployment. Use Ctrl+C in the foreground Sentinel "
+                    "console."
+                )
+                return 1
+
             print("Sentinel OS is not running.")
             return 1
 
         try:
             success, _data, error = client.stop()
         except Exception as exc:
+            if self._kernel_control.endpoint_registry.registered:
+                print(
+                    "Remote process shutdown is disabled for this "
+                    "deployment. Use Ctrl+C in the foreground Sentinel "
+                    "console."
+                )
+                return 1
+
             print(
                 f"Unable to contact Sentinel OS: {exc}"
             )
@@ -421,9 +551,16 @@ class CLI:
             )
             return 0
 
-        client = self._remote_client()
+        client = (
+            self._remote_client()
+            if self._remote_runtime_environment == "development"
+            else None
+        )
 
         if client is None:
+            if self._kernel_control.endpoint_registry.registered:
+                return self._kernel_system_command("status")
+
             print("Sentinel OS: stopped")
             return 0
 
@@ -431,6 +568,8 @@ class CLI:
             success, data, error = client.status()
         except Exception:
             self._endpoint_registry.clear_if_stale()
+            if self._kernel_control.endpoint_registry.registered:
+                return self._kernel_system_command("status")
             print("Sentinel OS: stopped")
             return 0
 
@@ -465,9 +604,16 @@ class CLI:
 
             return 0 if health["healthy"] else 1
 
-        client = self._remote_client()
+        client = (
+            self._remote_client()
+            if self._remote_runtime_environment == "development"
+            else None
+        )
 
         if client is None:
+            if self._kernel_control.endpoint_registry.registered:
+                return self._kernel_system_command("health")
+
             print(
                 "Sentinel OS: stopped\n"
                 "Healthy: false"
@@ -478,6 +624,8 @@ class CLI:
             success, data, error = client.health()
         except Exception:
             self._endpoint_registry.clear_if_stale()
+            if self._kernel_control.endpoint_registry.registered:
+                return self._kernel_system_command("health")
 
             print(
                 "Sentinel OS: stopped\n"
@@ -531,6 +679,7 @@ class CLI:
         try:
             result = self._kernel_control.execute(
                 kernel_command,
+                require_secure=self._remote_requires_secure_control,
             )
         except Exception as exc:
             print(
@@ -569,6 +718,7 @@ class CLI:
             result = self._kernel_control.execute(
                 kernel_command,
                 data,
+                require_secure=self._remote_requires_secure_control,
             )
         except Exception as exc:
             print(
@@ -620,23 +770,66 @@ class CLI:
             port=endpoint.port,
         )
 
+    def _kernel_remote_is_running(self) -> bool:
+        """Check for a running instance through the Kernel Control Plane.
+
+        A registered endpoint that cannot be verified is not evidence that
+        Sentinel is stopped. Fail closed so startup cannot create a second
+        instance after an authentication, TLS, or connection failure.
+        """
+        if not self._kernel_control.endpoint_registry.registered:
+            return False
+
+        try:
+            result = self._kernel_control.execute(
+                KernelCommand.SYSTEM_STATUS,
+                require_secure=self._remote_requires_secure_control,
+            )
+        except Exception as exc:
+            raise RuntimeError(
+                "Unable to verify the existing Sentinel instance through "
+                "the Kernel Control Plane; refusing to start another instance."
+            ) from exc
+
+        if result.success is not True:
+            raise RuntimeError(
+                "Kernel Control Plane status verification failed; "
+                "refusing to start another instance."
+            )
+
+        if (
+            not isinstance(result.data, dict)
+            or not isinstance(result.data.get("services"), list)
+            or type(result.data.get("service_count")) is not int
+            or result.data["service_count"] < 0
+        ):
+            raise RuntimeError(
+                "Kernel Control Plane returned an invalid system-status "
+                "response; refusing to start another instance."
+            )
+
+        return True
+
     def _remote_is_running(self) -> bool:
         """Determine whether another Sentinel instance is running."""
+        if self._remote_runtime_environment != "development":
+            return self._kernel_remote_is_running()
+
         client = self._remote_client()
 
         if client is None:
-            return False
+            return self._kernel_remote_is_running()
 
         try:
             success, data, _error = client.status()
         except Exception:
             self._endpoint_registry.clear_if_stale()
-            return False
+            return self._kernel_remote_is_running()
 
-        return (
-            success is True
-            and data.get("running") is True
-        )
+        if success is True and data.get("running") is True:
+            return True
+
+        return self._kernel_remote_is_running()
 
 
 def main(

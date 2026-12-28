@@ -7,6 +7,7 @@ from __future__ import annotations
 import os
 import sqlite3
 import stat
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -26,6 +27,9 @@ from sentinel.storage.serializers import JsonSerializer
 _DATABASE_LOCKS: dict[Path, RLock] = {}
 _DATABASE_LOCKS_GUARD = RLock()
 
+_SQLITE_CONNECT_TIMEOUT_SECONDS = 30.0
+_SQLITE_WAL_RETRY_SECONDS = 10.0
+
 
 class SQLiteBackend(StorageBackend):
     """
@@ -39,7 +43,10 @@ class SQLiteBackend(StorageBackend):
         self,
         database: str | Path,
     ) -> None:
-        self._database = Path(database).expanduser().resolve()
+        requested_database = Path(database).expanduser()
+        # Resolve trusted parent components, but preserve the final component
+        # so that lstat/O_NOFOLLOW can detect a final-component link.
+        self._database = requested_database.parent.resolve() / requested_database.name
         self._connection: sqlite3.Connection | None = None
         self._connection_identity: tuple[int, int] | None = None
 
@@ -61,30 +68,91 @@ class SQLiteBackend(StorageBackend):
 
         self.connect()
 
+    @staticmethod
+    def _is_reparse_point(file_stat: os.stat_result) -> bool:
+        """Return whether a Windows filesystem entry is a reparse point."""
+        attributes = getattr(file_stat, "st_file_attributes", 0)
+        reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+        return bool(attributes & reparse_flag)
+
+    def _validated_path_identity(self) -> tuple[int, int]:
+        """Return identity only for a regular, non-link database file."""
+        try:
+            file_stat = self._database.lstat()
+        except OSError as exc:
+            raise StorageConnectionError(
+                "SQLite database path could not be inspected safely."
+            ) from exc
+
+        if stat.S_ISLNK(file_stat.st_mode) or self._is_reparse_point(file_stat):
+            raise StorageConnectionError(
+                "SQLite database path must not be a symlink or reparse point."
+            )
+        if not stat.S_ISREG(file_stat.st_mode):
+            raise StorageConnectionError(
+                "SQLite database target must be a regular file."
+            )
+        return file_stat.st_dev, file_stat.st_ino
+
     def _precreate_database_file(self) -> tuple[int, int]:
-        """Open the resolved target without following a final-component symlink."""
+        """Create/open the database and verify its path and descriptor identity."""
         nofollow = getattr(os, "O_NOFOLLOW", 0)
+        binary = getattr(os, "O_BINARY", 0)
         try:
             created = False
+
+            try:
+                existing = self._database.lstat()
+            except FileNotFoundError:
+                existing = None
+
+            if existing is not None:
+                if (
+                    stat.S_ISLNK(existing.st_mode)
+                    or self._is_reparse_point(existing)
+                    or not stat.S_ISREG(existing.st_mode)
+                ):
+                    raise StorageConnectionError(
+                        "SQLite database path must be a regular, non-link file."
+                    )
+
             try:
                 descriptor = os.open(
                     self._database,
-                    os.O_CREAT | os.O_EXCL | os.O_RDWR | nofollow,
+                    os.O_CREAT | os.O_EXCL | os.O_RDWR | nofollow | binary,
                     0o600,
                 )
                 created = True
             except FileExistsError:
-                descriptor = os.open(self._database, os.O_RDONLY | nofollow)
+                descriptor = os.open(
+                    self._database,
+                    os.O_RDONLY | nofollow | binary,
+                )
+
             try:
                 if created:
                     os.fsync(descriptor)
 
-                file_stat = os.fstat(descriptor)
-                if not stat.S_ISREG(file_stat.st_mode):
+                descriptor_stat = os.fstat(descriptor)
+                if not stat.S_ISREG(descriptor_stat.st_mode):
                     raise StorageConnectionError(
-                        "SQLite database target must be a regular file."
+                        "SQLite database descriptor is not a regular file."
                     )
-                return file_stat.st_dev, file_stat.st_ino
+
+                path_identity = self._validated_path_identity()
+                descriptor_identity = (
+                    descriptor_stat.st_dev,
+                    descriptor_stat.st_ino,
+                )
+                if path_identity != descriptor_identity:
+                    raise StorageConnectionError(
+                        "SQLite database path changed while opening the file."
+                    )
+
+                if created and os.name != "nt":
+                    os.fchmod(descriptor, 0o600)
+
+                return descriptor_identity
             finally:
                 os.close(descriptor)
         except StorageConnectionError:
@@ -93,6 +161,34 @@ class SQLiteBackend(StorageBackend):
             raise StorageConnectionError(
                 "SQLite database file could not be opened safely."
             ) from exc
+
+    def _enable_wal_mode(self, connection: sqlite3.Connection) -> None:
+        """Enable WAL mode, retrying only transient lock contention."""
+        deadline = time.monotonic() + _SQLITE_WAL_RETRY_SECONDS
+        delay = 0.025
+
+        while True:
+            try:
+                cursor = connection.execute("PRAGMA journal_mode = WAL")
+                row = cursor.fetchone()
+                if row is None or str(row[0]).lower() != "wal":
+                    raise StorageConnectionError(
+                        "SQLite did not confirm WAL journal mode."
+                    )
+                return
+            except sqlite3.OperationalError as exc:
+                message = str(exc).lower()
+                if "locked" not in message and "busy" not in message:
+                    raise
+
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise StorageConnectionError(
+                        "Timed out waiting to enable SQLite WAL mode."
+                    ) from exc
+
+                time.sleep(min(delay, remaining))
+                delay = min(delay * 2, 0.5)
 
     def connect(self) -> None:
         """
@@ -107,11 +203,16 @@ class SQLiteBackend(StorageBackend):
                 identity_before = self._precreate_database_file()
                 connection = sqlite3.connect(
                     self._database,
+                    timeout=_SQLITE_CONNECT_TIMEOUT_SECONDS,
                     check_same_thread=False,
                 )
 
+                connection.execute(
+                    f"PRAGMA busy_timeout = "
+                    f"{int(_SQLITE_CONNECT_TIMEOUT_SECONDS * 1000)}"
+                )
                 connection.execute("PRAGMA foreign_keys = ON")
-                connection.execute("PRAGMA journal_mode = WAL")
+                self._enable_wal_mode(connection)
                 connection.execute("PRAGMA synchronous = NORMAL")
 
                 connection.execute(
@@ -361,12 +462,13 @@ class SQLiteBackend(StorageBackend):
                 ) from exc
 
     def _filesystem_identity(self) -> tuple[int, int] | None:
-        'Return the current database file identity, if it exists.'
+        """Return the current validated database file identity, if it exists."""
         try:
-            stat = self._database.stat()
-        except FileNotFoundError:
-            return None
-        return stat.st_dev, stat.st_ino
+            return self._validated_path_identity()
+        except StorageConnectionError as exc:
+            if isinstance(exc.__cause__, FileNotFoundError):
+                return None
+            raise
 
     def maintenance_identity(self) -> str:
         'Return the identity of the currently connected database target.'

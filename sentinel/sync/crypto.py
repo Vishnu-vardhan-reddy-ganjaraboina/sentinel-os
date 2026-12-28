@@ -1,4 +1,4 @@
-﻿"""Ed25519 signing helpers for Sentinel synchronization messages."""
+"""Ed25519 signing helpers for Sentinel synchronization messages."""
 
 from __future__ import annotations
 

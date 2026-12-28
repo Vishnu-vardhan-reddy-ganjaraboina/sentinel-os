@@ -2,12 +2,43 @@
 
 from __future__ import annotations
 
+import os
 import sqlite3
+import tempfile
+import time
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from threading import Lock
 
 from sentinel.memory.persistent_store import PersistentMemoryStore
+
+_RESTORE_PUBLICATION_LOCKS_GUARD = Lock()
+_RESTORE_PUBLICATION_LOCKS: dict[Path, Lock] = {}
+
+def _restore_publication_lock(target: Path) -> Lock:
+    with _RESTORE_PUBLICATION_LOCKS_GUARD:
+        lock = _RESTORE_PUBLICATION_LOCKS.get(target)
+        if lock is None:
+            lock = Lock()
+            _RESTORE_PUBLICATION_LOCKS[target] = lock
+        return lock
+
+
+def _replace_restore_target(temporary: Path, target: Path) -> None:
+    """Publish a restore, retrying transient Windows file-lock errors."""
+    max_attempts = 8
+    for attempt in range(max_attempts):
+        try:
+            temporary.replace(target)
+            return
+        except OSError as exc:
+            winerror = getattr(exc, "winerror", None)
+            transient_windows_error = os.name == "nt" and winerror in {5, 32, 33}
+            if not transient_windows_error or attempt == max_attempts - 1:
+                raise
+            time.sleep(min(0.01 * (2**attempt), 0.2))
+
 
 
 @dataclass(frozen=True, slots=True)
@@ -118,6 +149,7 @@ class MemoryLifecycle:
         source, target = Path(backup).resolve(), Path(destination).resolve()
         if not source.is_file() or source == target:
             raise ValueError("backup must exist and differ from restore destination")
+
         check = sqlite3.connect(f"{source.as_uri()}?mode=ro", uri=True)
         try:
             valid = check.execute("PRAGMA integrity_check").fetchone() == ("ok",)
@@ -133,21 +165,55 @@ class MemoryLifecycle:
                 )
         finally:
             check.close()
+
         target.parent.mkdir(parents=True, exist_ok=True)
-        temporary = target.with_suffix(target.suffix + ".restore-tmp")
-        if temporary.exists():
-            temporary.unlink()
-        src, dst = (
-            sqlite3.connect(f"{source.as_uri()}?mode=ro", uri=True),
-            sqlite3.connect(temporary),
+
+        # Each restore owns a unique temporary file on the destination filesystem.
+        descriptor, temporary_name = tempfile.mkstemp(
+            prefix=f".{target.name}.",
+            suffix=".restore-tmp",
+            dir=target.parent,
         )
+        os.close(descriptor)
+        temporary = Path(temporary_name)
+
         try:
-            src.backup(dst)
+            src = sqlite3.connect(f"{source.as_uri()}?mode=ro", uri=True)
+            try:
+                dst = sqlite3.connect(temporary)
+                try:
+                    src.backup(dst)
+                finally:
+                    dst.close()
+            finally:
+                src.close()
+
+            # Validate the copied database before publishing it.
+            verify = sqlite3.connect(
+                f"{temporary.resolve().as_uri()}?mode=ro", uri=True
+            )
+            try:
+                valid = verify.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+                tables = {
+                    row[0]
+                    for row in verify.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table'"
+                    )
+                }
+                if not valid or "storage" not in tables:
+                    raise RuntimeError(
+                        "Restored copy is not a valid Sentinel SQLite storage database"
+                    )
+            finally:
+                verify.close()
+
+            # Serialize publication to the same destination within this process.
+            publication_lock = _restore_publication_lock(target)
+            with publication_lock:
+                _replace_restore_target(temporary, target)
+            return target
         finally:
-            dst.close()
-            src.close()
-        temporary.replace(target)
-        return target
+            temporary.unlink(missing_ok=True)
 
     @staticmethod
     def compact_sqlite(database: str | Path) -> None:

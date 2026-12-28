@@ -655,3 +655,56 @@ def test_endpoint_removal_failure_still_stops_boot_manager(
     assert boot_manager_stop_called is True
     assert host.state == ProcessState.FAILED
     assert host.running is False
+
+
+def test_production_process_host_disables_unauthenticated_control_endpoint(
+    tmp_path: Path,
+) -> None:
+    class ForbiddenRegistry(ControlEndpointRegistry):
+        def clear_if_stale(self) -> bool:
+            raise AssertionError("disabled control endpoint touched registry")
+
+        def exists(self) -> bool:
+            raise AssertionError("disabled control endpoint touched registry")
+
+        def save(self, endpoint) -> None:  # type: ignore[override]
+            raise AssertionError("disabled control endpoint published registry")
+
+        def remove(self) -> None:
+            raise AssertionError("disabled control endpoint touched registry")
+
+    registry = ForbiddenRegistry(tmp_path / "control.json")
+    host = ProcessHost(
+        make_boot_manager(),
+        endpoint_registry=registry,
+        enable_control_server=False,
+    )
+
+    assert host.control_server_enabled is False
+    assert host.control_server.running is False
+
+    host.start()
+
+    try:
+        assert host.running is True
+        assert host.control_server.running is False
+        health = host.health()
+        assert health["healthy"] is True
+        assert health["control"]["enabled"] is False
+        assert health["control"]["running"] is False
+        assert health["endpoint"]["enabled"] is False
+        assert health["endpoint"]["registered"] is False
+    finally:
+        host.stop()
+
+    assert host.running is False
+    assert host.control_server.running is False
+
+
+@pytest.mark.parametrize("value", [None, 0, 1, "false"])
+def test_enable_control_server_requires_boolean(value: object) -> None:
+    with pytest.raises(TypeError, match="enable_control_server"):
+        ProcessHost(
+            make_boot_manager(),
+            enable_control_server=value,  # type: ignore[arg-type]
+        )

@@ -1,8 +1,11 @@
+import base64
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
 import pytest
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from sentinel.automation.secure_runtime import SecureWorkflowRuntimeService
 from sentinel.brain.reasoning import ReasoningEvidence, ReasoningProvider
@@ -16,6 +19,7 @@ from sentinel.knowledge.vector_store import InMemoryVectorStore
 from sentinel.memory.runtime import MemoryRuntimeService
 from sentinel.memory.service import MemoryService
 from sentinel.orchestration.runtime import OrchestrationRuntimeService
+from sentinel.plugins.manifest import hash_module_source
 from sentinel.plugins.secure_runtime import SecurePluginRuntimeService
 from sentinel.runtime import Runtime, RuntimeComposer
 from sentinel.security.action_policy import (
@@ -26,7 +30,9 @@ from sentinel.security.action_policy import (
 )
 from sentinel.security.approval import SQLiteApprovalService
 from sentinel.security.audit import SQLiteActionAuditRecorder
-from sentinel.security.constants import Permission
+from sentinel.security.constants import Permission, Role
+from sentinel.security.credentials import SecurityCredentials
+from sentinel.security.identity import SecurityIdentity
 from sentinel.security.service import SecurityService
 from sentinel.sync.key_provider import SigningKeyProvider
 from sentinel.sync.secure_runtime import SecureSyncRuntimeService
@@ -39,6 +45,7 @@ def test_runtime_composer_creates_core_runtime() -> None:
     assert len(runtime) == 8
     assert runtime.isolated_worker is not None
     assert runtime.isolated_worker.action_policy is None
+    assert runtime.plugins.health()["trusted_versions"] == 0
 
     services = runtime.services
 
@@ -48,28 +55,107 @@ def test_runtime_composer_creates_core_runtime() -> None:
     )
     assert isinstance(
         services[1],
-        SecureWorkflowRuntimeService,
+        SecurePluginRuntimeService,
     )
     assert isinstance(
         services[2],
-        SecureSchedulerRuntimeService,
+        SecureWorkflowRuntimeService,
     )
     assert isinstance(
         services[3],
-        OrchestrationRuntimeService,
+        SecureSchedulerRuntimeService,
     )
     assert isinstance(
         services[4],
-        MemoryRuntimeService,
+        OrchestrationRuntimeService,
     )
     assert isinstance(
         services[5],
-        KnowledgeRuntimeService,
+        MemoryRuntimeService,
     )
-    assert isinstance(services[6], SecurePluginRuntimeService)
-    assert runtime.plugins is services[6]
+    assert isinstance(services[6], KnowledgeRuntimeService)
+    assert runtime.plugins is services[1]
     assert isinstance(services[7], SecureDeviceRuntimeService)
     assert runtime.devices is services[7]
+
+
+def test_runtime_composes_explicit_plugin_trust_and_revocation() -> None:
+    configuration = Configuration.from_dict(
+        {
+            "plugins": {
+                "trusted_plugins": [
+                    {
+                        "plugin_id": "secure-test",
+                        "version": "1.0.0",
+                        "hooks": {
+                            "load": (
+                                "tests.execution.worker_fixtures:plugin_hook"
+                            )
+                        },
+                        "hook_hashes": {
+                            "load": hash_module_source(
+                                "tests.execution.worker_fixtures"
+                            )
+                        },
+                    }
+                ],
+                "revoked_plugins": [
+                    {"plugin_id": "secure-test", "version": "1.0.0"}
+                ],
+            }
+        }
+    )
+
+    runtime = RuntimeComposer(configuration=configuration).compose()
+
+    assert runtime.plugins.health()["trusted_versions"] == 1
+    assert runtime.plugins.health()["revoked_versions"] == 1
+
+
+def test_runtime_loads_public_plugin_publisher_keys_only() -> None:
+    private_key = Ed25519PrivateKey.generate()
+    public_key = private_key.public_key().public_bytes(
+        serialization.Encoding.Raw,
+        serialization.PublicFormat.Raw,
+    )
+    trust = RuntimeComposer._create_plugin_publisher_trust_store(
+        Configuration.from_dict(
+            {
+                "plugins": {
+                    "trusted_publishers": [
+                        {
+                            "publisher_id": "example-publisher",
+                            "key_id": "release-1",
+                            "public_key": base64.b64encode(public_key).decode("ascii"),
+                            "allowed_plugins": ["example-plugin"],
+                        }
+                    ]
+                }
+            }
+        )
+    )
+    assert trust.key_count() == 1
+
+    with pytest.raises(ValueError, match="fields"):
+        RuntimeComposer._create_plugin_publisher_trust_store(
+            Configuration.from_dict(
+                {
+                    "plugins": {
+                        "trusted_publishers": [
+                            {
+                                "publisher_id": "example-publisher",
+                                "key_id": "release-1",
+                                "public_key": base64.b64encode(public_key).decode(
+                                    "ascii"
+                                ),
+                                "allowed_plugins": ["example-plugin"],
+                                "private_key": "must-not-be-configured",
+                            }
+                        ]
+                    }
+                }
+            )
+        )
 
 
 def test_runtime_declares_orchestration_dependencies() -> None:
@@ -283,8 +369,15 @@ def test_runtime_exposes_reasoning_only_when_explicitly_enabled() -> None:
         _ = runtime.brain
 
 
-def test_runtime_wires_configured_model_to_proposal_only_brain_service() -> None:
+def test_runtime_wires_configured_model_through_authenticated_policy_boundary(
+    tmp_path: Path,
+) -> None:
     class FakeReasoningProvider(ReasoningProvider):
+        provider_id = "openai-compatible"
+        endpoint = "http://localhost:8080/v1/chat/completions"
+        model = "test-model"
+        configuration_revision = "test-revision"
+
         def generate(
             self,
             question: str,
@@ -310,22 +403,103 @@ def test_runtime_wires_configured_model_to_proposal_only_brain_service() -> None
         }
     )
 
+    security_service = SecurityService()
+    security_service.grant(Role.USER, {Permission.EXECUTE})
+    identity = SecurityIdentity("brain-user", "Brain User", {Role.USER})
+    credentials = SecurityCredentials("brain-user", "brain-secret")
+    security_service.register_identity(identity, credentials)
+    session = security_service.create_session(credentials)
+    assert session is not None
+    audit = SQLiteActionAuditRecorder(tmp_path / "brain-audit.sqlite3")
+    action_policy = ActionPolicy(
+        security_service.security_manager,
+        (
+            ActionRule(
+                action_type=ActionType.PROVIDER,
+                operation="reasoning:openai-compatible@1",
+                risk=ActionRisk.LOW,
+                resource=FakeReasoningProvider.endpoint,
+                permission=Permission.EXECUTE,
+                argument_schema={
+                    "type": "object",
+                    "required": [
+                        "provider",
+                        "model",
+                        "configuration_revision",
+                        "disclosure_scope",
+                        "request_fingerprint",
+                        "evidence_count",
+                        "correlation_id",
+                    ],
+                    "properties": {
+                        "provider": {"const": "openai-compatible"},
+                        "model": {"const": "test-model"},
+                        "configuration_revision": {"const": "test-revision"},
+                        "disclosure_scope": {"const": "private_user_input"},
+                        "request_fingerprint": {"type": "string", "minLength": 64},
+                        "evidence_count": {"const": 0},
+                        "correlation_id": {"type": "string", "minLength": 1},
+                    },
+                    "additionalProperties": False,
+                },
+            ),
+        ),
+        audit_recorder=audit,
+    )
+
     with patch(
         "sentinel.runtime.OpenAICompatibleReasoningProvider",
         return_value=FakeReasoningProvider(),
     ) as provider_factory:
-        runtime = RuntimeComposer(configuration=configuration).compose()
+        runtime = RuntimeComposer(
+            configuration=configuration,
+            security_service=security_service,
+            action_policy=action_policy,
+        ).compose()
 
     provider_factory.assert_called_once()
     result = runtime.brain.reason(
         "What happened?",
-        memories=["The local event was recorded."],
+        session_token=session.token,
     )
     assert result.answer == "Answer to What happened?"
     assert result.steps == ("Use supplied evidence.",)
-    assert result.evidence[0].source == "memory"
-    assert result.evidence[0].content == "The local event was recorded."
+    assert result.evidence == ()
     assert not hasattr(result, "capability_id")
+    assert [event.phase for event in audit.events] == [
+        "authorized",
+        "admission_authorized",
+        "execution_started",
+        "completed",
+    ]
+
+
+def test_runtime_brain_rejects_legacy_unauthenticated_provider_call(
+    tmp_path: Path,
+) -> None:
+    from sentinel.brain.runtime import BrainRuntimeService
+    from sentinel.security.action_policy import ActionPolicyError
+
+    class FakeReasoningProvider(ReasoningProvider):
+        provider_id = "openai-compatible"
+        endpoint = "https://provider.example/v1/chat/completions"
+        model = "test-model"
+        configuration_revision = "test-revision"
+
+        def generate(
+            self,
+            question: str,
+            evidence: tuple[ReasoningEvidence, ...],
+        ) -> dict[str, Any]:
+            raise AssertionError("unauthenticated call reached provider")
+
+    service = BrainRuntimeService(
+        FakeReasoningProvider(),
+        security_service=SecurityService(),
+        action_policy=None,
+    )
+    with pytest.raises(ActionPolicyError, match="not configured"):
+        service.reason("Question")
 
 
 def test_runtime_rejects_enabled_reasoning_without_model() -> None:
@@ -725,3 +899,125 @@ def test_runtime_local_only_mode_is_explicit_opt_in() -> None:
     assert runtime.memory.memory.access_mode is MemoryAccessMode.LOCAL_ONLY
     runtime.memory.create("local-note", "local-only")
     assert runtime.memory.get("local-note").content == "local-only"
+
+
+def test_operational_databases_are_separate_from_security_audit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from sentinel.infrastructure.configuration import Configuration
+    from sentinel.runtime import RuntimeComposer
+
+    monkeypatch.chdir(tmp_path)
+    root = tmp_path / "data"
+    configuration = Configuration.from_dict(
+        {
+            "runtime": {"environment": "production", "data_directory": str(root)},
+        }
+    )
+    workflow, scheduler = RuntimeComposer._resolve_operational_databases(
+        configuration, audit_database=root / "action-audit.sqlite3"
+    )
+
+    assert workflow == root / "sentinel-workflows.sqlite3"
+    assert scheduler == root / "sentinel-scheduler.sqlite3"
+    assert workflow != scheduler
+    assert workflow != root / "action-audit.sqlite3"
+
+
+def test_operational_database_resolution_rejects_legacy_state_in_audit_db(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sqlite3
+    from contextlib import closing
+
+    from sentinel.infrastructure.configuration import Configuration
+    from sentinel.runtime import RuntimeComposer
+
+    monkeypatch.chdir(tmp_path)
+    audit = tmp_path / "action-audit.sqlite3"
+    with closing(sqlite3.connect(audit)) as connection, connection:
+        connection.execute("CREATE TABLE secure_workflows (id TEXT)")
+    configuration = Configuration.from_dict(
+        {"runtime": {"environment": "production", "data_directory": str(tmp_path)}}
+    )
+
+    with pytest.raises(RuntimeError, match="verified data migration"):
+        RuntimeComposer._resolve_operational_databases(
+            configuration, audit_database=audit
+        )
+
+
+def test_production_memory_requires_encrypted_persistent_backend() -> None:
+    from sentinel.infrastructure.configuration import Configuration
+    from sentinel.runtime import RuntimeComposer
+
+    configuration = Configuration.from_dict(
+        {"runtime": {"environment": "production"}}
+    )
+    composer = RuntimeComposer(configuration=configuration)
+
+    with pytest.raises(RuntimeError, match="encrypted_sqlite"):
+        composer._create_memory_service(configuration)
+
+
+def test_production_runtime_rejects_local_only_memory_access_mode() -> None:
+    from sentinel.infrastructure.configuration import Configuration
+    from sentinel.memory.access import MemoryAccessMode
+    from sentinel.runtime import RuntimeComposer
+
+    configuration = Configuration.from_dict(
+        {"runtime": {"environment": "production"}}
+    )
+    composer = RuntimeComposer(
+        configuration=configuration,
+        memory_access_mode=MemoryAccessMode.LOCAL_ONLY,
+    )
+
+    with pytest.raises(RuntimeError, match="secure memory access mode"):
+        composer.compose()
+
+
+def test_production_memory_uses_keyring_encrypted_owner_store(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+    from types import SimpleNamespace
+
+    from cryptography.fernet import Fernet
+
+    from sentinel.infrastructure.configuration import Configuration
+    from sentinel.memory.service import MemoryService
+    from sentinel.runtime import RuntimeComposer
+
+    key = Fernet.generate_key().decode("ascii")
+    monkeypatch.setitem(
+        sys.modules,
+        "keyring",
+        SimpleNamespace(
+            get_password=lambda service, username: key,
+            get_keyring=lambda: SimpleNamespace(priority=1),
+        ),
+    )
+    configuration = Configuration.from_dict(
+        {
+            "runtime": {
+                "environment": "production",
+                "data_directory": str(tmp_path),
+            },
+            "memory": {"backend": "encrypted_sqlite"},
+        }
+    )
+
+    memory = RuntimeComposer(configuration=configuration)._create_memory_service(
+        configuration
+    )
+
+    try:
+        assert isinstance(memory, MemoryService)
+        assert memory.has_encrypted_persistent_storage
+        memory._configure_access_mode(memory.access_mode.__class__.SECURE)
+        assert memory.access_mode.value == "secure"
+        assert (tmp_path / "sentinel-memory.sqlite3").is_file()
+    finally:
+        memory.close()

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from datetime import UTC, datetime
 
 import pytest
@@ -52,7 +53,7 @@ def test_sqlite_action_audit_detects_row_tampering(tmp_path) -> None:
     database = tmp_path / "actions.sqlite3"
     recorder = SQLiteActionAuditRecorder(database)
     recorder.record(event(1))
-    with sqlite3.connect(database) as connection:
+    with closing(sqlite3.connect(database)) as connection, connection:
         connection.execute(
             "UPDATE action_audit SET event_json = ? WHERE sequence = 1",
             ('{"operation":"altered"}',),
@@ -65,7 +66,7 @@ def test_sqlite_action_audit_refuses_to_append_after_tampering(tmp_path) -> None
     database = tmp_path / "actions.sqlite3"
     recorder = SQLiteActionAuditRecorder(database)
     recorder.record(event(1))
-    with sqlite3.connect(database) as connection:
+    with closing(sqlite3.connect(database)) as connection, connection:
         connection.execute(
             "UPDATE action_audit SET event_json = ? WHERE sequence = 1",
             ('{"operation":"altered"}',),
@@ -116,6 +117,24 @@ def test_sqlite_action_audit_serializes_concurrent_writers(tmp_path) -> None:
 
     assert len(recorders[0].events) == 64
     assert recorders[0].verify_integrity()
+
+
+def test_production_policy_allows_empty_rules_only_with_explicit_deny_all_flag(
+    tmp_path,
+) -> None:
+    security = SecurityManager()
+    recorder = SQLiteActionAuditRecorder(tmp_path / "deny-all.sqlite3")
+
+    policy = create_production_action_policy(
+        security,
+        (),
+        tmp_path / "deny-all.sqlite3",
+        audit_recorder=recorder,
+        allow_empty=True,
+    )
+
+    assert policy.rules == ()
+    assert policy.audit_recorder is recorder
 
 
 def test_production_policy_requires_explicit_rules_and_high_risk_approval(
@@ -196,3 +215,15 @@ def test_policy_lifecycle_persists_correlation_without_raw_arguments(tmp_path) -
         encoding="utf-8", errors="ignore"
     )
     assert recorder.verify_integrity()
+
+
+def test_production_policy_rejects_relative_audit_database_path() -> None:
+    security = SecurityManager()
+    rule = ActionRule(
+        ActionType.CAPABILITY,
+        "capability:example.read",
+        risk=ActionRisk.LOW,
+        resource="capability:example.read@1",
+    )
+    with pytest.raises(ValueError, match="absolute filesystem path"):
+        create_production_action_policy(security, (rule,), "relative/audit.sqlite3")

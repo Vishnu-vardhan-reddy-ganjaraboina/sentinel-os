@@ -51,6 +51,7 @@ class ControlPlaneTransportServer:
         max_total_connections_per_minute: int = 300,
         max_active_workers: int = 64,
         ssl_context: ssl.SSLContext | None = None,
+        allow_unauthenticated_read_only: bool = True,
     ) -> None:
         if not isinstance(control_plane, ControlPlane):
             raise TypeError("control_plane must be a ControlPlane.")
@@ -59,6 +60,8 @@ class ControlPlaneTransportServer:
             ssl_context, ssl.SSLContext
         ):
             raise TypeError("ssl_context must be an SSLContext or None.")
+        if not isinstance(allow_unauthenticated_read_only, bool):
+            raise TypeError("allow_unauthenticated_read_only must be a Boolean.")
 
         from sentinel.control_plane.security_authorizer import (
             SecurityControlAuthorizer,
@@ -120,6 +123,7 @@ class ControlPlaneTransportServer:
         self._control_plane = control_plane
         self._ssl_context = ssl_context
         self._security_backed = security_backed
+        self._allow_unauthenticated_read_only = allow_unauthenticated_read_only
         self._host = host
         self._port = port
         self._listen_backlog = listen_backlog
@@ -232,18 +236,19 @@ class ControlPlaneTransportServer:
                 connection.shutdown(socket.SHUT_RDWR)
             except OSError:
                 pass
-            try:
-                connection.close()
-            except OSError:
-                pass
+            # The handler owns close(). Closing an SSLSocket here while its
+            # owner is inside do_handshake() can invalidate CPython's SSL
+            # object concurrently (notably on Windows). Shutdown interrupts
+            # blocking I/O; the worker then closes its socket in its finally.
 
         current = threading.current_thread()
         if listener_thread is not None and listener_thread is not current:
             listener_thread.join(timeout=2.0)
 
+        worker_join_timeout = self._read_timeout + 0.25
         for worker in worker_threads:
             if worker is not current:
-                worker.join(timeout=2.0)
+                worker.join(timeout=worker_join_timeout)
 
         with self._lock:
             if listener_thread is not None and not listener_thread.is_alive():
@@ -371,11 +376,18 @@ class ControlPlaneTransportServer:
         except (OSError, ssl.SSLError, TimeoutError):
             pass
         finally:
-            for active in (connection, transport_connection):
-                try:
-                    active.close()
-                except OSError:
-                    pass
+            # wrap_socket detaches the raw socket object and transfers the
+            # descriptor to SSLSocket. Close only the current owner; the raw
+            # object is already detached after a successful wrap.
+            active = (
+                transport_connection
+                if transport_connection is not connection
+                else connection
+            )
+            try:
+                active.close()
+            except OSError:
+                pass
 
             with self._lock:
                 self._active_connections.discard(connection)
@@ -475,8 +487,11 @@ class ControlPlaneTransportServer:
                     return
 
                 if authentication is None:
-                    if not ControlPolicy.is_unauthenticated_read_only(
-                        request.command
+                    if (
+                        not self._allow_unauthenticated_read_only
+                        or not ControlPolicy.is_unauthenticated_read_only(
+                            request.command
+                        )
                     ):
                         self._send_protocol_error(
                             connection,

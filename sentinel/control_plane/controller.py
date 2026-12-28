@@ -56,6 +56,9 @@ def _safe_audit_error(
     if error == "Permission denied: 'control' permission required.":
         return error
 
+    if error == "Control Plane is in read-only mode; command is disabled.":
+        return error
+
     if error == "Service value must be a string.":
         return error
 
@@ -143,6 +146,7 @@ class KernelController:
         "_use_caller_policy",
         "_security_service",
         "_approval_service",
+        "_read_only",
     )
 
     def __init__(
@@ -154,7 +158,10 @@ class KernelController:
         use_caller_policy: bool = True,
         security_service: SecurityService | None = None,
         approval_service: SQLiteApprovalService | None = None,
+        read_only: bool = False,
     ) -> None:
+        if not isinstance(read_only, bool):
+            raise TypeError("read_only must be a Boolean.")
         self._target = target
         self._authorizer = authorizer
         self._context = context
@@ -162,6 +169,7 @@ class KernelController:
         self._use_caller_policy = use_caller_policy
         self._security_service = security_service
         self._approval_service = approval_service
+        self._read_only = read_only
 
     @property
     def target(self) -> KernelControlTarget:
@@ -313,6 +321,13 @@ class KernelController:
         ControlPolicy. The appropriate authorizer is then resolved
         for the request.
         """
+        if self._read_only and not ControlPolicy.is_read_only_command(
+            request.command
+        ):
+            raise PermissionError(
+                "Control Plane is in read-only mode; command is disabled."
+            )
+
         permission = ControlPolicy.required_permission(
             request.command,
         )

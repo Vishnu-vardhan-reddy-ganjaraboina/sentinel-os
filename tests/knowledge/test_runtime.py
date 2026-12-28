@@ -92,6 +92,30 @@ def test_runtime_shutdown() -> None:
     }
 
 
+def test_runtime_shutdown_closes_store_before_initialize(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runtime = KnowledgeRuntimeService()
+    vector_store = runtime.knowledge.retriever.vector_store
+    closed = False
+
+    def close_store(_store: object) -> None:
+        nonlocal closed
+        closed = True
+
+    monkeypatch.setattr(
+        type(vector_store),
+        "close",
+        close_store,
+        raising=False,
+    )
+
+    runtime.shutdown()
+
+    assert closed is True
+    assert runtime.health() == {"healthy": False}
+
+
 def test_runtime_shutdown_is_idempotent() -> None:
     runtime = KnowledgeRuntimeService()
 

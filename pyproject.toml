@@ -138,3 +138,6 @@ exclude = [
     "**.tests",
     "**.tests.*",
 ]
+
+[tool.setuptools.package-data]
+sentinel = ["configs/development.yaml"]

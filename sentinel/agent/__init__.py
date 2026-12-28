@@ -1,4 +1,4 @@
-﻿"""Sentinel Agent Core contract package."""
+"""Sentinel Agent Core contract package."""
 
 from .contracts import (
     AgentBudget,
@@ -25,5 +25,3 @@ __all__ = [
     "GoalEvaluationStatus",
     "transition",
 ]
-
-

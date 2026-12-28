@@ -239,8 +239,8 @@ def test_restart() -> None:
         supervisor.stop()
 
 
-def test_multiple_restarts() -> None:
-    process = make_process()
+def test_multiple_restarts(tmp_path: Path) -> None:
+    process = make_process(tmp_path=tmp_path)
     supervisor = Supervisor(process)
 
     supervisor.start()
@@ -342,8 +342,8 @@ def test_health_before_start() -> None:
     assert health["process"]["running"] is False
 
 
-def test_health_while_running() -> None:
-    process = make_process()
+def test_health_while_running(tmp_path: Path) -> None:
+    process = make_process(tmp_path=tmp_path)
     supervisor = Supervisor(process)
 
     supervisor.start()

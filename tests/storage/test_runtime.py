@@ -1,4 +1,4 @@
-﻿from pathlib import Path
+from pathlib import Path
 
 import pytest
 
@@ -120,7 +120,6 @@ def test_shutdown_failure_retains_manager_for_cleanup_retry(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from unittest.mock import Mock
-
 
     service = StorageRuntimeService(backend="memory")
     service.initialize()

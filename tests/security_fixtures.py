@@ -107,11 +107,20 @@ def plugin_hook_rule(
             "type": "object",
             "properties": {
                 "context": {
-                    "const": {
-                        "plugin_name": plugin_id,
-                        "plugin_version": version,
-                        "hook": hook,
-                    }
+                    "type": "object",
+                    "properties": {
+                        "plugin_name": {"const": plugin_id},
+                        "plugin_version": {"const": version},
+                        "hook": {"const": hook},
+                        "publisher_id": {"type": "string"},
+                        "key_id": {"type": "string"},
+                        "manifest_digest": {
+                            "type": "string",
+                            "pattern": "^[0-9a-f]{64}$",
+                        },
+                    },
+                    "required": ["plugin_name", "plugin_version", "hook"],
+                    "additionalProperties": False,
                 },
                 "invocation": {
                     "type": "object",

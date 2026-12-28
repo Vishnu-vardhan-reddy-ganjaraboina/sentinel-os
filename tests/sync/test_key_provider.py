@@ -1,4 +1,4 @@
-﻿"""Tests for secure local Ed25519 signing-key storage."""
+"""Tests for secure local Ed25519 signing-key storage."""
 
 from __future__ import annotations
 
@@ -91,10 +91,12 @@ def test_provider_rejects_invalid_device_id() -> None:
     with pytest.raises(ValueError):
         SigningKeyProvider(FakeCredentialStore(), "")
 
-def test_signing_key_provider_exposes_bound_device_id() -> None:
-    provider = make_provider(FakeCredentialStore(), 'device-local')
 
-    assert provider.device_id == 'device-local'
+def test_signing_key_provider_exposes_bound_device_id() -> None:
+    provider = make_provider(FakeCredentialStore(), "device-local")
+
+    assert provider.device_id == "device-local"
+
 
 class FailingCredentialStore(FakeCredentialStore):
     def __init__(self, *, fail_get: bool = False, fail_set: bool = False) -> None:
@@ -149,4 +151,3 @@ def test_concurrent_identity_creation_returns_only_one_identity() -> None:
     created = [result for result in results if result is not None]
     assert len(created) == 1
     assert provider.load_identity().fingerprint == created[0].fingerprint
-

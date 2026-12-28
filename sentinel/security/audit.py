@@ -38,6 +38,7 @@ _SAFE_DETAILS = frozenset(
         "cancelled",
         "expired",
         "submission_failed",
+        "execution_failed",
         "invalid_arguments",
         "authentication_failed",
     }

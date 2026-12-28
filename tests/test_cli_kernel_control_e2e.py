@@ -6,7 +6,13 @@ from sentinel.cli import CLI
 
 def test_cli_kernel_control_real_tcp_service_list(
     capsys,
+    tmp_path,
 ) -> None:
+    development_config = tmp_path / "development.yaml"
+    development_config.write_text(
+        "runtime:\n  environment: development\n",
+        encoding="utf-8",
+    )
     factory = SystemFactory()
     system = factory.create()
 
@@ -37,6 +43,8 @@ def test_cli_kernel_control_real_tcp_service_list(
             [
                 "service",
                 "list",
+                "--config",
+                str(development_config),
             ]
         )
 

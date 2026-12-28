@@ -4,9 +4,11 @@ Process management for the Execution subsystem.
 
 from __future__ import annotations
 
+import os
+import signal
 import subprocess
 import threading
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from pathlib import Path
 from threading import RLock
 from typing import Any
@@ -38,6 +40,7 @@ class ProcessManager:
         cwd: str | Path | None = None,
         action_policy: ActionPolicy | None = None,
         max_output_bytes: int = 1_048_576,
+        environment_allowlist: Collection[str] | None = None,
     ) -> None:
         if shell:
             raise ValueError("shell=True is not supported; pass an argument sequence")
@@ -52,6 +55,14 @@ class ProcessManager:
         self._cwd = Path(cwd).resolve() if cwd else None
         self._action_policy = action_policy
         self._max_output_bytes = max_output_bytes
+        if environment_allowlist is not None and (
+            isinstance(environment_allowlist, (str, bytes))
+            or any(not isinstance(name, str) for name in environment_allowlist)
+        ):
+            raise TypeError("environment_allowlist must be a collection of names.")
+        self._environment_allowlist = (
+            None if environment_allowlist is None else frozenset(environment_allowlist)
+        )
         self._process: subprocess.Popen[str] | None = None
         self._lock = RLock()
         self._shutdown = False
@@ -108,6 +119,7 @@ class ProcessManager:
                     "stdout": "pipe",
                     "text": TEXT_MODE,
                 },
+                environment_allowlist=self._environment_allowlist,
             )
         except (TypeError, ValueError) as exc:
             raise ProcessError("Command must be a valid native invocation.") from exc
@@ -152,6 +164,7 @@ class ProcessManager:
                     env=invocation.environment_dict(),
                     executable=invocation.executable_path,
                     shell=False,
+                    start_new_session=(os.name == "posix"),
                 )
             except ActionPolicyError:
                 raise
@@ -249,14 +262,7 @@ class ProcessManager:
             return
 
         try:
-            if process.poll() is None:
-                process.terminate()
-
-            try:
-                process.wait(timeout=DEFAULT_TERMINATE_TIMEOUT)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait()
+            self._terminate_process_tree(process)
         finally:
             with self._lock:
                 if self._process is process:
@@ -321,6 +327,40 @@ class ProcessManager:
                         if self._process is process:
                             self._process = None
             raise
+
+    @staticmethod
+    def _terminate_process_tree(process: subprocess.Popen[str]) -> None:
+        """Terminate a POSIX process group, including surviving descendants."""
+        if os.name == "posix":
+            killpg = getattr(os, "killpg", None)
+            sigkill = getattr(signal, "SIGKILL", None)
+            if not callable(killpg) or not isinstance(sigkill, int):
+                raise RuntimeError(
+                    "POSIX process-group termination is unavailable."
+                )
+            try:
+                killpg(process.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                return
+            try:
+                process.wait(timeout=DEFAULT_TERMINATE_TIMEOUT)
+            except subprocess.TimeoutExpired:
+                pass
+            # The leader may exit while descendants retain the process group.
+            try:
+                killpg(process.pid, sigkill)
+            except ProcessLookupError:
+                pass
+            if process.poll() is None:
+                process.wait()
+            return
+        if process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=DEFAULT_TERMINATE_TIMEOUT)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
 
     @staticmethod
     def _close_streams(process: subprocess.Popen[str]) -> None:

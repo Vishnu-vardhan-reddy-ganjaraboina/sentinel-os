@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import importlib.util
 import multiprocessing
+import sqlite3
 import sys
 import time
 from pathlib import Path
@@ -244,9 +245,9 @@ def test_provisioning_file_lock_serializes_separate_processes(
 
 def _concurrent_provisioning_worker(
     home: str,
-    shared_store,
+    shared_store_path: str,
     barrier,
-    results,
+    result_path: str,
 ) -> None:
     import os
 
@@ -262,20 +263,34 @@ def _concurrent_provisioning_worker(
     )
 
     backend = SimpleNamespace(priority=1)
+
+    def get_password(service: str, username: str) -> str | None:
+        with sqlite3.connect(shared_store_path, timeout=15) as connection:
+            row = connection.execute(
+                "SELECT password FROM keyring WHERE service=? AND username=?",
+                (service, username),
+            ).fetchone()
+        return None if row is None else str(row[0])
+
+    def set_password(service: str, username: str, password: str) -> None:
+        with sqlite3.connect(shared_store_path, timeout=15) as connection:
+            connection.execute(
+                "INSERT OR REPLACE INTO keyring (service, username, password) "
+                "VALUES (?, ?, ?)",
+                (service, username, password),
+            )
+
     fake_keyring = SimpleNamespace(
         get_keyring=lambda: backend,
-        get_password=lambda service, username: shared_store.get(
-            (service, username)
-        ),
-        set_password=lambda service, username, password: shared_store.__setitem__(
-            (service, username), password
-        ),
+        get_password=get_password,
+        set_password=set_password,
     )
     sys.modules["keyring"] = fake_keyring
     sys.argv = ["provision_memory_key.py"]
 
     barrier.wait(timeout=20)
-    results.put(module.main())
+    result = module.main()
+    Path(result_path).write_text(str(result), encoding="ascii")
 
 
 def test_concurrent_provisioning_creates_only_one_key(
@@ -283,49 +298,55 @@ def test_concurrent_provisioning_creates_only_one_key(
 ) -> None:
     context = multiprocessing.get_context("spawn")
 
-    with context.Manager() as manager:
-        shared_store = manager.dict()
-        barrier = context.Barrier(2)
-        results = context.Queue()
+    shared_store_path = tmp_path / "fake-keyring.sqlite3"
+    with sqlite3.connect(shared_store_path) as connection:
+        connection.execute(
+            "CREATE TABLE keyring (service TEXT, username TEXT, password TEXT, "
+            "PRIMARY KEY(service, username))"
+        )
 
-        processes = [
-            context.Process(
-                target=_concurrent_provisioning_worker,
-                args=(str(tmp_path), shared_store, barrier, results),
-            )
-            for _ in range(2)
-        ]
+    barrier = context.Barrier(2)
+    result_paths = [tmp_path / f"result-{index}.txt" for index in range(2)]
+    processes = [
+        context.Process(
+            target=_concurrent_provisioning_worker,
+            args=(str(tmp_path), str(shared_store_path), barrier, str(result_path)),
+        )
+        for result_path in result_paths
+    ]
 
-        try:
-            for process in processes:
-                process.start()
+    try:
+        for process in processes:
+            process.start()
 
-            for process in processes:
-                process.join(timeout=40)
+        for process in processes:
+            process.join(timeout=40)
 
-            stuck = [process for process in processes if process.is_alive()]
-            for process in stuck:
+        stuck = [process for process in processes if process.is_alive()]
+        for process in stuck:
+            process.terminate()
+            process.join(timeout=5)
+
+        assert not stuck, "Provisioning worker did not finish."
+        assert [process.exitcode for process in processes] == [0, 0]
+        outcomes = sorted(
+            int(path.read_text(encoding="ascii")) for path in result_paths
+        )
+        assert outcomes == [0, 1]
+
+        with sqlite3.connect(shared_store_path) as connection:
+            stored_rows = connection.execute(
+                "SELECT password FROM keyring"
+            ).fetchall()
+        assert len(stored_rows) == 1
+        from cryptography.fernet import Fernet
+
+        Fernet(str(stored_rows[0][0]).encode("ascii"))
+    finally:
+        for process in processes:
+            if process.is_alive():
                 process.terminate()
                 process.join(timeout=5)
-
-            assert not stuck, "Provisioning worker did not finish."
-            assert [process.exitcode for process in processes] == [0, 0]
-
-            outcomes = sorted(results.get(timeout=5) for _ in processes)
-            assert outcomes == [0, 1]
-            assert len(shared_store) == 1
-
-            stored_key = next(iter(shared_store.values()))
-            from cryptography.fernet import Fernet
-
-            Fernet(stored_key.encode("ascii"))
-        finally:
-            for process in processes:
-                if process.is_alive():
-                    process.terminate()
-                    process.join(timeout=5)
-            results.close()
-            results.join_thread()
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows mutex API test.")

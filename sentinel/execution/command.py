@@ -5,9 +5,11 @@ Command execution utilities for the Execution subsystem.
 from __future__ import annotations
 
 import math
+import os
+import signal
 import subprocess
 import threading
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -29,6 +31,39 @@ from sentinel.security.action_policy import (
 )
 from sentinel.security.identity import SecurityIdentity
 
+
+def _terminate_process_tree(process: subprocess.Popen[bytes]) -> None:
+    """Terminate a POSIX process group, including surviving descendants."""
+    if os.name == "posix":
+        killpg = getattr(os, "killpg", None)
+        sigkill = getattr(signal, "SIGKILL", None)
+        if not callable(killpg) or not isinstance(sigkill, int):
+            raise RuntimeError(
+                "POSIX process-group termination is unavailable."
+            )
+        try:
+            killpg(process.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            return
+        try:
+            process.wait(timeout=1.0)
+        except subprocess.TimeoutExpired:
+            pass
+        # The leader may exit while descendants retain the process group.
+        try:
+            killpg(process.pid, sigkill)
+        except ProcessLookupError:
+            pass
+        if process.poll() is None:
+            process.wait()
+        return
+    if process.poll() is None:
+        process.terminate()
+        try:
+            process.wait(timeout=1.0)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
 
 @dataclass(slots=True, frozen=True)
 class CommandResult:
@@ -59,6 +94,7 @@ class CommandExecutor:
         cwd: str | Path | None = None,
         action_policy: ActionPolicy | None = None,
         max_output_bytes: int = 1_048_576,
+        environment_allowlist: Collection[str] | None = None,
     ) -> None:
         if shell:
             raise ValueError("shell=True is not supported; pass an argument sequence")
@@ -80,6 +116,14 @@ class CommandExecutor:
         self._cwd = Path(cwd).resolve() if cwd else None
         self._action_policy = action_policy
         self._max_output_bytes = max_output_bytes
+        if environment_allowlist is not None and (
+            isinstance(environment_allowlist, (str, bytes))
+            or any(not isinstance(name, str) for name in environment_allowlist)
+        ):
+            raise TypeError("environment_allowlist must be a collection of names.")
+        self._environment_allowlist = (
+            None if environment_allowlist is None else frozenset(environment_allowlist)
+        )
 
     @property
     def action_policy(self) -> ActionPolicy | None:
@@ -108,6 +152,7 @@ class CommandExecutor:
                 "stdout": "pipe",
                 "timeout": self._timeout,
             },
+            environment_allowlist=self._environment_allowlist,
         )
         timeout = invocation.timeout_seconds
         max_output_bytes = invocation.max_output_bytes
@@ -145,6 +190,7 @@ class CommandExecutor:
                     env=invocation.environment_dict(),
                     executable=invocation.executable_path,
                     shell=False,
+                    start_new_session=(os.name == "posix"),
                 )
             except ActionPolicyError:
                 raise
@@ -175,12 +221,7 @@ class CommandExecutor:
             try:
                 returncode = process.wait(timeout=timeout)
             except subprocess.TimeoutExpired:
-                process.terminate()
-                try:
-                    process.wait(timeout=1.0)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    process.wait()
+                _terminate_process_tree(process)
                 for reader in readers:
                     reader.join(timeout=2.0)
                 policy.record_outcome(
@@ -196,9 +237,19 @@ class CommandExecutor:
             for reader in readers:
                 reader.join(timeout=2.0)
             if any(reader.is_alive() for reader in readers):
-                process.kill()
-                process.wait()
-                raise CommandError("Command output could not be collected safely.")
+                if os.name == "posix":
+                    _terminate_process_tree(process)
+                else:
+                    process.kill()
+                    process.wait()
+
+                for reader in readers:
+                    reader.join(timeout=2.0)
+
+                if any(reader.is_alive() for reader in readers):
+                    raise CommandError(
+                        "Command output could not be collected safely."
+                    )
             stdout = bytes(captured["stdout"]).decode("utf-8", errors="replace")
             stderr = bytes(captured["stderr"]).decode("utf-8", errors="replace")
             if truncated["stdout"]:
@@ -219,9 +270,8 @@ class CommandExecutor:
         except ActionPolicyError:
             raise
         except OSError as exc:
-            if process is not None and process.poll() is None:
-                process.kill()
-                process.wait()
+            if process is not None:
+                _terminate_process_tree(process)
             policy.record_outcome(
                 identity,
                 action,
@@ -231,13 +281,8 @@ class CommandExecutor:
             )
             raise CommandError("Command could not be started.") from exc
         except BaseException:
-            if process is not None and process.poll() is None:
-                try:
-                    process.terminate()
-                    process.wait(timeout=1.0)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    process.wait()
+            if process is not None:
+                _terminate_process_tree(process)
             for reader in readers:
                 reader.join(timeout=2.0)
             raise

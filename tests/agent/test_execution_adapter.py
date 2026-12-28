@@ -1,4 +1,4 @@
-﻿from sentinel.agent.contracts import AgentStep
+from sentinel.agent.contracts import AgentStep
 from sentinel.agent.execution_adapter import AgentExecutionAdapter
 from sentinel.orchestration.models import OrchestrationResult
 from sentinel.orchestration.service import OrchestrationService
@@ -40,9 +40,7 @@ def test_adapter_builds_request_and_dispatches(monkeypatch) -> None:
     assert request.id == "agent.goal1.iter1.step1"
     assert request.input == "Echo a message"
     assert request.context["capability_id"] == "system.echo"
-    assert request.context["capability_arguments"] == {
-        "message": "hello"
-    }
+    assert request.context["capability_arguments"] == {"message": "hello"}
     assert request.context["source"] == "agent"
     assert request.context["agent"]["step_id"] == "step.1"
     assert captured["identity"] is None
@@ -117,6 +115,7 @@ def test_adapter_rejects_empty_request_id() -> None:
     else:
         raise AssertionError("Expected ValueError")
 
+
 def test_adapter_rejects_mismatched_result_request_id(monkeypatch) -> None:
     service = OrchestrationService()
 
@@ -167,6 +166,7 @@ def test_adapter_rejects_invalid_result_type(monkeypatch) -> None:
         pass
     else:
         raise AssertionError("Expected invalid result type to be rejected")
+
 
 def test_adapter_propagates_pre_grant_correlation_without_context_leakage(
     monkeypatch,

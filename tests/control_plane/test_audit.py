@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any, cast
 
 import pytest
@@ -10,9 +11,47 @@ from sentinel.control_plane.audit import (
     ControlAuditEvent,
     InMemoryControlAuditRecorder,
     PersistentControlAuditRecorder,
+    SQLiteControlAuditRecorder,
 )
 from sentinel.control_plane.audit_query import ControlAuditQuery
 from sentinel.control_plane.audit_store import ControlAuditStore
+
+
+def test_sqlite_control_audit_recorder_persists_and_closes_connections(
+    tmp_path: Path,
+) -> None:
+    from sentinel.control_plane.sqlite_audit_store import SQLiteControlAuditStore
+
+    database = tmp_path / "control-audit.sqlite3"
+    recorder = SQLiteControlAuditRecorder(database)
+    event = ControlAuditEvent(
+        caller_id="user-1",
+        caller_type="user",
+        command="system.health",
+        success=True,
+        data={"metadata": {"resource": "runtime"}},
+    )
+
+    recorder.record(event)
+
+    store = SQLiteControlAuditStore(database)
+    try:
+        persisted = store.events()
+    finally:
+        store.close()
+
+    assert persisted == (event,)
+    assert recorder.database == database.resolve()
+    assert persisted[0].data == {"metadata": {"resource": "runtime"}}
+
+
+def test_sqlite_control_audit_recorder_rejects_invalid_event(
+    tmp_path: Path,
+) -> None:
+    recorder = SQLiteControlAuditRecorder(tmp_path / "control-audit.sqlite3")
+
+    with pytest.raises(TypeError, match="ControlAuditEvent"):
+        recorder.record(object())  # type: ignore[arg-type]
 
 
 def test_audit_event_defaults() -> None:
@@ -201,6 +240,7 @@ def test_in_memory_recorder_clear() -> None:
 
     assert recorder.events == ()
 
+
 def test_persistent_recorder_uses_store() -> None:
     class StubStore(ControlAuditStore):
         def __init__(self) -> None:
@@ -217,7 +257,8 @@ def test_persistent_recorder_uses_store() -> None:
             query: ControlAuditQuery,
         ) -> tuple[ControlAuditEvent, ...]:
             return tuple(
-                event for event in self._events
+                event
+                for event in self._events
                 if query.command is None or event.command == query.command
             )
 
@@ -251,9 +292,7 @@ def test_persistent_recorder_rejects_invalid_event() -> None:
         ) -> tuple[ControlAuditEvent, ...]:
             return ()
 
-    recorder = PersistentControlAuditRecorder(
-        StubStore()
-    )
+    recorder = PersistentControlAuditRecorder(StubStore())
 
     with pytest.raises(TypeError):
         recorder.record("invalid")  # type: ignore[arg-type]
@@ -323,9 +362,7 @@ def test_in_memory_recorder_supports_concurrent_reading() -> None:
         recorder.record(_concurrent_audit_event(index))
 
     with ThreadPoolExecutor(max_workers=16) as executor:
-        snapshots = list(
-            executor.map(lambda _: recorder.events, range(100))
-        )
+        snapshots = list(executor.map(lambda _: recorder.events, range(100)))
 
     assert all(len(snapshot) == 100 for snapshot in snapshots)
 

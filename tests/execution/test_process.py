@@ -345,3 +345,61 @@ def test_concurrent_terminate_calls_are_safe() -> None:
         manager.terminate(identity=identity)
         for thread in threads:
             thread.join(timeout=2)
+
+
+def test_process_does_not_inherit_unallowlisted_secrets(monkeypatch) -> None:
+    monkeypatch.setenv("SENTINEL_ADMIN_SECRET", "must-not-leak")
+    command = [
+        sys.executable,
+        "-c",
+        "import os; print(os.environ.get('SENTINEL_ADMIN_SECRET', 'absent'))",
+    ]
+    manager = ProcessManager(action_policy=policy_for(*host_rules(command)))
+    try:
+        manager.start(command, identity=identity)
+        assert manager.wait(identity=identity) == 0
+        stdout, _ = manager.read_output(identity=identity)
+        assert stdout.strip() == "absent"
+    finally:
+        manager.shutdown()
+
+
+@pytest.mark.skipif(
+    sys.platform != "linux", reason="Linux process-group integration test"
+)
+def test_terminate_kills_descendant_after_parent_exits(tmp_path) -> None:
+    import os
+    import time
+
+    pid_file = tmp_path / "child.pid"
+    command = [
+        sys.executable,
+        "-c",
+        "import pathlib,subprocess,sys; "
+        "child=subprocess.Popen([sys.executable,'-c','import time;time.sleep(60)']); "
+        f"pathlib.Path({str(pid_file)!r}).write_text(str(child.pid))",
+    ]
+    manager = ProcessManager(action_policy=policy_for(*host_rules(command)))
+    try:
+        manager.start(command, identity=identity)
+        assert manager.wait(identity=identity) == 0
+        child_pid = int(pid_file.read_text(encoding="ascii"))
+        manager.terminate(identity=identity)
+
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            try:
+                os.kill(child_pid, 0)
+            except ProcessLookupError:
+                break
+            stat_path = f"/proc/{child_pid}/stat"
+            if os.path.exists(stat_path):
+                with open(stat_path, encoding="ascii") as stat_file:
+                    state = stat_file.read().split()[2]
+                if state == "Z":
+                    break
+            time.sleep(0.05)
+        else:
+            pytest.fail("Managed descendant remained alive after termination.")
+    finally:
+        manager.shutdown()

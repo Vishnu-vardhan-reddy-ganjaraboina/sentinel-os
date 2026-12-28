@@ -74,6 +74,8 @@ class CLIKernelControl:
         self,
         command: KernelCommand,
         data: dict[str, object] | None = None,
+        *,
+        require_secure: bool = False,
     ) -> ControlResult:
         """
         Execute a Kernel Control Plane command.
@@ -92,7 +94,18 @@ class CLIKernelControl:
         )
         ssl_context: ssl.SSLContext | None = None
         credentials: SecurityCredentials | None = None
-        if any(key in self._environ for key in security_keys):
+        if require_secure and not all(
+            isinstance(self._environ.get(key), str)
+            and bool(self._environ.get(key, "").strip())
+            for key in security_keys
+        ):
+            raise RuntimeError(
+                "Secure Control Plane access is required. Set "
+                "SENTINEL_ADMIN_USERNAME, SENTINEL_ADMIN_SECRET, "
+                "and SENTINEL_TLS_CA_FILE."
+            )
+
+        if any(key in self._environ for key in security_keys) or require_secure:
             username = self._environ.get("SENTINEL_ADMIN_USERNAME", "")
             secret = self._environ.get("SENTINEL_ADMIN_SECRET", "")
             ca_file = self._environ.get("SENTINEL_TLS_CA_FILE", "")

@@ -4,6 +4,7 @@ import sqlite3
 import time
 from collections.abc import Callable, Generator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from threading import Barrier, Event, Thread
@@ -227,7 +228,7 @@ def test_workflow_definition_binding_is_atomic_across_runtime_instances(
 
     assert sum(results) == 1
 
-    with sqlite3.connect(secure_runtime.database) as connection:
+    with closing(sqlite3.connect(secure_runtime.database)) as connection, connection:
         row = connection.execute(
             "SELECT owner_id, fingerprint FROM secure_workflows "
             "WHERE workflow_id=? AND version=?",
@@ -505,7 +506,7 @@ def test_scheduler_claims_one_occurrence_under_concurrent_workers(
         spec.version,
         1,
     )
-    with sqlite3.connect(secure_runtime.database) as connection:
+    with closing(sqlite3.connect(secure_runtime.database)) as connection, connection:
         connection.execute(
             "UPDATE secure_schedules SET next_run_at=? WHERE schedule_id=?",
             (
@@ -550,7 +551,7 @@ def test_schedule_cancel_between_run_binding_and_dispatch_stays_cancelled(
         spec.version,
         1,
     )
-    with sqlite3.connect(secure_runtime.database) as connection:
+    with closing(sqlite3.connect(secure_runtime.database)) as connection, connection:
         connection.execute(
             "UPDATE secure_schedules SET next_run_at=? WHERE schedule_id=?",
             (
@@ -667,7 +668,7 @@ def test_scheduler_waits_for_current_occurrence_approval(
         spec.version,
         1,
     )
-    with sqlite3.connect(secure_runtime.database) as connection:
+    with closing(sqlite3.connect(secure_runtime.database)) as connection, connection:
         connection.execute(
             "UPDATE secure_schedules SET next_run_at=? WHERE schedule_id=?",
             (
@@ -743,7 +744,7 @@ def test_workflow_registration_recovers_after_audit_failure(
 
     assert key not in service._specs
 
-    with sqlite3.connect(secure_runtime.database) as connection:
+    with closing(sqlite3.connect(secure_runtime.database)) as connection, connection:
         persisted = connection.execute(
             "SELECT owner_id, fingerprint FROM secure_workflows "
             "WHERE workflow_id=? AND version=?",
@@ -767,7 +768,7 @@ def test_workflow_registration_recovers_after_audit_failure(
     assert service.register(secure_runtime.session.token, spec) == spec.fingerprint
     assert service._specs[key] == (secure_runtime.owner.id, spec)
 
-    with sqlite3.connect(secure_runtime.database) as connection:
+    with closing(sqlite3.connect(secure_runtime.database)) as connection, connection:
         history_count = connection.execute(
             "SELECT COUNT(*) FROM workflow_history "
             "WHERE owner_id=? AND operation=? AND resource=?",

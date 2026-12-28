@@ -199,7 +199,14 @@ class BootManager:
                 "Sentinel OS failed to boot."
             ) from exc
 
-        system_health = self._system.health()
+        try:
+            system_health = self._system.health()
+        except Exception as exc:
+            system_health = {
+                "healthy": False,
+                "error": "System health check failed.",
+                "exception": type(exc).__name__,
+            }
 
         if not isinstance(system_health, Mapping):
             system_health = {
@@ -257,7 +264,14 @@ class BootManager:
                 "Sentinel OS failed during shutdown."
             ) from exc
 
-        system_health = self._system.health()
+        try:
+            system_health = self._system.health()
+        except Exception as exc:
+            system_health = {
+                "healthy": False,
+                "error": "System health check failed.",
+                "exception": type(exc).__name__,
+            }
 
         if not isinstance(system_health, Mapping):
             system_health = {

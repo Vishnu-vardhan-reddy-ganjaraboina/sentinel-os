@@ -7,6 +7,8 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 
+import pytest
+
 from sentinel.kernel.service import Service
 from sentinel.memory.constants import MemoryStatus, MemoryType
 from sentinel.memory.runtime import MemoryRuntimeService
@@ -69,6 +71,24 @@ def test_runtime_shutdown() -> None:
     assert runtime.health() == {
         "healthy": False,
     }
+
+
+def test_runtime_shutdown_closes_memory_before_initialize(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runtime = MemoryRuntimeService()
+    closed = False
+
+    def close_memory() -> None:
+        nonlocal closed
+        closed = True
+
+    monkeypatch.setattr(runtime.memory, "close", close_memory)
+
+    runtime.shutdown()
+
+    assert closed is True
+    assert runtime.health() == {"healthy": False}
 
 
 def test_runtime_shutdown_is_idempotent() -> None:

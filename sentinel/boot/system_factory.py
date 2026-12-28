@@ -4,12 +4,14 @@ Factory for composing the Sentinel OS system from boot configuration.
 
 from __future__ import annotations
 
+import os
 import ssl
 from pathlib import Path
 
 from sentinel.application import Application
 from sentinel.boot.configuration import BootConfiguration
 from sentinel.control_plane.adapter import KernelAdapter
+from sentinel.control_plane.audit import SQLiteControlAuditRecorder
 from sentinel.control_plane.authorizer import ControlAuthorizer
 from sentinel.control_plane.context import ControlContext
 from sentinel.control_plane.controller import KernelController
@@ -24,6 +26,10 @@ from sentinel.control_plane.transport_server import (
 )
 from sentinel.execution.task_invocation import TaskOperation
 from sentinel.infrastructure.configuration import Configuration
+from sentinel.infrastructure.data_paths import (
+    require_explicit_production_environment,
+    resolve_database_path,
+)
 from sentinel.kernel.bootstrap import Bootstrap
 from sentinel.security.action_policy import (
     ActionPolicy,
@@ -163,7 +169,15 @@ class SystemFactory:
             max_active_tasks = configured_capacity
 
         authentication_enabled = False
+        read_only_enabled = False
         if infrastructure_configuration is not None:
+            read_only_enabled = infrastructure_configuration.get(
+                "control_plane.read_only",
+                False,
+            )
+            if not isinstance(read_only_enabled, bool):
+                raise ValueError("control_plane.read_only must be a Boolean.")
+
             authentication_enabled = infrastructure_configuration.get(
                 "control_plane.authentication.enabled",
                 False,
@@ -183,12 +197,51 @@ class SystemFactory:
                         "Production authentication requires Control Plane TLS."
                     )
 
+        deny_all_enabled = False
+        if infrastructure_configuration is not None:
+            deny_all_enabled = infrastructure_configuration.get(
+                "security.action_policy.deny_all",
+                False,
+            )
+            if not isinstance(deny_all_enabled, bool):
+                raise ValueError("security.action_policy.deny_all must be a Boolean.")
+
+        if read_only_enabled and not authentication_enabled:
+            raise RuntimeError("Control Plane read-only mode requires authentication.")
+        if deny_all_enabled and not authentication_enabled:
+            raise RuntimeError("Production deny-all policy requires authentication.")
+        if read_only_enabled and not deny_all_enabled:
+            raise RuntimeError(
+                "Control Plane read-only mode requires "
+                "security.action_policy.deny_all: true."
+            )
+
+
         policy_rules_configured = (
             infrastructure_configuration is not None
             and infrastructure_configuration.exists(
                 "security.action_policy.rules",
             )
         )
+        if authentication_enabled or deny_all_enabled or policy_rules_configured:
+            try:
+                require_explicit_production_environment(infrastructure_configuration)
+            except ValueError as exc:
+                raise RuntimeError(str(exc)) from exc
+
+        if deny_all_enabled and policy_rules_configured:
+            raise ValueError(
+                "security.action_policy.deny_all cannot be combined with rules."
+            )
+        if (
+            deny_all_enabled
+            and self._action_policy is not None
+            and self._action_policy.rules
+        ):
+            raise ValueError(
+                "security.action_policy.deny_all cannot use a non-empty "
+                "injected ActionPolicy."
+            )
         configured_action_rules: tuple[ActionRule, ...] | None = None
         if policy_rules_configured:
             assert infrastructure_configuration is not None
@@ -197,10 +250,29 @@ class SystemFactory:
                     "security.action_policy.rules",
                 )
             )
+
+        control_audit_database: Path | None = None
+        if authentication_enabled or policy_rules_configured:
+            assert infrastructure_configuration is not None
+            configured_control_database = resolve_database_path(
+                infrastructure_configuration,
+                "control_plane.audit_database",
+                "data/control-plane-audit.sqlite3",
+            )
+            if (
+                not isinstance(configured_control_database, Path)
+                or not str(configured_control_database).strip()
+            ):
+                raise ValueError(
+                    "control_plane.audit_database must be a non-empty path."
+                )
+            control_audit_database = configured_control_database.expanduser().resolve()
+
         if (
             authentication_enabled
             and self._action_policy is None
             and configured_action_rules is None
+            and not deny_all_enabled
         ):
             raise RuntimeError(
                 "Production authentication requires explicit "
@@ -214,19 +286,29 @@ class SystemFactory:
                 raise RuntimeError(
                     "Durable security auditing requires boot configuration."
                 )
-            configured_database = infrastructure_configuration.get(
+            configured_database = resolve_database_path(
+                infrastructure_configuration,
                 "security.action_policy.audit_database",
                 "data/action-audit.sqlite3",
             )
             if (
-                not isinstance(configured_database, str)
-                or not configured_database.strip()
+                not isinstance(configured_database, Path)
+                or not str(configured_database).strip()
             ):
                 raise ValueError(
                     "security.action_policy.audit_database must be a non-empty path."
                 )
-            audit_database = configured_database
-            audit_recorder = SQLiteActionAuditRecorder(configured_database)
+            audit_database = str(configured_database)
+            if (
+                control_audit_database is not None
+                and control_audit_database
+                == Path(audit_database).expanduser().resolve()
+            ):
+                raise ValueError(
+                    "control_plane.audit_database must be separate from "
+                    "security.action_policy.audit_database."
+                )
+            audit_recorder = SQLiteActionAuditRecorder(audit_database)
 
         security_service = self._security_service
         if authentication_enabled and security_service is None:
@@ -280,29 +362,38 @@ class SystemFactory:
                 )
 
         action_policy = self._action_policy
-        if action_policy is None and policy_rules_configured:
+        if action_policy is None and (policy_rules_configured or deny_all_enabled):
             assert infrastructure_configuration is not None
             if security_service is None:
                 raise RuntimeError(
                     "Configured ActionPolicy rules require an authenticated "
                     "SecurityService."
                 )
-            assert configured_action_rules is not None
+            policy_rules = configured_action_rules or ()
             assert audit_database is not None
+            assert audit_recorder is not None
             action_policy = create_production_action_policy(
                 security_service.security_manager,
-                configured_action_rules,
+                policy_rules,
                 audit_database,
                 approval_verifier=approval_verifier,
+                audit_recorder=audit_recorder,
+                allow_empty=deny_all_enabled,
             )
 
         if (
             authentication_enabled
             and action_policy is not None
             and not action_policy.rules
+            and not deny_all_enabled
         ):
             raise RuntimeError(
-                "Production authentication requires a non-empty ActionPolicy."
+                "Production authentication requires a non-empty ActionPolicy "
+                "unless security.action_policy.deny_all is enabled."
+            )
+        if deny_all_enabled and action_policy is not None and action_policy.rules:
+            raise RuntimeError(
+                "security.action_policy.deny_all requires an empty ActionPolicy."
             )
         if (
             action_policy is not None
@@ -358,12 +449,35 @@ class SystemFactory:
                 False,
             )
             if tls_enabled:
-                certfile = infrastructure_configuration.get(
-                    "control_plane.tls.certfile",
+                cert_override = os.environ.get(
+                    "SENTINEL_CONTROL_PLANE_TLS_CERTFILE",
                 )
-                keyfile = infrastructure_configuration.get(
-                    "control_plane.tls.keyfile",
+                key_override = os.environ.get(
+                    "SENTINEL_CONTROL_PLANE_TLS_KEYFILE",
                 )
+
+                if (cert_override is None) != (key_override is None):
+                    raise RuntimeError(
+                        "Both SENTINEL_CONTROL_PLANE_TLS_CERTFILE and "
+                        "SENTINEL_CONTROL_PLANE_TLS_KEYFILE must be set together."
+                    )
+
+                if cert_override is not None and key_override is not None:
+                    certfile = cert_override.strip()
+                    keyfile = key_override.strip()
+                else:
+                    certfile = infrastructure_configuration.get(
+                        "control_plane.tls.certfile",
+                    )
+                    keyfile = infrastructure_configuration.get(
+                        "control_plane.tls.keyfile",
+                    )
+
+                if not certfile or not keyfile:
+                    raise RuntimeError(
+                        "TLS is enabled but certificate or private-key path is missing."
+                    )
+
                 ssl_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
                 ssl_context.load_cert_chain(
                     certfile=certfile,
@@ -408,13 +522,21 @@ class SystemFactory:
             )
             use_caller_policy = True
 
+        control_audit_recorder = (
+            None
+            if control_audit_database is None
+            else SQLiteControlAuditRecorder(control_audit_database)
+        )
+
         controller = KernelController(
             target=adapter,
             authorizer=authorizer,
             context=context,
+            audit_recorder=control_audit_recorder,
             use_caller_policy=use_caller_policy,
             security_service=security_service,
             approval_service=approval_service,
+            read_only=read_only_enabled,
         )
 
         control_plane = ControlPlane(
@@ -426,6 +548,7 @@ class SystemFactory:
             host="127.0.0.1",
             port=0,
             ssl_context=ssl_context,
+            allow_unauthenticated_read_only=not read_only_enabled,
         )
 
         endpoint_registry = ControlPlaneEndpointRegistry()

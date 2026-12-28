@@ -3,6 +3,7 @@ from __future__ import annotations
 import sqlite3
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 
 import pytest
 
@@ -256,7 +257,7 @@ def test_unauthorized_approver_cannot_list_or_decide(tmp_path) -> None:
 def test_approval_request_rejects_tampered_audit_chain(tmp_path) -> None:
     _, owner, _, _, provider, _, policy, action = make_approval_system(tmp_path)
     policy.request_approval(owner, action)
-    with sqlite3.connect(provider.database) as connection:
+    with closing(sqlite3.connect(provider.database)) as connection, connection:
         connection.execute(
             "UPDATE action_audit SET event_json = '{}' WHERE sequence = 1"
         )

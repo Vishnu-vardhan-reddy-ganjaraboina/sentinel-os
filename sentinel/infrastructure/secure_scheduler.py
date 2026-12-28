@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import sqlite3
 from collections.abc import Mapping
+from contextlib import closing
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -87,7 +88,7 @@ class SecureSchedulerRuntimeService(Service):
         self._ensure_store()
         if self._database is None:
             return
-        with self._connect() as connection:
+        with closing(self._connect()) as connection, connection:
             # Never retry an occurrence whose side effect may have started.
             connection.execute(
                 "UPDATE scheduled_occurrences SET status='uncertain' "
@@ -161,7 +162,7 @@ class SecureSchedulerRuntimeService(Service):
 
         def persist() -> ScheduleRecord:
             self._record(identity, action, "schedule_created")
-            with self._connect() as connection:
+            with closing(self._connect()) as connection, connection:
                 connection.execute(
                     "INSERT INTO secure_schedules VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
@@ -236,7 +237,7 @@ class SecureSchedulerRuntimeService(Service):
         except (KeyError, PermissionError):
             return False
         self._tokens.pop(schedule_id, None)
-        with self._connect() as connection:
+        with closing(self._connect()) as connection, connection:
             rows = connection.execute(
                 "SELECT run_id FROM scheduled_occurrences "
                 "WHERE schedule_id=? AND status='cancel_requested' "
@@ -252,7 +253,7 @@ class SecureSchedulerRuntimeService(Service):
 
     def get(self, session_token: str, schedule_id: str) -> ScheduleRecord | None:
         identity = self._authenticated(session_token)
-        with self._connect() as connection:
+        with closing(self._connect()) as connection, connection:
             row = connection.execute(
                 "SELECT schedule_id, workflow_id, workflow_version, "
                 "workflow_fingerprint, owner_id, interval_seconds, next_run_at, "
@@ -271,7 +272,7 @@ class SecureSchedulerRuntimeService(Service):
         if record is None or record.owner_id != identity.id:
             return ()
         self._reconcile_running()
-        with self._connect() as connection:
+        with closing(self._connect()) as connection, connection:
             rows = connection.execute(
                 "SELECT occurrence_id, schedule_id, due_at, status, run_id "
                 "FROM scheduled_occurrences WHERE schedule_id=? ORDER BY due_at",
@@ -289,7 +290,7 @@ class SecureSchedulerRuntimeService(Service):
     ) -> ProposedAction:
         """Return the exact schedule-trigger proposal for a human approval flow."""
         identity = self._authenticated(session_token)
-        with self._connect() as connection:
+        with closing(self._connect()) as connection, connection:
             row = connection.execute(
                 "SELECT s.schedule_id, s.workflow_id, s.workflow_version, "
                 "s.workflow_fingerprint, s.owner_id, s.interval_seconds, "
@@ -317,7 +318,7 @@ class SecureSchedulerRuntimeService(Service):
         """Resume a pre-execution denial using fresh approval and admission."""
         identity = self._authenticated(session_token)
         action = self.occurrence_action(session_token, occurrence_id)
-        with self._connect() as connection:
+        with closing(self._connect()) as connection, connection:
             row = connection.execute(
                 "SELECT s.schedule_id, s.workflow_id, s.workflow_version, "
                 "s.workflow_fingerprint, s.owner_id, s.interval_seconds, "
@@ -433,7 +434,7 @@ class SecureSchedulerRuntimeService(Service):
         """Process due work once; unique occurrence rows prevent concurrent replay."""
         self._reconcile_running()
         now = _utcnow()
-        with self._connect() as connection:
+        with closing(self._connect()) as connection, connection:
             rows = connection.execute(
                 "SELECT schedule_id, workflow_id, workflow_version, "
                 "workflow_fingerprint, owner_id, interval_seconds, next_run_at, "
@@ -654,7 +655,7 @@ class SecureSchedulerRuntimeService(Service):
             record.expires_at,
             status,
         )
-        with self._connect() as connection:
+        with closing(self._connect()) as connection, connection:
             connection.execute(
                 "UPDATE secure_schedules SET status=? WHERE schedule_id=?",
                 (status, record.schedule_id),
@@ -676,7 +677,7 @@ class SecureSchedulerRuntimeService(Service):
     def _claim_occurrence(
         self, occurrence_id: str, record: ScheduleRecord, status: str
     ) -> bool:
-        with self._connect() as connection:
+        with closing(self._connect()) as connection, connection:
             cursor = connection.execute(
                 "INSERT OR IGNORE INTO scheduled_occurrences "
                 "(occurrence_id, schedule_id, due_at, status, run_id) "
@@ -698,7 +699,7 @@ class SecureSchedulerRuntimeService(Service):
             # A late dispatch return must not erase cancellation requested by
             # another thread after the occurrence was bound to its run.
             source_statuses = "('claimed', 'running')"
-        with self._connect() as connection:
+        with closing(self._connect()) as connection, connection:
             connection.execute(
                 "UPDATE scheduled_occurrences SET status=?, run_id=? "
                 f"WHERE occurrence_id=? AND status IN {source_statuses}",
@@ -707,7 +708,7 @@ class SecureSchedulerRuntimeService(Service):
 
     def _admit_occurrence(self, occurrence_id: str, schedule_id: str) -> bool:
         """Check eligibility before preparing a run; dispatch is separately bound."""
-        with self._connect() as connection:
+        with closing(self._connect()) as connection, connection:
             connection.execute("BEGIN IMMEDIATE")
             schedule = connection.execute(
                 "SELECT status FROM secure_schedules WHERE schedule_id=?",
@@ -732,7 +733,7 @@ class SecureSchedulerRuntimeService(Service):
         self, occurrence_id: str, schedule_id: str, run_id: str
     ) -> bool:
         """Atomically bind the workflow run before any worker can dispatch."""
-        with self._connect() as connection:
+        with closing(self._connect()) as connection, connection:
             connection.execute("BEGIN IMMEDIATE")
             schedule = connection.execute(
                 "SELECT status FROM secure_schedules WHERE schedule_id=?",
@@ -761,7 +762,7 @@ class SecureSchedulerRuntimeService(Service):
             return allowed
 
     def _reconcile_running(self) -> None:
-        with self._connect() as connection:
+        with closing(self._connect()) as connection, connection:
             rows = connection.execute(
                 "SELECT occurrence_id, schedule_id, run_id, status "
                 "FROM scheduled_occurrences "
@@ -805,7 +806,7 @@ class SecureSchedulerRuntimeService(Service):
                     skipped_record, missed_id, "schedule_occurrence_skipped"
                 )
             next_run += timedelta(seconds=record.interval_seconds)
-        with self._connect() as connection:
+        with closing(self._connect()) as connection, connection:
             if record.expires_at is not None and now >= record.expires_at:
                 connection.execute(
                     "UPDATE secure_schedules SET next_run_at=?, status='expired' "
@@ -820,7 +821,7 @@ class SecureSchedulerRuntimeService(Service):
                 )
 
     def _set_status_internal(self, schedule_id: str, status: str) -> None:
-        with self._connect() as connection:
+        with closing(self._connect()) as connection, connection:
             connection.execute(
                 "UPDATE secure_schedules SET status=? WHERE schedule_id=?",
                 (status, schedule_id),
@@ -830,7 +831,7 @@ class SecureSchedulerRuntimeService(Service):
         if self._database is None:
             return
         self._database.parent.mkdir(parents=True, exist_ok=True)
-        with self._connect() as connection:
+        with closing(self._connect()) as connection, connection:
             connection.executescript(
                 "CREATE TABLE IF NOT EXISTS secure_schedules ("
                 "schedule_id TEXT PRIMARY KEY, workflow_id TEXT NOT NULL, "

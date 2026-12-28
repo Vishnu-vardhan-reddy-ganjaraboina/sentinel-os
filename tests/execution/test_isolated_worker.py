@@ -447,6 +447,84 @@ def test_windows_job_close_clears_handle_after_success() -> None:
 
     assert job._handle is None
 
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows suspended worker startup")
+@pytest.mark.parametrize("failure_stage", ["job", "resume"])
+def test_windows_startup_failure_terminates_suspended_worker_and_closes_pipes(
+    monkeypatch,
+    failure_stage: str,
+) -> None:
+    import sentinel.execution.isolated_worker as worker_module
+
+    worker = make_worker()
+    processes = []
+    start_worker = worker._start_worker
+
+    def capture_worker(**kwargs):
+        process = start_worker(**kwargs)
+        processes.append(process)
+        return process
+
+    monkeypatch.setattr(worker, "_start_worker", capture_worker)
+
+    def fail_startup(*_args, **_kwargs):
+        raise OSError(f"simulated {failure_stage} setup failure")
+
+    if failure_stage == "job":
+        monkeypatch.setattr(worker_module, "_WindowsJob", fail_startup)
+    else:
+        monkeypatch.setattr(worker_module, "_resume_suspended_worker", fail_startup)
+
+    with pytest.raises(OSError, match="simulated"):
+        execute(worker, "tests.execution.worker_fixtures:add", 1, 2)
+
+    assert len(processes) == 1
+    process = processes[0]
+    assert process.poll() is not None
+    assert process.stdin is not None and process.stdin.closed
+    assert process.stdout is not None and process.stdout.closed
+    assert any(
+        event.action_type == "worker"
+        and event.phase == "failed"
+        for event in worker.action_policy.audit_recorder.events
+    )
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows Job Object API")
+def test_windows_job_assignment_failure_closes_process_and_job_handles(
+    monkeypatch,
+) -> None:
+    import ctypes
+    from unittest.mock import Mock, call
+
+    import sentinel.execution.isolated_worker as worker_module
+
+    kernel = type(
+        "FakeKernel",
+        (),
+        {
+            "CreateJobObjectW": Mock(return_value=101),
+            "OpenProcess": Mock(return_value=202),
+            "SetInformationJobObject": Mock(return_value=True),
+            "AssignProcessToJobObject": Mock(return_value=False),
+            "CloseHandle": Mock(return_value=True),
+            "TerminateJobObject": Mock(return_value=True),
+        },
+    )()
+    monkeypatch.setattr(ctypes, "WinDLL", lambda *_args, **_kwargs: kernel)
+    monkeypatch.setattr(ctypes, "get_last_error", lambda: 5)
+    monkeypatch.setattr(
+        worker_module,
+        "_resume_suspended_worker",
+        lambda _pid: pytest.fail("unassigned worker was resumed"),
+    )
+
+    with pytest.raises(OSError, match="AssignProcessToJobObject failed"):
+        worker_module._WindowsJob(303, WorkerLimits())
+
+    assert kernel.CloseHandle.call_args_list == [call(202), call(101)]
+    kernel.AssignProcessToJobObject.assert_called_once()
+
 def test_worker_preserves_execution_error_when_cleanup_fails(monkeypatch) -> None:
     from types import SimpleNamespace
 
@@ -527,3 +605,139 @@ def test_worker_reports_cleanup_failure_after_success(monkeypatch) -> None:
     assert "worker termination failure" in str(caught.value.__cause__)
     notes = getattr(caught.value, "__notes__", [])
     assert any("job close failure" in note for note in notes)
+
+@pytest.mark.skipif(
+    not Path("/proc").is_dir(),
+    reason="Linux-only Bubblewrap termination/workspace integration",
+)
+def test_bubblewrap_workspace_retained_on_real_termination_failure(
+    tmp_path, monkeypatch
+):
+    import shutil
+    from types import SimpleNamespace
+
+    process = SimpleNamespace(pid=43212)
+    original_error = RuntimeError("original worker communication failure")
+    termination_error = OSError("worker termination failure")
+
+    worker = make_worker(
+        workspace_parent=tmp_path,
+        bubblewrap=True,
+    )
+    observed_workspaces = []
+    observed_roots = []
+
+    def fake_start_worker(**kwargs):
+        workspace = kwargs["cwd"]
+        package_source = kwargs["package_source"]
+        observed_workspaces.append(workspace)
+        observed_roots.append(package_source.parent)
+        return process
+
+    def fail_communication(*args, **kwargs):
+        raise original_error
+
+    def fail_termination(process, job, grace):
+        raise termination_error
+
+    monkeypatch.setattr(worker, "_start_worker", fake_start_worker)
+    monkeypatch.setattr(worker, "_communicate_bounded", fail_communication)
+    monkeypatch.setattr(worker, "_terminate", fail_termination)
+
+    try:
+        with pytest.raises(
+            RuntimeError,
+            match="original worker communication failure",
+        ) as caught:
+            execute(
+                worker,
+                "tests.execution.worker_fixtures:add",
+                1,
+                2,
+            )
+
+        assert caught.value is original_error
+        assert len(observed_workspaces) == 1
+        assert len(observed_roots) == 1
+
+        workspace = observed_workspaces[0]
+        root = observed_roots[0]
+        package_source = root / "source"
+
+        assert workspace == root / "workspace"
+        assert workspace.is_dir()
+        assert package_source.is_dir()
+        assert root.is_dir()
+
+        notes = getattr(caught.value, "__notes__", [])
+        assert any("worker termination failure" in note for note in notes)
+        assert any(str(root) in note for note in notes)
+        assert any(
+            "retained because worker termination could not be confirmed"
+            in note
+            for note in notes
+        )
+    finally:
+        for root in observed_roots:
+            if root.exists():
+                shutil.rmtree(root)
+
+def test_output_limit_termination_failure_is_reported_without_thread_exception(
+    monkeypatch,
+) -> None:
+    import subprocess
+    import sys
+
+    worker = make_worker()
+    termination_error = OSError("simulated termination failure")
+    original_terminate = worker._terminate
+    termination_calls = 0
+
+    def fail_first_termination(process, job, grace):
+        nonlocal termination_calls
+        termination_calls += 1
+        if termination_calls == 1:
+            raise termination_error
+        original_terminate(process, job, grace)
+
+    monkeypatch.setattr(worker, "_terminate", fail_first_termination)
+    process = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import sys, time; "
+                "sys.stdout.write('x' * 65536); "
+                "sys.stdout.flush(); "
+                "time.sleep(0.15)"
+            ),
+        ],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+    )
+
+    try:
+        with pytest.raises(
+            ProcessError,
+            match="Worker termination failed after output limit was exceeded",
+        ) as caught:
+            worker._communicate_bounded(
+                process,
+                b"{}",
+                8,
+                timeout=3.0,
+                job=None,
+                grace=0.1,
+            )
+
+        assert caught.value.__cause__ is termination_error
+        assert process.poll() is not None
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait(timeout=2.0)
+        if process.stdin is not None:
+            process.stdin.close()
+        if process.stdout is not None:
+            process.stdout.close()

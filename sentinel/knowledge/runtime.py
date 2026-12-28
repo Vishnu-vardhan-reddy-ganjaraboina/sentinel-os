@@ -168,10 +168,10 @@ class KnowledgeRuntimeService(Service):
 
         Shutdown is idempotent.
         """
-        if not self._initialized:
-            return
-
-        self._knowledge.retriever.vector_store.close()
+        vector_store = self._knowledge.retriever.vector_store
+        close = getattr(vector_store, "close", None)
+        if callable(close):
+            close()
         self._initialized = False
 
     def health(self) -> dict[str, bool]:

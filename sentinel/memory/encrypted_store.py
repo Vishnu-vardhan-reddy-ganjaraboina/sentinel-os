@@ -23,15 +23,29 @@ class EncryptedStorageBackend(StorageBackend):
     def __init__(self, backend: StorageBackend, key: bytes | str) -> None:
         if not isinstance(backend, StorageBackend):
             raise TypeError("backend must implement StorageBackend")
+        self._fernet = self.validate_key(key)
+        self._backend = backend
+
+    @staticmethod
+    def validate_key(key: bytes | str) -> Fernet:
+        """Validate externally supplied Fernet key material."""
         if isinstance(key, str):
-            key = key.encode("ascii")
+            try:
+                key = key.encode("ascii")
+            except UnicodeEncodeError as exc:
+                raise ValueError(
+                    "key must be a valid URL-safe Fernet key"
+                ) from exc
+
         if not isinstance(key, bytes):
             raise TypeError("key must be bytes or a Fernet key string")
+
         try:
-            self._fernet = Fernet(key)
+            return Fernet(key)
         except (ValueError, TypeError) as exc:
-            raise ValueError("key must be a valid URL-safe Fernet key") from exc
-        self._backend = backend
+            raise ValueError(
+                "key must be a valid URL-safe Fernet key"
+            ) from exc
 
     @staticmethod
     def generate_key() -> bytes:
@@ -49,6 +63,27 @@ class EncryptedStorageBackend(StorageBackend):
 
     def close(self) -> None:
         self.disconnect()
+
+    def maintenance_identity(self) -> str:
+        'Forward the optional maintenance identity capability.'
+        method = getattr(self._backend, "maintenance_identity", None)
+        if not callable(method):
+            raise TypeError("Underlying backend does not support guarded maintenance")
+        identity = method()
+        if not isinstance(identity, str):
+            raise TypeError(
+                'Underlying backend returned an invalid maintenance identity'
+            )
+        return identity
+
+    @contextmanager
+    def maintenance_guard(self) -> Iterator[str]:
+        'Forward the underlying guarded maintenance context.'
+        method = getattr(self._backend, "maintenance_guard", None)
+        if not callable(method):
+            raise TypeError("Underlying backend does not support guarded maintenance")
+        with method() as identity:
+            yield identity
 
     @contextmanager
     def atomic(self) -> Iterator[None]:

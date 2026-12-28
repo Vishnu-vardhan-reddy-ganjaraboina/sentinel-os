@@ -16,6 +16,7 @@ from sentinel.memory.interfaces import MemoryEntry
 from sentinel.memory.manager import MemoryManager
 from sentinel.memory.ownership import SYSTEM_OWNER_ID
 from sentinel.memory.persistent_store import PersistentMemoryStore
+from sentinel.security import os_keyring
 from sentinel.security.session import SecuritySession
 from sentinel.storage.backends.sqlite import SQLiteBackend
 
@@ -59,6 +60,15 @@ class MemoryService:
             manager,
             session_validator=validator,
             access_mode=MemoryAccessMode.SECURE,
+        )
+
+    @property
+    def has_encrypted_persistent_storage(self) -> bool:
+        """Whether the backing store is owner-aware persistent encrypted storage."""
+        store = self._manager.store
+        return (
+            isinstance(store, PersistentMemoryStore)
+            and isinstance(store.backend, EncryptedStorageBackend)
         )
 
     @property
@@ -136,10 +146,48 @@ class MemoryService:
         cls, database: str | Path, key: bytes | str
     ) -> MemoryService:
         """Create encrypted SQLite memory using an externally managed key."""
+        EncryptedStorageBackend.validate_key(key)
         backend = SQLiteBackend(database)
         encrypted = EncryptedStorageBackend(backend, key)
         store = PersistentMemoryStore(encrypted)
         return cls(MemoryManager(store=store))
+
+    @classmethod
+    def with_keyring_encrypted_sqlite(
+        cls,
+        database: str | Path,
+        *,
+        service_name: str = "sentinel-os-memory-v1",
+        username: str = "default",
+    ) -> MemoryService:
+        """Create encrypted memory using a key provisioned in the OS keyring.
+
+        The key is never generated or persisted in application configuration.
+        Provisioning is an explicit deployment step; missing credentials fail
+        closed rather than silently creating an unrecoverable key.
+        """
+        if not isinstance(service_name, str) or not service_name.strip():
+            raise ValueError("service_name must be a non-empty string.")
+        if not isinstance(username, str) or not username.strip():
+            raise ValueError("username must be a non-empty string.")
+        try:
+            import keyring
+            keyring_backend = keyring.get_keyring()
+        except Exception as exc:
+            raise RuntimeError("The operating-system keyring is unavailable.") from exc
+        os_keyring.require_supported_os_keyring_backend(keyring_backend)
+        try:
+            key = keyring.get_password(service_name, username)
+        except Exception as exc:
+            raise RuntimeError(
+                "The operating-system keyring could not return the memory key."
+            ) from exc
+        if not isinstance(key, str) or not key.strip():
+            raise RuntimeError(
+                "Encrypted memory key is not provisioned in the operating-system "
+                "keyring. Provision it before starting production Sentinel."
+            )
+        return cls.with_encrypted_sqlite(database, key)
 
     @property
     def manager(self) -> MemoryManager:

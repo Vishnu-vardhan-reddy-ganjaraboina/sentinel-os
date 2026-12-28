@@ -4,8 +4,12 @@ Runtime composition for Sentinel OS.
 
 from __future__ import annotations
 
+import base64
 import os
+import sqlite3
 from collections.abc import Iterator
+from contextlib import closing
+from datetime import datetime
 from pathlib import Path
 from typing import TypeVar
 
@@ -19,6 +23,7 @@ from sentinel.execution.isolated_worker import IsolatedWorker, WorkerLimits
 from sentinel.execution.runtime import ExecutionRuntimeService
 from sentinel.execution.task_invocation import TaskOperation
 from sentinel.infrastructure.configuration import Configuration
+from sentinel.infrastructure.data_paths import resolve_database_path
 from sentinel.infrastructure.secure_scheduler import SecureSchedulerRuntimeService
 from sentinel.kernel.service import Service
 from sentinel.knowledge.embeddings import (
@@ -38,7 +43,14 @@ from sentinel.memory.access import MemoryAccessMode
 from sentinel.memory.runtime import MemoryRuntimeService
 from sentinel.memory.service import MemoryService
 from sentinel.orchestration.runtime import OrchestrationRuntimeService
+from sentinel.plugins.manifest import (
+    PluginTrustStore,
+    TrustedPluginOperation,
+    TrustedPluginRecord,
+)
 from sentinel.plugins.secure_runtime import SecurePluginRuntimeService
+from sentinel.plugins.signatures import PublisherTrustStore, TrustedPublisherKey
+from sentinel.plugins.state_store import SQLitePluginStateStore
 from sentinel.security.action_policy import (
     ActionAuditRecorder,
     ActionPolicy,
@@ -53,6 +65,17 @@ from sentinel.sync.key_provider import SigningKeyProvider
 from sentinel.sync.secure_runtime import SecureSyncRuntimeService
 
 _ServiceT = TypeVar("_ServiceT", bound=Service)
+
+
+def _parse_publisher_time(value: object) -> datetime | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError("Publisher validity must be an ISO-8601 string.")
+    parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    if parsed.tzinfo is None:
+        raise ValueError("Publisher validity timestamps must include a timezone.")
+    return parsed
 
 
 class AuthenticatedIdentityResolver:
@@ -432,11 +455,33 @@ class RuntimeComposer:
         The returned Runtime contains the shared Memory and Knowledge
         dependencies used by the core runtime services.
         """
+        environment = (
+            None
+            if self._configuration is None
+            else self._configuration.get("runtime.environment")
+        )
+        production = (
+            isinstance(environment, str)
+            and environment.strip().lower() == "production"
+        )
+        if (
+            production
+            and self._memory_access_mode is not MemoryAccessMode.SECURE
+        ):
+            raise RuntimeError(
+                "Production runtime requires the secure memory access mode."
+            )
+
         shared_memory = (
             self._memory
             if self._memory is not None
-            else MemoryService(access_mode=self._memory_access_mode)
+            else self._create_memory_service(self._configuration)
         )
+        if production and not shared_memory.has_encrypted_persistent_storage:
+            raise RuntimeError(
+                "Injected production memory must use owner-aware encrypted "
+                "persistent storage."
+            )
         shared_memory._configure_access_mode(self._memory_access_mode)
 
         resolved_vector_store = (
@@ -484,21 +529,43 @@ class RuntimeComposer:
             if self._security_service is None
             else AuthenticatedIdentityResolver(self._security_service).resolve
         )
+        workflow_database, scheduler_database = self._resolve_operational_databases(
+            self._configuration,
+            audit_database=database,
+        )
+        plugin_state_store = self._create_plugin_state_store(
+            self._configuration,
+            audit_database=database,
+            operational_databases=(workflow_database, scheduler_database),
+        )
+        plugin_runtime = SecurePluginRuntimeService(
+            worker,
+            self._security_service,
+            self._action_policy,
+            resolver,
+            self._create_plugin_trust_store(self._configuration),
+            plugin_state_store,
+            publisher_trust_store=self._create_plugin_publisher_trust_store(
+                self._configuration
+            ),
+        )
         workflow_runtime = SecureWorkflowRuntimeService(
             execution_runtime,
             self._security_service,
             self._action_policy,
             resolver,
-            database,
+            workflow_database,
+            plugins=plugin_runtime,
         )
         scheduler_runtime = SecureSchedulerRuntimeService(
             workflow_runtime,
             self._security_service,
             self._action_policy,
-            database,
+            scheduler_database,
         )
         services: tuple[Service, ...] = (
             execution_runtime,
+            plugin_runtime,
             workflow_runtime,
             scheduler_runtime,
             OrchestrationRuntimeService(
@@ -518,18 +585,12 @@ class RuntimeComposer:
             knowledge_runtime,
         )
 
-        plugin_runtime = SecurePluginRuntimeService(
-            worker,
-            self._security_service,
-            self._action_policy,
-            resolver,
-        )
         device_runtime = SecureDeviceRuntimeService(
             self._security_service,
             self._action_policy,
             resolver,
         )
-        services = (*services, plugin_runtime, device_runtime)
+        services = (*services, device_runtime)
 
         reasoning_provider = self._create_reasoning_provider(
             self._configuration,
@@ -537,7 +598,11 @@ class RuntimeComposer:
         if reasoning_provider is not None:
             services = (
                 *services,
-                BrainRuntimeService(reasoning_provider),
+                BrainRuntimeService(
+                    reasoning_provider,
+                    security_service=self._security_service,
+                    action_policy=self._action_policy,
+                ),
             )
 
         if self._configuration is not None and self._configuration.exists("storage"):
@@ -546,6 +611,12 @@ class RuntimeComposer:
                 "storage.database",
                 "data/sentinel.db",
             )
+            if str(backend).strip().lower() == "sqlite":
+                database = resolve_database_path(
+                    self._configuration,
+                    "storage.database",
+                    "data/sentinel.db",
+                )
             directory = self._configuration.get(
                 "storage.directory",
                 "data/storage",
@@ -636,6 +707,189 @@ class RuntimeComposer:
         )
 
     @staticmethod
+    def _create_plugin_trust_store(
+        configuration: Configuration | None,
+    ) -> PluginTrustStore:
+        """Load explicit host trust records; absent configuration trusts none."""
+        if configuration is None:
+            return PluginTrustStore()
+        configured = configuration.get("plugins.trusted_plugins", [])
+        if not isinstance(configured, list):
+            raise ValueError("plugins.trusted_plugins must be a list.")
+        records: list[TrustedPluginRecord] = []
+        for item in configured:
+            if not isinstance(item, dict):
+                raise ValueError("Each trusted plugin record must be a mapping.")
+            plugin_id = item.get("plugin_id")
+            version = item.get("version")
+            hook_references = item.get("hooks")
+            hook_hashes = item.get("hook_hashes")
+            dependency_hashes = item.get("dependency_hashes", {})
+            operation_config = item.get("operations", {})
+            if (
+                not isinstance(plugin_id, str)
+                or not isinstance(version, str)
+                or not isinstance(hook_references, dict)
+                or any(
+                    not isinstance(hook, str) or not isinstance(reference, str)
+                    for hook, reference in hook_references.items()
+                )
+                or not isinstance(hook_hashes, dict)
+                or any(
+                    not isinstance(hook, str) or not isinstance(digest, str)
+                    for hook, digest in hook_hashes.items()
+                )
+                or not isinstance(dependency_hashes, dict)
+                or any(
+                    not isinstance(module, str) or not isinstance(digest, str)
+                    for module, digest in dependency_hashes.items()
+                )
+                or not isinstance(operation_config, dict)
+            ):
+                raise ValueError("Trusted plugin record fields are invalid.")
+            trusted_operations: dict[str, TrustedPluginOperation] = {}
+            for operation_id, operation in operation_config.items():
+                if (
+                    not isinstance(operation_id, str)
+                    or not isinstance(operation, dict)
+                    or not isinstance(operation.get("version"), str)
+                    or not isinstance(operation.get("callable"), str)
+                    or not isinstance(operation.get("sha256"), str)
+                    or not isinstance(operation.get("input_schema"), dict)
+                    or not isinstance(operation.get("output_schema"), dict)
+                ):
+                    raise ValueError("Trusted plugin operation fields are invalid.")
+                trusted_operations[operation_id] = TrustedPluginOperation(
+                    operation_id,
+                    operation["version"],
+                    operation["callable"],
+                    operation["sha256"],
+                    operation["input_schema"],
+                    operation["output_schema"],
+                )
+            records.append(
+                TrustedPluginRecord(
+                    plugin_id,
+                    version,
+                    hook_references,
+                    hook_hashes,
+                    dependency_hashes,
+                    trusted_operations,
+                )
+            )
+        revoked_values = configuration.get("plugins.revoked_plugins", [])
+        if not isinstance(revoked_values, list):
+            raise ValueError("plugins.revoked_plugins must be a list.")
+        revoked: list[tuple[str, str]] = []
+        for item in revoked_values:
+            if (
+                not isinstance(item, dict)
+                or not isinstance(item.get("plugin_id"), str)
+                or not isinstance(item.get("version"), str)
+            ):
+                raise ValueError("Revoked plugin entries are invalid.")
+            revoked.append((item["plugin_id"], item["version"]))
+        return PluginTrustStore(tuple(records), revoked=tuple(revoked))
+
+    @staticmethod
+    def _create_plugin_publisher_trust_store(
+        configuration: Configuration | None,
+    ) -> PublisherTrustStore:
+        """Load host-provisioned Ed25519 public keys; private keys are rejected."""
+        if configuration is None:
+            return PublisherTrustStore()
+        configured = configuration.get("plugins.trusted_publishers", [])
+        if not isinstance(configured, list):
+            raise ValueError("plugins.trusted_publishers must be a list.")
+        keys: list[TrustedPublisherKey] = []
+        for item in configured:
+            if not isinstance(item, dict):
+                raise ValueError("Each trusted publisher key must be a mapping.")
+            allowed_fields = {
+                "publisher_id", "key_id", "public_key", "allowed_plugins",
+                "active", "revoked", "not_before", "not_after",
+            }
+            if set(item) - allowed_fields or not {
+                "publisher_id", "key_id", "public_key", "allowed_plugins"
+            }.issubset(item):
+                raise ValueError("Trusted publisher key fields are invalid.")
+            encoded = item["public_key"]
+            allowed = item["allowed_plugins"]
+            if (
+                not isinstance(item.get("publisher_id"), str)
+                or not isinstance(item.get("key_id"), str)
+                or not isinstance(encoded, str)
+                or not isinstance(allowed, list)
+                or not all(isinstance(scope, str) for scope in allowed)
+                or not isinstance(item.get("active", True), bool)
+                or not isinstance(item.get("revoked", False), bool)
+            ):
+                raise ValueError("Trusted publisher key fields are invalid.")
+            try:
+                public_key = base64.b64decode(encoded, validate=True)
+                not_before = _parse_publisher_time(item.get("not_before"))
+                not_after = _parse_publisher_time(item.get("not_after"))
+            except (ValueError, TypeError) as exc:
+                raise ValueError("Trusted publisher key fields are invalid.") from exc
+            keys.append(
+                TrustedPublisherKey(
+                    publisher_id=item["publisher_id"],
+                    key_id=item["key_id"],
+                    public_key=public_key,
+                    allowed_plugins=tuple(allowed),
+                    active=item.get("active", True),
+                    revoked=item.get("revoked", False),
+                    not_before=not_before,
+                    not_after=not_after,
+                )
+            )
+        revoked_publishers = configuration.get(
+            "plugins.revoked_publishers", []
+        )
+        if not isinstance(revoked_publishers, list):
+            raise ValueError("plugins.revoked_publishers must be a list.")
+        return PublisherTrustStore(
+            tuple(keys),
+            revoked_publishers=tuple(revoked_publishers),
+        )
+
+    @staticmethod
+    def _create_plugin_state_store(
+        configuration: Configuration | None,
+        *,
+        audit_database: str | Path | None,
+        operational_databases: tuple[Path | None, Path | None],
+    ) -> SQLitePluginStateStore | None:
+        """Create durable state storage whenever production or explicitly set."""
+        if configuration is None:
+            return None
+        environment = configuration.get("runtime.environment")
+        production = (
+            isinstance(environment, str)
+            and environment.strip().lower() == "production"
+        )
+        if not production and not configuration.exists("plugins.database_path"):
+            return None
+        database = resolve_database_path(
+            configuration,
+            "plugins.database_path",
+            "data/sentinel-plugins.sqlite3",
+        ).expanduser().resolve()
+        other_databases = [
+            None if audit_database is None else Path(audit_database).resolve(),
+            *(
+                None if path is None else path.resolve()
+                for path in operational_databases
+            ),
+        ]
+        if database in {path for path in other_databases if path is not None}:
+            raise ValueError(
+                "Plugin state must use a separate database from audit, workflow, "
+                "and scheduler state."
+            )
+        return SQLitePluginStateStore(database)
+
+    @staticmethod
     def _create_isolated_worker(
         configuration: Configuration | None,
         action_policy: ActionPolicy | None,
@@ -691,10 +945,37 @@ class RuntimeComposer:
             )
         if not isinstance(bubblewrap, bool):
             raise ValueError("execution.worker.bubblewrap must be a Boolean.")
+
+        workspace_parent_value = configuration.get(
+            "execution.worker.workspace_parent"
+        )
+        if workspace_parent_value is not None and not isinstance(
+            workspace_parent_value, (str, Path)
+        ):
+            raise ValueError(
+                "execution.worker.workspace_parent must be a path or None."
+            )
+        if bubblewrap:
+            if cwd_value is not None:
+                raise ValueError(
+                    "execution.worker.cwd cannot be used with Bubblewrap; "
+                    "configure execution.worker.workspace_parent."
+                )
+            if workspace_parent_value is None:
+                raise ValueError(
+                    "execution.worker.workspace_parent is required "
+                    "when Bubblewrap is enabled."
+                )
+        elif workspace_parent_value is not None:
+            raise ValueError(
+                "execution.worker.workspace_parent requires Bubblewrap."
+            )
+
         return IsolatedWorker(
             allowed_modules=set(allowed_modules),
             limits=limits,
             cwd=cwd_value,
+            workspace_parent=workspace_parent_value,
             terminate_grace_seconds=float(grace),
             bubblewrap=bubblewrap,
             environment_allowlist=environment_allowlist,
@@ -816,6 +1097,143 @@ class RuntimeComposer:
         raise ValueError(f"Unsupported knowledge embedding provider: {provider!r}.")
 
     @staticmethod
+    def _resolve_operational_databases(
+        configuration: Configuration | None,
+        *,
+        audit_database: str | Path | None,
+    ) -> tuple[Path | None, Path | None]:
+        """Keep workflow and scheduler state out of security audit storage."""
+        if configuration is None:
+            return (
+                None if audit_database is None else Path(audit_database),
+                None if audit_database is None else Path(audit_database),
+            )
+        if (
+            audit_database is None
+            and not configuration.exists("workflow.database_path")
+            and not configuration.exists("scheduler.database_path")
+        ):
+            return None, None
+
+        workflow_database = resolve_database_path(
+            configuration,
+            "workflow.database_path",
+            "data/sentinel-workflows.sqlite3",
+        )
+        scheduler_database = resolve_database_path(
+            configuration,
+            "scheduler.database_path",
+            "data/sentinel-scheduler.sqlite3",
+        )
+        workflow_database = workflow_database.expanduser().resolve()
+        scheduler_database = scheduler_database.expanduser().resolve()
+        if workflow_database == scheduler_database:
+            raise ValueError(
+                "workflow.database_path and scheduler.database_path must be separate."
+            )
+        if audit_database is not None:
+            audit_path = Path(audit_database).expanduser().resolve()
+            if audit_path in {workflow_database, scheduler_database}:
+                raise ValueError(
+                    "Workflow and scheduler databases must be separate from "
+                    "security.action_policy.audit_database."
+                )
+            RuntimeComposer._reject_legacy_operational_state(
+                audit_path,
+                {
+                    "secure_workflows",
+                    "workflow_runs",
+                    "workflow_history",
+                    "secure_schedules",
+                    "scheduled_occurrences",
+                },
+            )
+        return workflow_database, scheduler_database
+
+    @staticmethod
+    def _reject_legacy_operational_state(
+        audit_database: Path,
+        operational_tables: set[str],
+    ) -> None:
+        """Avoid silently abandoning legacy workflow/scheduler rows in audit DB."""
+        if not audit_database.is_file():
+            return
+        uri = audit_database.as_uri() + "?mode=ro"
+        try:
+            with closing(sqlite3.connect(uri, uri=True)) as connection:
+                rows = connection.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                ).fetchall()
+        except sqlite3.Error as exc:
+            raise RuntimeError(
+                "Legacy operational storage could not be inspected safely."
+            ) from exc
+        found = sorted(
+            str(row[0]) for row in rows if row and row[0] in operational_tables
+        )
+        if found:
+            raise RuntimeError(
+                "Legacy workflow/scheduler state remains in the security audit "
+                "database (" + ", ".join(found) + "). A verified data migration "
+                "is required before using separate operational databases."
+            )
+
+    def _create_memory_service(
+        self,
+        configuration: Configuration | None,
+    ) -> MemoryService:
+        """Create memory storage with explicit production persistence policy."""
+        if configuration is None:
+            return MemoryService(access_mode=self._memory_access_mode)
+
+        environment = configuration.get("runtime.environment")
+        production = (
+            isinstance(environment, str)
+            and environment.strip().lower() == "production"
+        )
+        backend = configuration.get("memory.backend", "memory")
+        if not isinstance(backend, str) or not backend.strip():
+            raise ValueError("memory.backend must be a non-empty string.")
+        normalized_backend = backend.strip().lower()
+
+        if production and normalized_backend != "encrypted_sqlite":
+            raise RuntimeError(
+                "Production memory requires memory.backend: encrypted_sqlite; "
+                "in-memory or plaintext memory is not accepted."
+            )
+        if normalized_backend == "memory":
+            return MemoryService(access_mode=self._memory_access_mode)
+        if normalized_backend == "sqlite":
+            if production:
+                raise RuntimeError("Plaintext SQLite memory is disabled in production.")
+            database = resolve_database_path(
+                configuration,
+                "memory.database_path",
+                "data/sentinel-memory.sqlite3",
+            )
+            return MemoryService.with_sqlite(database)
+        if normalized_backend == "encrypted_sqlite":
+            database = resolve_database_path(
+                configuration,
+                "memory.database_path",
+                "data/sentinel-memory.sqlite3",
+            )
+            service_name = configuration.get(
+                "memory.keyring_service", "sentinel-os-memory-v1"
+            )
+            username = configuration.get("memory.keyring_username", "default")
+            if not isinstance(service_name, str) or not isinstance(username, str):
+                raise ValueError("Memory keyring identifiers must be strings.")
+            return MemoryService.with_keyring_encrypted_sqlite(
+                database,
+                service_name=service_name,
+                username=username,
+            )
+        raise ValueError(
+            "memory.backend must be one of: memory, sqlite, encrypted_sqlite."
+        )
+
+    @staticmethod
     def _create_knowledge_vector_store(
         configuration: Configuration | None,
     ) -> VectorStore:
@@ -853,7 +1271,8 @@ class RuntimeComposer:
             return InMemoryVectorStore()
 
         if backend == "sqlite":
-            database_path = configuration.get(
+            database_path = resolve_database_path(
+                configuration,
                 "knowledge.database_path",
                 "data/sentinel-knowledge.db",
             )

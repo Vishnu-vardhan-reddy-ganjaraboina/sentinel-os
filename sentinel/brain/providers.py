@@ -2,15 +2,17 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
 import time
 from collections.abc import Mapping
-from typing import Any, Protocol
+from http.client import HTTPMessage
+from typing import IO, Any, NoReturn, Protocol
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
-from urllib.request import Request, urlopen
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from sentinel.brain.reasoning import ReasoningEvidence, ReasoningProvider
 
@@ -27,6 +29,77 @@ class _HTTPResponse(Protocol):
 
 class _HTTPOpener(Protocol):
     def open(self, request: Request, timeout: float) -> _HTTPResponse: ...
+
+
+class _RejectRedirectHandler(HTTPRedirectHandler):
+    """Reject every redirect before urllib parses or follows its Location."""
+
+    def _reject_redirect(
+        self,
+        request: Request,
+        response: IO[bytes],
+        code: int,
+        message: str,
+        headers: HTTPMessage,
+    ) -> NoReturn:
+        # Do not include Location or response headers in the error message.
+        raise HTTPError(
+            request.full_url,
+            code,
+            "Model provider redirects are disabled.",
+            headers,
+            response,
+        )
+
+    def http_error_301(
+        self,
+        request: Request,
+        response: IO[bytes],
+        code: int,
+        message: str,
+        headers: HTTPMessage,
+    ) -> NoReturn:
+        self._reject_redirect(request, response, code, message, headers)
+
+    def http_error_302(
+        self,
+        request: Request,
+        response: IO[bytes],
+        code: int,
+        message: str,
+        headers: HTTPMessage,
+    ) -> NoReturn:
+        self._reject_redirect(request, response, code, message, headers)
+
+    def http_error_303(
+        self,
+        request: Request,
+        response: IO[bytes],
+        code: int,
+        message: str,
+        headers: HTTPMessage,
+    ) -> NoReturn:
+        self._reject_redirect(request, response, code, message, headers)
+
+    def http_error_307(
+        self,
+        request: Request,
+        response: IO[bytes],
+        code: int,
+        message: str,
+        headers: HTTPMessage,
+    ) -> NoReturn:
+        self._reject_redirect(request, response, code, message, headers)
+
+    def http_error_308(
+        self,
+        request: Request,
+        response: IO[bytes],
+        code: int,
+        message: str,
+        headers: HTTPMessage,
+    ) -> NoReturn:
+        self._reject_redirect(request, response, code, message, headers)
 
 
 class OpenAICompatibleReasoningProvider(ReasoningProvider):
@@ -81,13 +154,70 @@ class OpenAICompatibleReasoningProvider(ReasoningProvider):
         if not isinstance(configured_key, str):
             raise TypeError("api_key must be a string or None")
         self._api_key = configured_key.strip()
-        self.model = model.strip()
-        self.timeout_seconds = float(timeout_seconds)
-        self.max_output_tokens = max_output_tokens
-        self.max_request_chars = max_request_chars
-        self.max_response_bytes = max_response_bytes
-        self.max_retries = max_retries
+        self._model = model.strip()
+        self._timeout_seconds = float(timeout_seconds)
+        self._max_output_tokens = max_output_tokens
+        self._max_request_chars = max_request_chars
+        self._max_response_bytes = max_response_bytes
+        self._max_retries = max_retries
         self._opener = opener
+
+    @property
+    def model(self) -> str:
+        """Immutable model setting bound to provider invocation policy."""
+        return self._model
+
+    @property
+    def timeout_seconds(self) -> float:
+        """Immutable transport timeout."""
+        return self._timeout_seconds
+
+    @property
+    def max_output_tokens(self) -> int:
+        """Immutable output token bound."""
+        return self._max_output_tokens
+
+    @property
+    def max_request_chars(self) -> int:
+        """Immutable request size bound."""
+        return self._max_request_chars
+
+    @property
+    def max_response_bytes(self) -> int:
+        """Immutable response size bound."""
+        return self._max_response_bytes
+
+    @property
+    def max_retries(self) -> int:
+        """Immutable retry bound."""
+        return self._max_retries
+
+    @property
+    def provider_id(self) -> str:
+        """Stable adapter identity used by policy and audit records."""
+        return "openai-compatible"
+
+    @property
+    def endpoint(self) -> str:
+        """Validated request destination, excluding credentials and query data."""
+        return f"{self._base_url}/chat/completions"
+
+    @property
+    def configuration_revision(self) -> str:
+        """Digest of non-secret settings that affect request disclosure/behavior."""
+        settings = {
+            "provider": self.provider_id,
+            "endpoint": self.endpoint,
+            "model": self.model,
+            "timeout_seconds": self.timeout_seconds,
+            "max_output_tokens": self.max_output_tokens,
+            "max_request_chars": self.max_request_chars,
+            "max_response_bytes": self.max_response_bytes,
+            "max_retries": self.max_retries,
+            "credentials_configured": bool(self._api_key),
+        }
+        encoded = json.dumps(settings, sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
     def generate(
         self,
@@ -193,7 +323,10 @@ class OpenAICompatibleReasoningProvider(ReasoningProvider):
         for attempt in range(self.max_retries + 1):
             try:
                 response = (
-                    urlopen(request, timeout=self.timeout_seconds)
+                    build_opener(_RejectRedirectHandler()).open(
+                        request,
+                        timeout=self.timeout_seconds,
+                    )
                     if opener is None
                     else opener.open(request, timeout=self.timeout_seconds)
                 )
@@ -207,17 +340,20 @@ class OpenAICompatibleReasoningProvider(ReasoningProvider):
                 finally:
                     response.close()
             except HTTPError as exc:
-                retryable = exc.code in {429, 500, 502, 503, 504}
+                # A 429 explicitly rejects the request. A redirect or server
+                # error may have followed partial processing and is never replayed.
+                retryable = exc.code == 429
                 exc.close()
                 if not retryable or attempt >= self.max_retries:
                     raise ReasoningProviderError(
                         "Model provider rejected or failed the request."
                     ) from None
             except (URLError, TimeoutError, OSError):
-                if attempt >= self.max_retries:
-                    raise ReasoningProviderError(
-                        "Model provider is unavailable or timed out."
-                    ) from None
+                # The connection may have failed after the provider received
+                # the request. Never replay an invocation with an uncertain outcome.
+                raise ReasoningProviderError(
+                    "Model provider is unavailable or timed out."
+                ) from None
             time.sleep(min(0.25 * (2**attempt), 2.0))
         raise ReasoningProviderError("Model provider request failed.")
 

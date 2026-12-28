@@ -8,10 +8,10 @@ import ctypes
 import hashlib
 import os
 import threading
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import Protocol
+from typing import Any, Protocol, cast
 
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import (
@@ -32,7 +32,9 @@ def _provisioning_guard(service_name: str, device_id: str) -> Iterator[None]:
             yield
         return
 
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    ctypes_api = cast(Any, ctypes)
+    win_dll = cast(Callable[..., Any], ctypes_api.WinDLL)
+    kernel32 = win_dll("kernel32", use_last_error=True)
     kernel32.CreateMutexW.argtypes = (
         ctypes.c_void_p, ctypes.c_int, ctypes.c_wchar_p
     )

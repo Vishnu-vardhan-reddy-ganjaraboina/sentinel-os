@@ -1,3 +1,6 @@
+runtime:
+  environment: production
+
 logging:
   level: INFO
   file: logs/sentinel.log
@@ -16,15 +19,39 @@ knowledge:
   backend: sqlite
   database_path: data/sentinel-knowledge.db
 
+memory:
+  backend: encrypted_sqlite
+  database_path: data/sentinel-memory.sqlite3
+  keyring_service: sentinel-os-memory-v1
+  keyring_username: default
+
+workflow:
+  database_path: data/sentinel-workflows.sqlite3
+
+scheduler:
+  database_path: data/sentinel-scheduler.sqlite3
+
 control_plane:
+  audit_database: data/control-plane-audit.sqlite3
   tls:
     enabled: true
     certfile: secrets/tls/server-cert.pem
     keyfile: secrets/tls/server-key.pem
   authentication:
     enabled: true
+  read_only: true
 
+security:
+  action_policy:
+    deny_all: true
+
+# Provision the encrypted memory key first with:
+# python scripts/provision_memory_key.py
+# Back up the OS keyring entry using an approved recovery process.
 # Production startup also requires SENTINEL_ADMIN_USERNAME and
-# SENTINEL_ADMIN_SECRET, plus an explicit security.action_policy.rules list.
-# Add only exact operations/resources that this deployment requires. See
-# docs/architecture/10-security.md for the schema and approval display rules.
+# SENTINEL_ADMIN_SECRET and deployment-specific TLS certificate/key paths.
+# Override the YAML TLS paths using:
+# SENTINEL_CONTROL_PLANE_TLS_CERTFILE
+# SENTINEL_CONTROL_PLANE_TLS_KEYFILE
+# This first production profile permits only health/status/list Control Plane
+# commands and denies every ActionPolicy-governed effectful operation.

@@ -92,6 +92,7 @@ def create_server(
 
 def create_tls_server(
     max_connections_per_minute: int = 60,
+    read_timeout: float = 5.0,
 ) -> ControlPlaneTransportServer:
     base_server = create_server()
     cert_dir = Path(__file__).resolve().parents[1] / "certs"
@@ -106,6 +107,7 @@ def create_tls_server(
         control_plane=base_server.control_plane,
         host="127.0.0.1",
         port=0,
+        read_timeout=read_timeout,
         max_connections_per_minute=max_connections_per_minute,
         ssl_context=ssl_context,
     )
@@ -1018,7 +1020,6 @@ def test_server_stop_interrupts_stalled_tls_handshake() -> None:
         assert server_thread is not None
 
         server.stop()
-
         assert not server_thread.is_alive(), (
             "Server thread remained alive during TLS handshake shutdown."
         )
@@ -1027,6 +1028,45 @@ def test_server_stop_interrupts_stalled_tls_handshake() -> None:
         if connection is not None:
             connection.close()
         server.stop()
+
+
+def test_concurrent_and_repeated_stop_during_tls_handshake() -> None:
+    for _ in range(3):
+        server = create_tls_server(read_timeout=0.5)
+        server.start()
+        connection = None
+        try:
+            wait_for_server(server)
+            connection = socket.create_connection(
+                (server.host, server.port),
+                timeout=2.0,
+            )
+
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                if isinstance(server._active_connection, ssl.SSLSocket):
+                    break
+                time.sleep(0.005)
+            else:
+                raise AssertionError("TLS handshake did not start.")
+
+            listener = server._thread
+            assert listener is not None
+            with ThreadPoolExecutor(max_workers=2) as executor:
+                first = executor.submit(server.stop)
+                second = executor.submit(server.stop)
+                first.result(timeout=3.0)
+                second.result(timeout=3.0)
+            server.stop()
+
+            assert not listener.is_alive()
+            assert server._active_connection is None
+            assert not server._active_connections
+            assert not server._worker_threads
+        finally:
+            if connection is not None:
+                connection.close()
+            server.stop()
 
 def test_rate_limited_tls_connection_is_closed_before_handshake() -> None:
     server = create_tls_server(max_connections_per_minute=1)

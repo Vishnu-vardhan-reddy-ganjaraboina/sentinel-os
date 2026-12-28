@@ -132,6 +132,29 @@ def test_restore_never_overwrites_existing_destination(tmp_path):
     assert audit.events[-1].phase == "failed"
 
 
+def test_windows_atomic_publication_does_not_require_hard_links(
+    tmp_path,
+    monkeypatch,
+):
+    import os
+
+    if os.name != "nt":
+        pytest.skip("Windows atomic-rename behavior")
+
+    staged = tmp_path / "staged.tmp"
+    destination = tmp_path / "published.db"
+    staged.write_bytes(b"complete staged contents")
+
+    def reject_hard_link(*_args, **_kwargs):
+        raise AssertionError("Windows publication must not require os.link")
+
+    monkeypatch.setattr(os, "link", reject_hard_link)
+    MemoryMaintenanceService._publish_without_overwrite(staged, destination)
+
+    assert destination.read_bytes() == b"complete staged contents"
+    assert not staged.exists()
+
+
 def test_high_risk_restore_requires_approval_before_side_effect(tmp_path):
     _security, _identity, session, audit, service = _service(risk=ActionRisk.HIGH)
     backup = tmp_path / "backup.db"

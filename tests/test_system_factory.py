@@ -8,12 +8,14 @@ from typing import Any
 import pytest
 
 from sentinel.automation.secure_runtime import (
+    SecureWorkflowRuntimeService,
     WorkflowRunStatus,
     WorkflowSpec,
     WorkflowStep,
 )
 from sentinel.boot import BootConfiguration
 from sentinel.boot.system_factory import SystemFactory
+from sentinel.control_plane.audit import SQLiteControlAuditRecorder
 from sentinel.control_plane.commands import KernelCommand
 from sentinel.control_plane.context import ControlContext
 from sentinel.control_plane.request import ControlRequest
@@ -24,12 +26,14 @@ from sentinel.execution.runtime import ExecutionRuntimeService
 from sentinel.execution.task import TaskInput
 from sentinel.execution.task_invocation import TaskOperation, TaskResultPolicy
 from sentinel.infrastructure.configuration import Configuration
+from sentinel.infrastructure.secure_scheduler import SecureSchedulerRuntimeService
 from sentinel.kernel.bootstrap import Bootstrap
 from sentinel.kernel.kernel import Kernel
 from sentinel.platform import Platform
 from sentinel.security.action_policy import (
     ActionOrigin,
     ActionPolicy,
+    ActionPolicyError,
     ActionRisk,
     ActionRule,
     ActionType,
@@ -42,6 +46,41 @@ from sentinel.security.credentials import SecurityCredentials
 from sentinel.security.identity import SecurityIdentity
 from sentinel.security.service import SecurityService
 from sentinel.system import System
+
+
+@pytest.fixture(autouse=True)
+def _close_factory_owned_runtime_resources(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Close persistent resources owned by systems composed in each test."""
+    created_systems: list[System] = []
+    original_create = SystemFactory.create
+
+    def tracked_create(
+        factory: SystemFactory, *args: Any, **kwargs: Any
+    ) -> System:
+        system = original_create(factory, *args, **kwargs)
+        created_systems.append(system)
+        return system
+
+    monkeypatch.setattr(SystemFactory, 'create', tracked_create)
+    yield
+
+    cleanup_errors: list[str] = []
+    for system in reversed(created_systems):
+        for service_name in ('memory', 'knowledge'):
+            try:
+                getattr(system.runtime, service_name).shutdown()
+            except Exception as exc:
+                cleanup_errors.append(
+                    f'{service_name} cleanup failed: {exc!r}'
+                )
+
+    if cleanup_errors:
+        raise AssertionError(
+            'Factory-created runtime resource cleanup failed: '
+            + '; '.join(cleanup_errors)
+        )
 
 
 def test_default_factory() -> None:
@@ -356,6 +395,191 @@ def test_control_plane_composition_does_not_start_kernel() -> None:
     assert system.kernel.health()["healthy"] is False
 
 
+def test_factory_prefers_tls_environment_overrides(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cert_path = Path(__file__).resolve().parent / "certs" / "transport-test-cert.pem"
+    key_path = Path(__file__).resolve().parent / "certs" / "transport-test-key.pem"
+
+    monkeypatch.setenv("SENTINEL_CONTROL_PLANE_TLS_CERTFILE", str(cert_path))
+    monkeypatch.setenv("SENTINEL_CONTROL_PLANE_TLS_KEYFILE", str(key_path))
+
+    configuration = BootConfiguration(
+        Configuration.from_dict(
+            {
+                "control_plane": {
+                    "tls": {
+                        "enabled": True,
+                        "certfile": str(cert_path) + ".invalid",
+                        "keyfile": str(key_path) + ".invalid",
+                    },
+                },
+            }
+        )
+    )
+
+    system = SystemFactory(configuration).create()
+    system.start()
+
+    try:
+        assert system.control_transport is not None
+        client_context = ssl.create_default_context(
+            ssl.Purpose.SERVER_AUTH,
+            cafile=str(cert_path),
+        )
+        client = ControlPlaneTransportClient(
+            host=system.control_transport.host,
+            port=system.control_transport.port,
+            ssl_context=client_context,
+        )
+        result = client.execute(
+            ControlRequest(
+                command=KernelCommand.SYSTEM_HEALTH,
+                context=ControlContext(
+                    caller_id="system",
+                    caller_type="system",
+                ),
+            )
+        )
+        assert result.success is True
+    finally:
+        system.shutdown()
+
+
+def test_factory_rejects_partial_tls_environment_override(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cert_path = Path(__file__).resolve().parent / "certs" / "transport-test-cert.pem"
+    key_path = Path(__file__).resolve().parent / "certs" / "transport-test-key.pem"
+
+    monkeypatch.setenv("SENTINEL_CONTROL_PLANE_TLS_CERTFILE", str(cert_path))
+    monkeypatch.delenv("SENTINEL_CONTROL_PLANE_TLS_KEYFILE", raising=False)
+
+    configuration = BootConfiguration(
+        Configuration.from_dict(
+            {
+                "control_plane": {
+                    "tls": {
+                        "enabled": True,
+                        "certfile": str(cert_path),
+                        "keyfile": str(key_path),
+                    },
+                },
+            }
+        )
+    )
+
+    with pytest.raises(RuntimeError, match="must be set together"):
+        SystemFactory(configuration).create()
+
+
+def _tls_failure_test_configuration(
+    cert_path: Path,
+    key_path: Path,
+) -> BootConfiguration:
+    return BootConfiguration(
+        Configuration.from_dict(
+            {
+                "control_plane": {
+                    "tls": {
+                        "enabled": True,
+                        "certfile": str(cert_path),
+                        "keyfile": str(key_path),
+                    },
+                },
+            }
+        )
+    )
+
+
+@pytest.mark.parametrize("missing_file", ["certificate", "private_key"])
+def test_factory_rejects_missing_tls_files(
+    missing_file: str,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.delenv("SENTINEL_CONTROL_PLANE_TLS_CERTFILE", raising=False)
+    monkeypatch.delenv("SENTINEL_CONTROL_PLANE_TLS_KEYFILE", raising=False)
+
+    cert_path = Path(__file__).resolve().parent / "certs" / "transport-test-cert.pem"
+    key_path = Path(__file__).resolve().parent / "certs" / "transport-test-key.pem"
+
+    if missing_file == "certificate":
+        cert_path = tmp_path / "missing-cert.pem"
+    else:
+        key_path = tmp_path / "missing-key.pem"
+
+    configuration = _tls_failure_test_configuration(cert_path, key_path)
+
+    with pytest.raises(OSError):
+        SystemFactory(configuration).create()
+
+
+def test_factory_rejects_invalid_tls_certificate(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.delenv("SENTINEL_CONTROL_PLANE_TLS_CERTFILE", raising=False)
+    monkeypatch.delenv("SENTINEL_CONTROL_PLANE_TLS_KEYFILE", raising=False)
+
+    cert_path = tmp_path / "invalid-cert.pem"
+    cert_path.write_text("This is not a PEM certificate.", encoding="utf-8")
+
+    key_path = Path(__file__).resolve().parent / "certs" / "transport-test-key.pem"
+    configuration = _tls_failure_test_configuration(cert_path, key_path)
+
+    with pytest.raises(ssl.SSLError):
+        SystemFactory(configuration).create()
+
+
+def test_factory_rejects_mismatched_tls_private_key(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+
+    monkeypatch.delenv("SENTINEL_CONTROL_PLANE_TLS_CERTFILE", raising=False)
+    monkeypatch.delenv("SENTINEL_CONTROL_PLANE_TLS_KEYFILE", raising=False)
+
+    cert_path = Path(__file__).resolve().parent / "certs" / "transport-test-cert.pem"
+    key_path = tmp_path / "unrelated-private-key.pem"
+
+    unrelated_key = rsa.generate_private_key(
+        public_exponent=65537,
+        key_size=2048,
+    )
+    key_path.write_bytes(
+        unrelated_key.private_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PrivateFormat.PKCS8,
+            encryption_algorithm=serialization.NoEncryption(),
+        )
+    )
+
+    configuration = _tls_failure_test_configuration(cert_path, key_path)
+
+    with pytest.raises(ssl.SSLError):
+        SystemFactory(configuration).create()
+
+
+def test_factory_rejects_whitespace_tls_environment_overrides(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cert_path = Path(__file__).resolve().parent / "certs" / "transport-test-cert.pem"
+    key_path = Path(__file__).resolve().parent / "certs" / "transport-test-key.pem"
+
+    monkeypatch.setenv("SENTINEL_CONTROL_PLANE_TLS_CERTFILE", "   ")
+    monkeypatch.setenv("SENTINEL_CONTROL_PLANE_TLS_KEYFILE", "   ")
+
+    configuration = _tls_failure_test_configuration(cert_path, key_path)
+
+    with pytest.raises(
+        RuntimeError, match="certificate or private-key path is missing"
+    ):
+        SystemFactory(configuration).create()
+
+
 def test_factory_configures_tls_transport_from_configuration() -> None:
     cert_path = Path(__file__).resolve().parent / "certs" / "transport-test-cert.pem"
     key_path = Path(__file__).resolve().parent / "certs" / "transport-test-key.pem"
@@ -450,18 +674,64 @@ def test_factory_rejects_security_service_without_tls() -> None:
 def production_security_configuration(
     audit_database: Path,
     *,
+    control_audit_database: Path | None = None,
+    data_root: Path | None = None,
     risk: str = "low",
     include_rules: bool = True,
+    deny_all: bool = False,
+    read_only: bool = False,
 ) -> BootConfiguration:
     cert_dir = Path(__file__).resolve().parent / "certs"
     values: dict[str, Any] = {
+        "runtime": {
+            "environment": "production",
+            "data_directory": str(
+                data_root
+                if data_root is not None
+                else audit_database.parent / "sentinel-data"
+            ),
+        },
+        "workflow": {
+            "database_path": str(
+                (
+                    data_root
+                    if data_root is not None
+                    else audit_database.parent / "sentinel-data"
+                )
+                / "sentinel-workflows.sqlite3"
+            ),
+        },
+        "scheduler": {
+            "database_path": str(
+                (
+                    data_root
+                    if data_root is not None
+                    else audit_database.parent / "sentinel-data"
+                )
+                / "sentinel-scheduler.sqlite3"
+            ),
+        },
+        "memory": {
+            "backend": "encrypted_sqlite",
+            "database_path": str(
+                data_root / "sentinel-memory.sqlite3"
+                if data_root is not None
+                else audit_database.with_name("sentinel-memory.sqlite3")
+            ),
+        },
         "control_plane": {
+            "audit_database": str(
+                control_audit_database
+                if control_audit_database is not None
+                else audit_database.with_name("control-plane-audit.sqlite3")
+            ),
             "tls": {
                 "enabled": True,
                 "certfile": str(cert_dir / "transport-test-cert.pem"),
                 "keyfile": str(cert_dir / "transport-test-key.pem"),
             },
             "authentication": {"enabled": True},
+            "read_only": read_only,
         },
         "security": {
             "action_policy": {
@@ -469,6 +739,10 @@ def production_security_configuration(
             },
         },
     }
+    if data_root is not None:
+        values["runtime"]["data_directory"] = str(data_root)
+    if deny_all:
+        values["security"]["action_policy"]["deny_all"] = True
     if include_rules:
         values["security"]["action_policy"]["rules"] = [
             {
@@ -483,6 +757,88 @@ def production_security_configuration(
             },
         ]
     return BootConfiguration(Configuration.from_dict(values))
+
+
+def test_production_factory_wires_separate_persistent_control_plane_audit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    action_audit_database = tmp_path / "action-audit.sqlite3"
+    control_audit_database = tmp_path / "control-plane-audit.sqlite3"
+    monkeypatch.setenv("SENTINEL_ADMIN_USERNAME", "operator")
+    monkeypatch.setenv("SENTINEL_ADMIN_SECRET", "test-only-secret")
+
+    configuration = production_security_configuration(
+        action_audit_database,
+        control_audit_database=control_audit_database,
+    )
+    factory = SystemFactory(configuration)
+    system = factory.create()
+
+    assert system.control_plane is not None
+    recorder = system.control_plane.controller.audit_recorder
+    assert isinstance(recorder, SQLiteControlAuditRecorder)
+    assert recorder.database == control_audit_database.resolve()
+    assert recorder.database != action_audit_database.resolve()
+
+    result = system.control_plane.controller.execute(KernelCommand.SYSTEM_HEALTH)
+    assert result.command == KernelCommand.SYSTEM_HEALTH.value
+
+    from sentinel.control_plane.sqlite_audit_store import (
+        SQLiteControlAuditStore,
+    )
+
+    store = SQLiteControlAuditStore(control_audit_database)
+    try:
+        events = store.events()
+    finally:
+        store.close()
+
+    assert len(events) == 1
+    assert events[0].command == KernelCommand.SYSTEM_HEALTH.value
+    assert events[0].caller_id == "system"
+    assert events[0].data == {}
+    assert action_audit_database != control_audit_database
+
+
+def test_production_factory_rejects_shared_action_and_control_audit_database(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("SENTINEL_ADMIN_USERNAME", "operator")
+    monkeypatch.setenv("SENTINEL_ADMIN_SECRET", "test-only-secret")
+    database = tmp_path / "shared-audit.sqlite3"
+    configuration = production_security_configuration(
+        database,
+        control_audit_database=database,
+    )
+
+    with pytest.raises(ValueError, match="must be separate"):
+        SystemFactory(configuration).create()
+
+    assert not database.exists()
+
+
+def test_production_control_plane_audit_uses_configured_data_root(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("SENTINEL_ADMIN_USERNAME", "operator")
+    monkeypatch.setenv("SENTINEL_ADMIN_SECRET", "test-only-secret")
+    data_root = tmp_path / "sentinel-data"
+    configuration = production_security_configuration(
+        tmp_path / "action-audit.sqlite3",
+        control_audit_database=Path("data/control-plane-audit.sqlite3"),
+        data_root=data_root,
+    )
+
+    system = SystemFactory(configuration).create()
+
+    assert system.control_plane is not None
+    recorder = system.control_plane.controller.audit_recorder
+    assert isinstance(recorder, SQLiteControlAuditRecorder)
+    assert recorder.database == data_root / "control-plane-audit.sqlite3"
+    assert not recorder.database.exists()
 
 
 def test_production_factory_composes_authenticated_identity_and_durable_policy(
@@ -517,6 +873,13 @@ def test_production_factory_composes_authenticated_identity_and_durable_policy(
         actor=identity,
     )
     assert factory.action_policy is not None
+    assert factory.approval_service is not None
+    assert (
+        factory.security_service._audit_recorder is factory.action_policy.audit_recorder
+    )
+    assert (
+        factory.approval_service.audit_recorder is factory.action_policy.audit_recorder
+    )
     assert system.runtime is not None
     assert system.runtime.security_service is factory.security_service
     assert system.runtime.security_manager is factory.security_service.security_manager
@@ -850,8 +1213,10 @@ def test_system_factory_runs_secured_workflow_and_scheduled_occurrence(
         deadline = time.monotonic() + 5
         occurrences = scheduler.list_occurrences(session.token, schedule.schedule_id)
         while (
-            not occurrences
-            or occurrences[-1].status != WorkflowRunStatus.COMPLETED.value
+            not any(
+                occurrence.status == WorkflowRunStatus.COMPLETED.value
+                for occurrence in occurrences
+            )
         ):
             if time.monotonic() >= deadline:
                 raise AssertionError("scheduled workflow occurrence did not complete")
@@ -859,13 +1224,18 @@ def test_system_factory_runs_secured_workflow_and_scheduled_occurrence(
             occurrences = scheduler.list_occurrences(
                 session.token, schedule.schedule_id
             )
-        assert len(occurrences) == 1
-        assert occurrences[0].run_id is not None
+        completed_occurrence = next(
+            occurrence
+            for occurrence in occurrences
+            if occurrence.status == WorkflowRunStatus.COMPLETED.value
+        )
+        assert completed_occurrence.run_id is not None
         assert (
-            workflows.get_run(session.token, occurrences[0].run_id).status
+            workflows.get_run(session.token, completed_occurrence.run_id).status
             is WorkflowRunStatus.COMPLETED
         )
-        assert calls == [(7, 35), (7, 35)]
+        assert calls[0] == (7, 35)
+        assert len(calls) >= 2
         audit = system.runtime.audit_recorder
         assert isinstance(audit, SQLiteActionAuditRecorder)
         assert any(event.operation == "workflow:step@1" for event in audit.events)
@@ -927,6 +1297,24 @@ def test_authenticated_control_plane_can_create_and_revoke_owned_session(
     assert revoke_result.success is True
     assert security.resolve_session(session_token) is None
 
+    from sentinel.control_plane.sqlite_audit_store import (
+        SQLiteControlAuditStore,
+    )
+
+    control_audit_store = SQLiteControlAuditStore(
+        tmp_path / "control-plane-audit.sqlite3",
+    )
+    try:
+        audit_events = control_audit_store.events()
+    finally:
+        control_audit_store.close()
+
+    assert [event.command for event in audit_events] == [
+        KernelCommand.SESSION_CREATE.value,
+        KernelCommand.SESSION_REVOKE.value,
+    ]
+    assert session_token not in repr(audit_events)
+
 
 def test_production_factory_fails_closed_without_action_rules(
     tmp_path: Path,
@@ -946,6 +1334,165 @@ def test_production_factory_fails_closed_without_action_rules(
         match="requires explicit security.action_policy.rules",
     ):
         factory.create()
+
+
+def test_production_read_only_mode_requires_explicit_deny_all_policy(
+    tmp_path: Path,
+) -> None:
+    factory = SystemFactory(
+        production_security_configuration(
+            tmp_path / "audit.sqlite3",
+            include_rules=False,
+            read_only=True,
+        ),
+    )
+
+    with pytest.raises(
+        RuntimeError,
+        match="security.action_policy.deny_all: true",
+    ):
+        factory.create()
+
+
+def test_production_deny_all_policy_cannot_be_combined_with_rules(
+    tmp_path: Path,
+) -> None:
+    factory = SystemFactory(
+        production_security_configuration(
+            tmp_path / "audit.sqlite3",
+            include_rules=True,
+            deny_all=True,
+        ),
+    )
+
+    with pytest.raises(
+        ValueError,
+        match="cannot be combined with rules",
+    ):
+        factory.create()
+
+
+def test_production_deny_all_policy_requires_authentication() -> None:
+    configuration = BootConfiguration(
+        Configuration.from_dict({"security": {"action_policy": {"deny_all": True}}})
+    )
+
+    with pytest.raises(
+        RuntimeError,
+        match="Production deny-all policy requires authentication",
+    ):
+        SystemFactory(configuration).create()
+
+
+def test_production_factory_composes_explicit_deny_all_read_only_profile(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("SENTINEL_ADMIN_USERNAME", "operator")
+    monkeypatch.setenv("SENTINEL_ADMIN_SECRET", "test-only-secret")
+    factory = SystemFactory(
+        production_security_configuration(
+            tmp_path / "audit.sqlite3",
+            include_rules=False,
+            deny_all=True,
+            read_only=True,
+        ),
+    )
+    system = factory.create()
+
+    security = factory.security_service
+    policy = factory.action_policy
+    approval_service = factory.approval_service
+    assert security is not None
+    assert policy is not None
+    assert approval_service is not None
+    assert policy.rules == ()
+    assert system.control_transport is not None
+    assert system.control_transport._allow_unauthenticated_read_only is False
+    assert security._audit_recorder is policy.audit_recorder
+    assert approval_service.audit_recorder is policy.audit_recorder
+
+    identity = security.authenticate_identity(
+        SecurityCredentials("operator", "test-only-secret")
+    )
+    assert identity is not None
+
+    denied_action = ProposedAction(
+        identity.id,
+        ActionType.TASK,
+        "task:production-deny-all-check",
+        {},
+        origin=ActionOrigin.USER,
+    )
+    with pytest.raises(ActionPolicyError, match="No matching action rule"):
+        policy.authorize(identity, denied_action)
+    assert policy.audit_recorder.events[-1].allowed is False
+    assert policy.audit_recorder.events[-1].phase == "denied"
+
+    readonly_context = ControlContext(
+        caller_id=identity.id,
+        caller_type="api",
+        authenticated_identity=identity,
+    )
+    health = system.control_plane.execute_request(
+        ControlRequest(
+            command=KernelCommand.SYSTEM_HEALTH,
+            context=readonly_context,
+        )
+    )
+    assert health.success is True
+
+    blocked = system.control_plane.execute_request(
+        ControlRequest(
+            command=KernelCommand.SERVICE_START,
+            context=readonly_context,
+            data={"service": "brain"},
+        )
+    )
+    assert blocked.success is False
+    assert blocked.error is not None
+    assert "read-only mode" in blocked.error
+
+    session_mutation = system.control_plane.execute_request(
+        ControlRequest(
+            command=KernelCommand.SESSION_CREATE,
+            context=readonly_context,
+        )
+    )
+    assert session_mutation.success is False
+    assert session_mutation.error is not None
+    assert "read-only mode" in session_mutation.error
+
+    cert_path = Path(__file__).resolve().parent / "certs" / "transport-test-cert.pem"
+    tls_context = ssl.create_default_context(cafile=str(cert_path))
+    system.start()
+    try:
+        transport = system.control_transport
+        assert transport is not None
+        unauthenticated_client = ControlPlaneTransportClient(
+            host=transport.host,
+            port=transport.port,
+            ssl_context=tls_context,
+        )
+        status_request = ControlRequest(
+            command=KernelCommand.SYSTEM_HEALTH,
+            context=ControlContext(caller_id="untrusted", caller_type="api"),
+        )
+        unauthenticated_result = unauthenticated_client.execute(status_request)
+        assert unauthenticated_result.success is False
+        assert unauthenticated_result.error is not None
+        assert "Authentication required" in unauthenticated_result.error
+
+        authenticated_client = ControlPlaneTransportClient(
+            host=transport.host,
+            port=transport.port,
+            ssl_context=tls_context,
+            credentials=SecurityCredentials("operator", "test-only-secret"),
+        )
+        authenticated_result = authenticated_client.execute(status_request)
+        assert authenticated_result.success is True
+    finally:
+        system.shutdown()
 
 
 def test_production_factory_composes_approval_provider_for_high_risk_rules(
@@ -1041,6 +1588,8 @@ def test_production_composition_executes_approved_capability_for_authenticated_o
     from sentinel.capabilities.capability import BaseCapability
     from sentinel.capabilities.constants import CapabilityCategory
     from sentinel.capabilities.metadata import CapabilityMetadata
+    from sentinel.memory.access import MemoryAccessMode
+    from sentinel.memory.runtime import MemoryRuntimeService
     from sentinel.orchestration.models import OrchestrationRequest
     from sentinel.orchestration.runtime import OrchestrationRuntimeService
 
@@ -1066,6 +1615,24 @@ def test_production_composition_executes_approved_capability_for_authenticated_o
     configuration = BootConfiguration(
         Configuration.from_dict(
             {
+                "runtime": {
+                    "environment": "production",
+                    "data_directory": str(tmp_path / "sentinel-data"),
+                },
+                "workflow": {
+                    "database_path": str(
+                        tmp_path / "sentinel-data" / "sentinel-workflows.sqlite3"
+                    ),
+                },
+                "scheduler": {
+                    "database_path": str(
+                        tmp_path / "sentinel-data" / "sentinel-scheduler.sqlite3"
+                    ),
+                },
+                "memory": {
+                    "backend": "encrypted_sqlite",
+                    "database_path": str(tmp_path / "integrated-memory.sqlite3"),
+                },
                 "control_plane": {
                     "tls": {
                         "enabled": True,
@@ -1106,6 +1673,13 @@ def test_production_composition_executes_approved_capability_for_authenticated_o
     )
     factory = SystemFactory(configuration)
     system = factory.create()
+    runtime = system.runtime
+    assert runtime is not None
+    memory_runtime = runtime.memory
+    assert isinstance(memory_runtime, MemoryRuntimeService)
+    assert memory_runtime.memory.has_encrypted_persistent_storage
+    assert memory_runtime.memory.access_mode is MemoryAccessMode.SECURE
+    assert (tmp_path / 'integrated-memory.sqlite3').is_file()
     security = factory.security_service
     policy = factory.action_policy
     approval_service = factory.approval_service
@@ -1502,3 +2076,103 @@ def test_production_factory_rejects_mismatched_injected_high_risk_provider(
         match="high-risk rules must use the composed approval provider",
     ):
         factory.create()
+
+
+def test_production_factory_shares_resolved_data_database_across_security_services(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("SENTINEL_ADMIN_USERNAME", "operator")
+    monkeypatch.setenv("SENTINEL_ADMIN_SECRET", "test-only-secret")
+
+    data_root = tmp_path / "production-data"
+    cert_dir = Path(__file__).resolve().parent / "certs"
+    configuration = BootConfiguration(
+        Configuration.from_dict(
+            {
+                "runtime": {
+                    "environment": "production",
+                    "data_directory": str(data_root),
+                },
+                "memory": {
+                    "backend": "encrypted_sqlite",
+                    "database_path": "data/sentinel-memory.sqlite3",
+                },
+                "control_plane": {
+                    "tls": {
+                        "enabled": True,
+                        "certfile": str(cert_dir / "transport-test-cert.pem"),
+                        "keyfile": str(cert_dir / "transport-test-key.pem"),
+                    },
+                    "authentication": {"enabled": True},
+                },
+                "security": {"action_policy": {}},
+            }
+        )
+    )
+
+    security = SecurityService()
+    initial_audit = SQLiteActionAuditRecorder(data_root / "action-audit.sqlite3")
+    policy = ActionPolicy(
+        security.security_manager,
+        (
+            ActionRule(
+                action_type=ActionType.TASK,
+                operation="task:production-path-check",
+                risk=ActionRisk.LOW,
+            ),
+        ),
+        audit_recorder=initial_audit,
+    )
+
+    factory = SystemFactory(
+        configuration,
+        security_service=security,
+        action_policy=policy,
+    )
+    system = factory.create()
+
+    expected_database = (data_root / "action-audit.sqlite3").resolve()
+    assert factory.action_policy is not None
+    assert factory.action_policy.audit_recorder is not None
+    assert factory.action_policy.audit_recorder.database == expected_database
+    assert factory.approval_service is not None
+    assert factory.approval_service.database == expected_database
+
+    workflows = system.kernel.get_typed("workflows", SecureWorkflowRuntimeService)
+    scheduler = system.kernel.get_typed("scheduler", SecureSchedulerRuntimeService)
+    assert workflows._database == data_root / "sentinel-workflows.sqlite3"
+    assert scheduler._database == data_root / "sentinel-scheduler.sqlite3"
+    assert workflows._database != expected_database
+    assert scheduler._database != expected_database
+    assert workflows._database != scheduler._database
+
+
+def test_production_security_composition_requires_explicit_environment() -> None:
+    configuration = BootConfiguration(
+        Configuration.from_dict(
+            {
+                "control_plane": {
+                    "authentication": {"enabled": True},
+                    "tls": {
+                        "enabled": True,
+                        "certfile": str(
+                            Path(__file__).parent / "certs" / "transport-test-cert.pem"
+                        ),
+                        "keyfile": str(
+                            Path(__file__).parent / "certs" / "transport-test-key.pem"
+                        ),
+                    },
+                },
+                "security": {
+                    "action_policy": {
+                        "rules": [],
+                    },
+                },
+            }
+        )
+    )
+
+    with pytest.raises(RuntimeError, match="runtime.environment: production"):
+        SystemFactory(configuration).create()

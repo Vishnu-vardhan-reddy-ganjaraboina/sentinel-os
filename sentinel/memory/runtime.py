@@ -245,9 +245,6 @@ class MemoryRuntimeService(Service):
         Shutdown is idempotent.
         """
         with self._lock:
-            if not self._initialized:
-                return
-
             self._memory.close()
             self._initialized = False
 

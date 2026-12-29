@@ -75,6 +75,41 @@ def test_concurrent_restores_use_independent_temporary_files(tmp_path):
     assert list(tmp_path.glob(".destination.db.*.restore-staging")) == []
 
 
+@pytest.mark.skipif(not hasattr(os, "symlink"), reason="symlinks unavailable")
+def test_backup_rejects_symlink_source(tmp_path):
+    source = tmp_path / "real-source.db"
+    linked_source = tmp_path / "linked-source.db"
+    destination = tmp_path / "backup.db"
+    _make_backup(source, "source")
+    try:
+        linked_source.symlink_to(source)
+    except OSError:
+        pytest.skip("symlink creation is not permitted")
+
+    with pytest.raises(ValueError, match="symlinks or reparse"):
+        MemoryLifecycle.backup(linked_source, destination)
+
+    assert not destination.exists()
+
+
+@pytest.mark.skipif(not hasattr(os, "symlink"), reason="symlinks unavailable")
+def test_backup_rejects_symlink_destination_parent(tmp_path):
+    source = tmp_path / "source.db"
+    real_parent = tmp_path / "real-parent"
+    linked_parent = tmp_path / "linked-parent"
+    real_parent.mkdir()
+    _make_backup(source, "source")
+    try:
+        linked_parent.symlink_to(real_parent, target_is_directory=True)
+    except OSError:
+        pytest.skip("symlink creation is not permitted")
+
+    with pytest.raises(ValueError, match="symlinks or reparse"):
+        MemoryLifecycle.backup(source, linked_parent / "backup.db")
+
+    assert list(real_parent.iterdir()) == []
+
+
 def test_restore_uses_private_staging_directory(tmp_path, monkeypatch):
     backup = tmp_path / "backup.db"
     destination = tmp_path / "destination.db"

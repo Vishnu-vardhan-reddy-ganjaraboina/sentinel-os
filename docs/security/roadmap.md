@@ -13,6 +13,7 @@ require platform integration or production verification.
 - [x] Require absolute paths in the public production audit-policy bootstrap helper.
 - [x] Pre-create SQLite files atomically and compare file identity across connection setup.
 - [ ] Complete Windows reparse-point and process-tree containment integration tests.
+- [ ] Add and verify enforceable macOS worker physical-memory containment; `RLIMIT_AS` is intentionally skipped on Darwin, and monitoring alone must not be described as a hard limit.
 - [ ] Implement a verified migration utility for legacy workflow/scheduler tables.
 
 ## Phase 2 — Identity, audit, and trust

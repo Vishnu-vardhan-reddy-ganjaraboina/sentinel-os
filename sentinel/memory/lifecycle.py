@@ -236,6 +236,10 @@ class MemoryLifecycle:
         target.parent.mkdir(parents=True, exist_ok=True)
         # Recheck after creating missing directories, before staging publication.
         target = _validated_restore_path(target, allow_missing=True)
+        parent_info = target.parent.lstat()
+        if not stat.S_ISDIR(parent_info.st_mode):
+            raise ValueError("restore destination parent must be a directory")
+        parent_identity = (parent_info.st_dev, parent_info.st_ino)
 
         # Keep the SQLite staging pathname inside an owner-only directory.
         # SQLite opens the database by pathname, so retaining only the mkstemp
@@ -271,8 +275,9 @@ class MemoryLifecycle:
                 src.close()
 
             # Validate the copied database before publishing it.
+            temporary = _validated_restore_path(temporary, allow_missing=False)
             verify = sqlite3.connect(
-                f"{temporary.resolve().as_uri()}?mode=ro", uri=True
+                f"{temporary.as_uri()}?mode=ro", uri=True
             )
             try:
                 valid = verify.execute("PRAGMA integrity_check").fetchone() == ("ok",)
@@ -300,6 +305,17 @@ class MemoryLifecycle:
             # Serialize publication to the same destination within this process.
             publication_lock = _restore_publication_lock(target)
             with publication_lock:
+                target = _validated_restore_path(target, allow_missing=True)
+                current_parent = target.parent.lstat()
+                if (
+                    not stat.S_ISDIR(current_parent.st_mode)
+                    or (current_parent.st_dev, current_parent.st_ino)
+                    != parent_identity
+                ):
+                    raise RuntimeError(
+                        "Restore destination parent changed before publication"
+                    )
+                temporary = _validated_restore_path(temporary, allow_missing=False)
                 _replace_restore_target(temporary, target)
             return target
         finally:

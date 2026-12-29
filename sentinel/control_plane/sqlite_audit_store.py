@@ -109,7 +109,9 @@ class SQLiteControlAuditStore(ControlAuditStore):
                     initial_identity is not None
                     and initial_identity != descriptor_identity
                 ):
-                    raise RuntimeError("SQLite audit database path changed during validation")
+                    raise RuntimeError(
+                        "SQLite audit database path changed during validation"
+                    )
             finally:
                 os.close(descriptor)
 

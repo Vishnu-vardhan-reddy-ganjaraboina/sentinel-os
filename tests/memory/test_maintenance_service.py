@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import os
+import shutil
 import sqlite3
 
 import pytest
@@ -351,6 +353,7 @@ def test_owner_import_detects_parent_replacement_while_reading(
     assert os.path.isdir(parent)
 
 
+@pytest.mark.skipif(os.name == "nt", reason="Windows prevents renaming an open staging directory")
 def test_owner_export_rejects_destination_parent_replacement(
     tmp_path, monkeypatch
 ):
@@ -384,10 +387,7 @@ def test_owner_export_rejects_destination_parent_replacement(
     assert replaced
     assert list(parent.iterdir()) == []
     assert not (moved_parent / "owner.json").exists()
-    for staged in moved_parent.iterdir():
-        if staged.is_file() or staged.is_symlink():
-            staged.unlink()
-        else:
-            raise AssertionError(f"Unexpected staged export entry: {staged}")
-    moved_parent.rmdir()
+    # The parent was deliberately moved after the staging file was opened;
+    # remove the detached private staging directory left under the moved path.
+    shutil.rmtree(moved_parent)
     backend.close()

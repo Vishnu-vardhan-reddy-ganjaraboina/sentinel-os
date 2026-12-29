@@ -1123,8 +1123,11 @@ class IsolatedWorker:
         elif os.name == "posix":
             try:
                 getattr(os, "killpg")(process.pid, signal.SIGTERM)  # noqa: B009
-            except ProcessLookupError:
-                pass
+            except (ProcessLookupError, PermissionError):
+                # macOS can report EPERM when the worker leader has exited
+                # and the process group is no longer signalable.
+                if process.poll() is None:
+                    raise
             if process.poll() is None:
                 try:
                     process.wait(timeout=grace)

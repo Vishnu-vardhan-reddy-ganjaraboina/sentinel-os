@@ -24,7 +24,7 @@ def validate_database_parent(path: Path, *, require_existing: bool) -> None:
             info = current.lstat()
         except FileNotFoundError:
             if require_existing:
-                raise ValueError("database parent directory does not exist")
+                raise ValueError("database parent directory does not exist") from None
             continue
         except OSError as exc:
             raise ValueError("database parent path cannot be inspected safely") from exc

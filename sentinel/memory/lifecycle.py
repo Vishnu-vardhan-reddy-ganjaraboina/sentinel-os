@@ -9,6 +9,7 @@ import time
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+import stat
 from threading import Lock
 
 from sentinel.memory.persistent_store import PersistentMemoryStore
@@ -23,6 +24,30 @@ def _restore_publication_lock(target: Path) -> Lock:
             lock = Lock()
             _RESTORE_PUBLICATION_LOCKS[target] = lock
         return lock
+
+
+def _validated_restore_path(value: str | Path, *, allow_missing: bool) -> Path:
+    """Return an absolute lexical path after rejecting symlink/reparse components."""
+    path = Path(value).expanduser()
+    if not path.is_absolute():
+        path = Path.cwd() / path
+    path = Path(os.path.abspath(path))
+    parts = path.parts
+    current = Path(parts[0])
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+    for part in parts[1:]:
+        current = current / part
+        try:
+            info = current.lstat()
+        except FileNotFoundError:
+            if allow_missing:
+                continue
+            raise ValueError("restore source path contains a missing component")
+        if stat.S_ISLNK(info.st_mode) or (
+            getattr(info, "st_file_attributes", 0) & reparse_flag
+        ):
+            raise ValueError("restore paths must not contain symlinks or reparse points")
+    return path
 
 
 def _replace_restore_target(temporary: Path, target: Path) -> None:
@@ -146,7 +171,8 @@ class MemoryLifecycle:
 
     @staticmethod
     def restore(backup: str | Path, destination: str | Path) -> Path:
-        source, target = Path(backup).resolve(), Path(destination).resolve()
+        source = _validated_restore_path(backup, allow_missing=False)
+        target = _validated_restore_path(destination, allow_missing=True)
         if not source.is_file() or source == target:
             raise ValueError("backup must exist and differ from restore destination")
 
@@ -167,6 +193,8 @@ class MemoryLifecycle:
             check.close()
 
         target.parent.mkdir(parents=True, exist_ok=True)
+        # Recheck after creating missing directories, before staging publication.
+        target = _validated_restore_path(target, allow_missing=True)
 
         # Each restore owns a unique temporary file on the destination filesystem.
         descriptor, temporary_name = tempfile.mkstemp(

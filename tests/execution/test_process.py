@@ -394,8 +394,11 @@ def test_terminate_kills_descendant_after_parent_exits(tmp_path) -> None:
                 break
             stat_path = f"/proc/{child_pid}/stat"
             if os.path.exists(stat_path):
-                with open(stat_path, encoding="ascii") as stat_file:
-                    state = stat_file.read().split()[2]
+                try:
+                    with open(stat_path, encoding="ascii") as stat_file:
+                        state = stat_file.read().split()[2]
+                except (FileNotFoundError, ProcessLookupError):
+                    break
                 if state == "Z":
                     break
             time.sleep(0.05)

@@ -1053,6 +1053,15 @@ class SecurePluginRuntimeService(Service):
                         )
                         with self._lock:
                             if record.plugin_id in self._owners:
+                                # The runtime indexes one active version per plugin ID.
+                                # A second durable version is conflicting state, not a
+                                # harmless duplicate: quarantine it and report recovery.
+                                store.update_state(
+                                    record.plugin_id,
+                                    record.version,
+                                    "invalid",
+                                )
+                                self._restore_errors += 1
                                 continue
                             plugin = IsolatedPlugin(
                                 record.plugin_id,

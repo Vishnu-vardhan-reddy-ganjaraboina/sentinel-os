@@ -50,6 +50,19 @@ def test_rejects_symlinked_database_parent(tmp_path: Path) -> None:
     assert not (real_parent / "audit.db").exists()
 
 
+def test_rejects_final_component_symlink(tmp_path: Path) -> None:
+    target = tmp_path / "real-audit.db"
+    target.touch()
+    linked = tmp_path / "linked-audit.db"
+    try:
+        linked.symlink_to(target)
+    except (NotImplementedError, OSError):
+        pytest.skip("Symlink creation is unavailable")
+
+    with pytest.raises(RuntimeError, match="must not be a symlink"):
+        SQLiteControlAuditStore(linked)
+
+
 def test_append_and_read_event(tmp_path: Path) -> None:
     store = SQLiteControlAuditStore(
         tmp_path / "audit.db"

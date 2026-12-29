@@ -234,7 +234,12 @@ def _apply_resource_limits() -> None:
         )
         open_files = int(os.environ.get("SENTINEL_WORKER_OPEN_FILES", "64"))
         resource.setrlimit(resource.RLIMIT_CPU, (cpu, cpu + 1))
-        resource.setrlimit(resource.RLIMIT_AS, (memory, memory))
+        # macOS reports a process-wide virtual address space that includes
+        # large shared-library mappings. A small RLIMIT_AS can prevent even
+        # the Python worker bootstrap from importing modules. Keep the other
+        # POSIX limits there; enforce RLIMIT_AS on Linux and other POSIX hosts.
+        if sys.platform != "darwin":
+            resource.setrlimit(resource.RLIMIT_AS, (memory, memory))
         resource.setrlimit(resource.RLIMIT_FSIZE, (file_size, file_size))
         resource.setrlimit(resource.RLIMIT_NOFILE, (open_files, open_files))
     except (ImportError, OSError, ValueError) as exc:

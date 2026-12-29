@@ -503,6 +503,25 @@ def test_sync_enabled_requires_authentication() -> None:
     ):
         config.validate()
 
+def test_load_rejects_python_object_construction_tag(tmp_path) -> None:
+    path = tmp_path / "unsafe_tag.yaml"
+    path.write_text(
+        "!!python/object/apply:os.system ['echo unsafe']\\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ConfigurationError, match="Invalid YAML"):
+        Configuration().load(path)
+
+
+def test_load_rejects_multiple_yaml_documents(tmp_path) -> None:
+    path = tmp_path / "multiple_documents.yaml"
+    path.write_text("first: 1\\n---\\nsecond: 2\\n", encoding="utf-8")
+
+    with pytest.raises(ConfigurationError, match="Invalid YAML"):
+        Configuration().load(path)
+
+
 def test_load_rejects_duplicate_yaml_keys(tmp_path) -> None:
     path = tmp_path / "duplicate.yaml"
     path.write_text(

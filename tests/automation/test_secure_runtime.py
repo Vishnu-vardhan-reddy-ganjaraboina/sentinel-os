@@ -817,3 +817,44 @@ def test_secure_scheduler_rejects_symlinked_database_parent(tmp_path: Path) -> N
         SecureSchedulerRuntimeService._validated_database_path(
             linked_directory / "scheduler.sqlite3"
         )
+
+
+
+def test_secure_scheduler_detects_database_replacement_during_connect(
+    secure_runtime: SecureRuntimeFixture,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sentinel.infrastructure.secure_scheduler as scheduler_module
+
+    database = tmp_path / "scheduler.sqlite3"
+    scheduler = SecureSchedulerRuntimeService(
+        secure_runtime.application.workflows,
+        secure_runtime.security,
+        secure_runtime.application.action_policy,
+        database,
+    )
+    replacement = tmp_path / "replacement.sqlite3"
+    replacement.touch()
+    original_connect = sqlite3.connect
+
+    def replace_before_connect(
+        target: str | Path, *args: object, **kwargs: object
+    ) -> sqlite3.Connection:
+        database.unlink()
+        try:
+            database.symlink_to(replacement)
+        except (NotImplementedError, OSError) as exc:
+            pytest.skip(f"symlink creation is unavailable: {exc}")
+        return original_connect(target, *args, **kwargs)
+
+    monkeypatch.setattr(
+        scheduler_module.sqlite3,
+        "connect",
+        replace_before_connect,
+    )
+    with pytest.raises(
+        ValueError,
+        match="database path must not contain symlinks or reparse points",
+    ):
+        scheduler._connect()

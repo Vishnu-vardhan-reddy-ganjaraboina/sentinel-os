@@ -347,7 +347,9 @@ class MemoryMaintenanceService:
             connection.close()
 
     @staticmethod
-    def _temporary_path(destination: Path) -> Path:
+    def _temporary_path(
+        destination: Path, *, reserve_empty: bool = True
+    ) -> Path:
         destination = MemoryMaintenanceService._path(destination, "destination")
         destination.parent.mkdir(parents=True, exist_ok=True)
         destination = MemoryMaintenanceService._path(destination, "destination")
@@ -364,11 +366,11 @@ class MemoryMaintenanceService:
                 suffix=".tmp",
                 dir=staging_directory,
             )
-            # Reserve a unique name inside the private staging directory,
-            # then remove the placeholder so SQLite's no-overwrite publisher
-            # can atomically create the staged database at that path.
+            # SQLite creates its destination by pathname and requires the
+            # name to be absent. Other callers retain the exclusive file.
             os.close(descriptor)
-            Path(name).unlink()
+            if not reserve_empty:
+                Path(name).unlink()
             return Path(name)
         except Exception:
             staging_directory.rmdir()
@@ -424,7 +426,7 @@ class MemoryMaintenanceService:
             target_fingerprint=self._fingerprint(source, target),
             approval=approval,
         )
-        staged = self._temporary_path(target)
+        staged = self._temporary_path(target, reserve_empty=False)
         try:
             MemoryLifecycle.backup(source, staged)
             self._validate_database(staged)

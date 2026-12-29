@@ -219,11 +219,19 @@ class MemoryMaintenanceService:
                 info = current.lstat()
             except FileNotFoundError:
                 continue
+            except OSError as exc:
+                raise ValueError(
+                    f"{name} path contains a component that cannot be inspected"
+                ) from exc
             if stat.S_ISLNK(info.st_mode) or (
                 getattr(info, "st_file_attributes", 0) & reparse_flag
             ):
                 raise ValueError(
                     f"{name} path must not contain symlinks or reparse points"
+                )
+            if current != path and not stat.S_ISDIR(info.st_mode):
+                raise ValueError(
+                    f"{name} path parent components must be directories"
                 )
         return path
 

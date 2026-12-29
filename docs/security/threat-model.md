@@ -47,6 +47,7 @@
 | Child process reads Sentinel secrets | Environment allowlist, no implicit full environment inheritance | Implemented for CommandExecutor and ProcessManager; validate integrations |
 | Child process escapes timeout | Process-group/job containment and descendant cleanup | POSIX process groups and Windows Job Object descendant containment are implemented; continue native integration testing, and note that Job Objects do not provide filesystem or network isolation |
 | Worker reads host files | Minimal filesystem namespace, no host-root bind, no network by default | Bubblewrap profile narrowed; test on supported Linux distributions before claiming sandbox isolation |
+| Worker exceeds its memory budget | Kernel-enforced per-worker memory limit with fail-closed launch and descendant cleanup | Linux `RLIMIT_AS` and Windows Job Object process-memory limit are configured; Darwin skips `RLIMIT_AS` and has no verified equivalent yet |
 | Cross-owner memory access | Resolve owner from validated live session; owner-scoped persistent keys | Store/service support exists; production persistence now requires encrypted SQLite + keyring |
 | Database path confusion | Explicit production environment, rooted paths, atomic file creation and identity checks | Partially implemented; hostile Windows reparse-point/TOCTOU testing remains required |
 | Audit tampering | Hash chain plus externally anchored signed checkpoints | Local hash chain exists; external anchoring is not implemented |

@@ -473,13 +473,12 @@ class MemoryMaintenanceService:
             target_fingerprint=self._fingerprint(source, target),
             approval=approval,
         )
-        staged = self._temporary_path(target, reserve_empty=False)
         try:
-            MemoryLifecycle.restore(source, staged)
-            self._validate_database(staged)
-            self._publish_without_overwrite(staged, target)
+            # MemoryLifecycle.restore already stages, validates, and publishes
+            # atomically without overwriting. Avoid a second staging layer.
+            MemoryLifecycle.restore(source, target)
+            self._validate_database(target)
         except Exception:
-            staged.unlink(missing_ok=True)
             self._authorizer.policy.record_outcome(
                 session.identity,
                 action,

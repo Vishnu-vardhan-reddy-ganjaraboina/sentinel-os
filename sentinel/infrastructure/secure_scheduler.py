@@ -894,7 +894,8 @@ class SecureSchedulerRuntimeService(Service):
     def _set_status_internal(self, schedule_id: str, status: str) -> None:
         with closing(self._connect()) as connection, connection:
             connection.execute(
-                "UPDATE secure_schedules SET status=? WHERE schedule_id=?",
+                "UPDATE secure_schedules SET status=? "
+                "WHERE schedule_id=? AND status='active'",
                 (status, schedule_id),
             )
 

@@ -66,11 +66,17 @@ class SQLitePluginStateStore:
         try:
             info = self._database.lstat()
         except OSError as exc:
-            raise RuntimeError("Plugin state database path cannot be inspected safely.") from exc
+            raise RuntimeError(
+                "Plugin state database path cannot be inspected safely."
+            ) from exc
         if stat.S_ISLNK(info.st_mode) or self._is_reparse_point(info):
-            raise RuntimeError("Plugin state database must not be a symlink or reparse point.")
+            raise RuntimeError(
+                "Plugin state database must not be a symlink or reparse point."
+            )
         if not stat.S_ISREG(info.st_mode):
-            raise RuntimeError("Plugin state database must be a regular file.")
+            raise RuntimeError(
+                "Plugin state database must be a regular file."
+            )
         return info.st_dev, info.st_ino
 
     def _prepare_database_file(self) -> None:
@@ -86,7 +92,9 @@ class SQLitePluginStateStore:
                 or self._is_reparse_point(existing)
                 or not stat.S_ISREG(existing.st_mode)
             ):
-                raise RuntimeError("Plugin state database must be a regular non-link file.")
+                raise RuntimeError(
+                    "Plugin state database must be a regular non-link file."
+                )
             try:
                 descriptor = os.open(
                     self._database,
@@ -102,7 +110,9 @@ class SQLitePluginStateStore:
                 current = self._path_identity()
                 identity = (opened.st_dev, opened.st_ino)
                 if not stat.S_ISREG(opened.st_mode) or current != identity:
-                    raise RuntimeError("Plugin state database identity changed while opening.")
+                    raise RuntimeError(
+                        "Plugin state database identity changed while opening."
+                    )
                 if created and os.name != "nt":
                     os.fchmod(descriptor, 0o600)
                     os.fsync(descriptor)
@@ -111,7 +121,9 @@ class SQLitePluginStateStore:
         except RuntimeError:
             raise
         except OSError as exc:
-            raise RuntimeError("Plugin state database could not be opened safely.") from exc
+            raise RuntimeError(
+                "Plugin state database could not be opened safely."
+            ) from exc
 
     def _connect(self) -> sqlite3.Connection:
         identity_before = self._path_identity()
@@ -119,7 +131,9 @@ class SQLitePluginStateStore:
         try:
             identity_after = self._path_identity()
             if identity_before != identity_after:
-                raise RuntimeError("Plugin state database path changed while connecting.")
+                raise RuntimeError(
+                    "Plugin state database path changed while connecting."
+                )
             connection.execute("PRAGMA busy_timeout=45000")
             return connection
         except BaseException:

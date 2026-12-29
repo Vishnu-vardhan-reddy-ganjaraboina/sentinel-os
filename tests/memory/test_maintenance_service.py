@@ -347,3 +347,38 @@ def test_owner_import_detects_parent_replacement_while_reading(
     assert moved_parent.joinpath(source.name).read_text(encoding="utf-8") == "{}"
     assert list(parent.iterdir()) == []
     assert os.path.isdir(parent)
+
+
+def test_owner_export_rejects_destination_parent_replacement(
+    tmp_path, monkeypatch
+):
+    from pathlib import Path
+
+    _security, _identity, session, _audit, service = _service()
+    backend = SQLiteBackend(tmp_path / "memory.db")
+    store = PersistentMemoryStore(backend)
+    store.add(BaseMemoryEntry("export-parent-test", "secret"))
+    parent = tmp_path / "exports"
+    moved_parent = tmp_path / "exports-original"
+    parent.mkdir()
+    original_lstat = Path.lstat
+    parent_checks = 0
+
+    def replace_parent_on_final_check(path):
+        nonlocal parent_checks
+        if path == parent:
+            parent_checks += 1
+            if parent_checks == 2:
+                parent.rename(moved_parent)
+                parent.mkdir()
+        return original_lstat(path)
+
+    monkeypatch.setattr(Path, "lstat", replace_parent_on_final_check)
+    with pytest.raises(
+        RuntimeError, match="Owner export destination parent changed"
+    ):
+        service.export_owner(session, store, parent / "owner.json")
+
+    assert list(parent.iterdir()) == []
+    assert not (moved_parent / "owner.json").exists()
+    backend.close()

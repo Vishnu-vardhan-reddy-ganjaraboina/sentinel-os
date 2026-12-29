@@ -182,7 +182,8 @@ class SQLitePluginStateStore:
                     )
                     connection.execute(
                         "INSERT INTO plugin_registry "
-                        "(plugin_id, version, owner_id, manifest_json, state, updated_at) "
+                        "(plugin_id, version, owner_id, manifest_json, "
+                        "state, updated_at) "
                         "SELECT plugin_id, version, owner_id, manifest_json, "
                         "state, updated_at FROM plugin_registry_legacy"
                     )

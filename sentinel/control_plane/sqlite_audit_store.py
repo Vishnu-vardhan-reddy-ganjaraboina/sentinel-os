@@ -5,6 +5,7 @@ SQLite persistence for Sentinel Control Plane audit events.
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 from collections.abc import Mapping
 from datetime import datetime
@@ -14,6 +15,7 @@ from threading import RLock
 from sentinel.control_plane.audit import ControlAuditEvent
 from sentinel.control_plane.audit_query import ControlAuditQuery
 from sentinel.control_plane.audit_store import ControlAuditStore
+from sentinel.storage.path_security import validate_database_parent
 
 
 def _to_json_compatible(value: object) -> object:
@@ -38,14 +40,16 @@ class SQLiteControlAuditStore(ControlAuditStore):
     """
 
     def __init__(self, database: str | Path) -> None:
-        self._database = Path(database)
+        self._database = Path(os.path.abspath(os.fspath(Path(database).expanduser())))
         self._connection: sqlite3.Connection | None = None
         self._lock = RLock()
 
-        self._database.parent.mkdir(
-            parents=True,
-            exist_ok=True,
-        )
+        try:
+            validate_database_parent(self._database, require_existing=False)
+            self._database.parent.mkdir(parents=True, exist_ok=True)
+            validate_database_parent(self._database, require_existing=True)
+        except (OSError, ValueError) as exc:
+            raise RuntimeError(f"SQLite audit database parent path is unsafe: {exc}") from exc
 
         self.connect()
 
@@ -57,11 +61,17 @@ class SQLiteControlAuditStore(ControlAuditStore):
             if self._connection is not None:
                 return
 
+            try:
+                validate_database_parent(self._database, require_existing=True)
+            except ValueError as exc:
+                raise RuntimeError(f"SQLite audit database parent path is unsafe: {exc}") from exc
+
             connection = sqlite3.connect(
                 self._database,
                 check_same_thread=False,
             )
             try:
+                validate_database_parent(self._database, require_existing=True)
                 connection.execute(
                     """
                     CREATE TABLE IF NOT EXISTS control_audit_events (

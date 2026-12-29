@@ -55,11 +55,18 @@ def _validated_restore_path(value: str | Path, *, allow_missing: bool) -> Path:
 
 
 def _replace_restore_target(temporary: Path, target: Path) -> None:
-    """Publish a restore, retrying transient Windows file-lock errors."""
+    """Atomically publish a restore without replacing an existing target."""
     max_attempts = 8
     for attempt in range(max_attempts):
         try:
-            temporary.replace(target)
+            if os.name == "nt":
+                # Windows rename fails if target exists; replace() would
+                # silently overwrite a file created after our earlier check.
+                os.rename(temporary, target)
+            else:
+                # Hard-link publication is atomic and fails if target exists.
+                os.link(temporary, target)
+                temporary.unlink()
             return
         except OSError as exc:
             winerror = getattr(exc, "winerror", None)

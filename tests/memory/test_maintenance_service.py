@@ -272,6 +272,16 @@ def test_maintenance_path_rejects_symlink_parent(tmp_path):
 
 
 
+def test_maintenance_path_rejects_non_directory_parent(tmp_path):
+    parent_file = tmp_path / "not-a-directory"
+    parent_file.write_text("keep", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="parent components must be directories"):
+        MemoryMaintenanceService._path(parent_file / "export.json", "destination")
+
+    assert parent_file.read_text(encoding="utf-8") == "keep"
+
+
 def test_maintenance_temporary_path_keeps_exclusive_file(tmp_path):
     destination = tmp_path / "export.json"
 

@@ -126,6 +126,38 @@ def test_backup_detects_source_replacement_during_open(tmp_path, monkeypatch):
     assert source.exists()
     assert moved.exists()
 
+def test_backup_does_not_overwrite_existing_destination(tmp_path):
+    source = tmp_path / "source.db"
+    destination = tmp_path / "existing-backup.db"
+    _make_backup(source, "new-backup")
+    destination.write_bytes(b"preserve-existing-backup")
+
+    with pytest.raises(FileExistsError):
+        MemoryLifecycle.backup(source, destination)
+
+    assert destination.read_bytes() == b"preserve-existing-backup"
+    assert list(tmp_path.glob(".existing-backup.db.*.backup-tmp")) == []
+
+
+@pytest.mark.skipif(not hasattr(os, "symlink"), reason="symlinks unavailable")
+def test_backup_rejects_symlink_destination(tmp_path):
+    source = tmp_path / "source.db"
+    target = tmp_path / "target.db"
+    linked = tmp_path / "linked-backup.db"
+    _make_backup(source, "new-backup")
+    target.write_bytes(b"preserve-link-target")
+    try:
+        linked.symlink_to(target)
+    except OSError:
+        pytest.skip("symlink creation is not permitted")
+
+    with pytest.raises(ValueError, match="symlinks or reparse"):
+        MemoryLifecycle.backup(source, linked)
+
+    assert linked.is_symlink()
+    assert target.read_bytes() == b"preserve-link-target"
+
+
 def test_backup_rejects_symlink_destination_parent(tmp_path):
     source = tmp_path / "source.db"
     real_parent = tmp_path / "real-parent"

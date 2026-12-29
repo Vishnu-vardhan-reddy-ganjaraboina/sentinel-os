@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import stat
+import sys
 from pathlib import Path
 
 
@@ -15,6 +16,14 @@ def validate_database_parent(path: Path, *, require_existing: bool) -> None:
     the database pathname.
     """
     absolute = Path(os.path.abspath(os.fspath(path)))
+    # macOS exposes /var and /tmp as system-managed symlink aliases. Map
+    # these documented aliases to canonical locations before checking
+    # user-controlled components; do not resolve arbitrary ancestors.
+    if sys.platform == "darwin" and absolute.parts[:2] in (
+        ("/", "var"),
+        ("/", "tmp"),
+    ):
+        absolute = Path("/private") / absolute.relative_to("/")
     parent = absolute.parent
     current = Path(parent.anchor)
 

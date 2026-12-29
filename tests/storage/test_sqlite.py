@@ -476,7 +476,9 @@ def test_rejects_windows_junction_database_parent(tmp_path: Path) -> None:
         check=False,
     )
     if result.returncode != 0:
-        pytest.skip(f"Windows junction creation is unavailable: {result.stderr.strip()}")
+        pytest.skip(
+            "Windows junction creation is unavailable: " + result.stderr.strip()
+        )
 
     junction_stat = junction.lstat()
     assert getattr(junction_stat, "st_file_attributes", 0) & 0x0400

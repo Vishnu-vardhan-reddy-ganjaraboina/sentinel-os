@@ -8,6 +8,7 @@ which creates fresh Task admission for every effectful step.
 from __future__ import annotations
 
 import hashlib
+import logging
 import sqlite3
 from collections.abc import Mapping
 from contextlib import closing
@@ -32,6 +33,9 @@ from sentinel.security.action_policy import (
 )
 from sentinel.security.identity import SecurityIdentity
 from sentinel.security.service import SecurityService
+
+
+_LOGGER = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -545,9 +549,11 @@ class SecureSchedulerRuntimeService(Service):
             try:
                 self.run_due_once()
             except Exception:
-                # The durable occurrence status remains the source of truth;
+                # Keep the durable occurrence status as the source of truth;
                 # never retry an occurrence claimed as running after a crash.
-                pass
+                # Do not hide operational failures: platform-specific scheduler
+                # errors must be visible in service logs for diagnosis.
+                _LOGGER.exception("secure scheduler polling cycle failed")
             self._stop.wait(self._poll_interval)
 
     def _authenticated(self, token: str) -> SecurityIdentity:

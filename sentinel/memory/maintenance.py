@@ -776,10 +776,38 @@ class MemoryMaintenanceService:
     @classmethod
     def _read_owner_import(cls, source: Path) -> tuple[bytes, str]:
         source = cls._path(source, "source")
-        if not source.is_file():
-            raise FileNotFoundError("Owner memory import file does not exist.")
-        with source.open("rb") as handle:
-            raw = handle.read(cls._OWNER_EXPORT_MAX_BYTES + 1)
+        try:
+            before = source.lstat()
+        except FileNotFoundError:
+            raise FileNotFoundError(
+                "Owner memory import file does not exist."
+            ) from None
+        if not stat.S_ISREG(before.st_mode):
+            raise ValueError("Owner memory import source must be a regular file.")
+
+        flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
+        flags |= getattr(os, "O_NOFOLLOW", 0)
+        descriptor = os.open(source, flags)
+        try:
+            opened = os.fstat(descriptor)
+            if (
+                not stat.S_ISREG(opened.st_mode)
+                or (before.st_dev, before.st_ino)
+                != (opened.st_dev, opened.st_ino)
+            ):
+                raise ValueError("Owner memory import source changed while opening.")
+            with os.fdopen(descriptor, "rb", closefd=False) as handle:
+                raw = handle.read(cls._OWNER_EXPORT_MAX_BYTES + 1)
+            after = source.lstat()
+            if (
+                stat.S_ISLNK(after.st_mode)
+                or (opened.st_dev, opened.st_ino)
+                != (after.st_dev, after.st_ino)
+            ):
+                raise ValueError("Owner memory import source changed while reading.")
+        finally:
+            os.close(descriptor)
+
         if len(raw) > cls._OWNER_EXPORT_MAX_BYTES:
             raise ValueError("Owner memory import exceeds the file size limit.")
         return raw, hashlib.sha256(raw).hexdigest()

@@ -7,6 +7,7 @@ import hmac
 import json
 import os
 import sqlite3
+import stat
 import tempfile
 from contextlib import AbstractContextManager
 from datetime import UTC, datetime
@@ -200,11 +201,30 @@ class MemoryMaintenanceService:
 
     @staticmethod
     def _path(value: str | Path, name: str) -> Path:
+        """Build a lexical absolute file path without following reparse points."""
         if not isinstance(value, (str, Path)):
             raise TypeError(f"{name} must be a path")
-        path = Path(value).expanduser().resolve()
+        path = Path(value).expanduser()
+        if not path.is_absolute():
+            path = Path.cwd() / path
+        path = Path(os.path.abspath(path))
         if not path.name or path == path.parent:
             raise ValueError(f"{name} must identify a file")
+
+        current = Path(path.parts[0])
+        reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+        for part in path.parts[1:]:
+            current = current / part
+            try:
+                info = current.lstat()
+            except FileNotFoundError:
+                continue
+            if stat.S_ISLNK(info.st_mode) or (
+                getattr(info, "st_file_attributes", 0) & reparse_flag
+            ):
+                raise ValueError(
+                    f"{name} path must not contain symlinks or reparse points"
+                )
         return path
 
     @staticmethod
@@ -328,7 +348,9 @@ class MemoryMaintenanceService:
 
     @staticmethod
     def _temporary_path(destination: Path) -> Path:
+        destination = MemoryMaintenanceService._path(destination, "destination")
         destination.parent.mkdir(parents=True, exist_ok=True)
+        destination = MemoryMaintenanceService._path(destination, "destination")
         descriptor, name = tempfile.mkstemp(
             prefix=f".{destination.name}.",
             suffix=".maintenance-tmp",
@@ -753,6 +775,7 @@ class MemoryMaintenanceService:
 
     @classmethod
     def _read_owner_import(cls, source: Path) -> tuple[bytes, str]:
+        source = cls._path(source, "source")
         if not source.is_file():
             raise FileNotFoundError("Owner memory import file does not exist.")
         with source.open("rb") as handle:

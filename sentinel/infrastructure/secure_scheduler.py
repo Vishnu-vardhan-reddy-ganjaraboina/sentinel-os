@@ -7,7 +7,6 @@ which creates fresh Task admission for every effectful step.
 
 from __future__ import annotations
 
-
 import hashlib
 import logging
 import sqlite3

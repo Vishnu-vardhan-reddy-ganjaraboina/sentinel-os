@@ -52,3 +52,80 @@ def test_connect_detects_database_path_replacement(
 
     with pytest.raises(RuntimeError, match="path changed while connecting"):
         store._connect()
+
+
+def test_registry_primary_key_scopes_records_by_version(tmp_path: Path) -> None:
+    store = SQLitePluginStateStore(tmp_path / "plugins.sqlite3")
+    connection = store._connect()
+    try:
+        for version in ("1.0.0", "2.0.0"):
+            connection.execute(
+                "INSERT INTO plugin_registry "
+                "(plugin_id, version, owner_id, manifest_json, state, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (
+                    "multi-version-plugin",
+                    version,
+                    "owner-1",
+                    "{}",
+                    "registered",
+                    "2026-01-01T00:00:00+00:00",
+                ),
+            )
+        connection.commit()
+    finally:
+        connection.close()
+
+    assert {
+        (record.plugin_id, record.version)
+        for record in store.records()
+    } == {
+        ("multi-version-plugin", "1.0.0"),
+        ("multi-version-plugin", "2.0.0"),
+    }
+
+
+def test_migrates_legacy_single_version_registry_atomically(tmp_path: Path) -> None:
+    database = tmp_path / "legacy.sqlite3"
+    connection = sqlite3.connect(database)
+    try:
+        connection.execute(
+            "CREATE TABLE plugin_registry ("
+            "plugin_id TEXT PRIMARY KEY, version TEXT NOT NULL, "
+            "owner_id TEXT NOT NULL, manifest_json TEXT NOT NULL, "
+            "state TEXT NOT NULL, updated_at TEXT NOT NULL)"
+        )
+        connection.execute(
+            "INSERT INTO plugin_registry VALUES (?, ?, ?, ?, ?, ?)",
+            (
+                "legacy-plugin",
+                "1.2.3",
+                "owner-legacy",
+                "{}",
+                "registered",
+                "2026-01-01T00:00:00+00:00",
+            ),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+    store = SQLitePluginStateStore(database)
+    assert [
+        (record.plugin_id, record.version, record.owner_id)
+        for record in store.records()
+    ] == [("legacy-plugin", "1.2.3", "owner-legacy")]
+
+    connection = store._connect()
+    try:
+        primary_key = [
+            str(row[1])
+            for row in sorted(
+                connection.execute("PRAGMA table_info(plugin_registry)").fetchall(),
+                key=lambda row: int(row[5]),
+            )
+            if int(row[5]) > 0
+        ]
+    finally:
+        connection.close()
+    assert primary_key == ["plugin_id", "version"]

@@ -312,40 +312,40 @@ def test_owner_import_rejects_symlink_source(tmp_path):
     except (OSError, NotImplementedError):
         pytest.skip("Symlink creation is unavailable")
 
-    with pytest.raises(ValueError, match="symlink or reparse point"):
+    with pytest.raises(ValueError, match="symlinks or reparse points"):
         MemoryMaintenanceService._read_owner_import(linked)
 
 
+@pytest.mark.skipif(__import__("os").name == "nt", reason="Windows locks open source files")
 def test_owner_import_detects_parent_replacement_while_reading(
     tmp_path, monkeypatch
 ):
     import os
-    from pathlib import Path
 
     parent = tmp_path / "imports"
     moved_parent = tmp_path / "imports-original"
     parent.mkdir()
     source = parent / "owner-export.json"
     source.write_text("{}", encoding="utf-8")
-    original_lstat = Path.lstat
-    parent_checks = 0
+    original_fdopen = os.fdopen
+    replaced = False
 
-    def replace_parent_on_final_check(path):
-        nonlocal parent_checks
-        if path == parent:
-            parent_checks += 1
-            if parent_checks == 2:
-                parent.rename(moved_parent)
-                parent.mkdir()
-        return original_lstat(path)
+    def replace_parent_after_open(descriptor, *args, **kwargs):
+        nonlocal replaced
+        handle = original_fdopen(descriptor, *args, **kwargs)
+        if not replaced:
+            parent.rename(moved_parent)
+            parent.mkdir()
+            (moved_parent / source.name).rename(source)
+            replaced = True
+        return handle
 
-    monkeypatch.setattr(Path, "lstat", replace_parent_on_final_check)
-
+    monkeypatch.setattr(os, "fdopen", replace_parent_after_open)
     with pytest.raises(ValueError, match="parent changed while reading"):
         MemoryMaintenanceService._read_owner_import(source)
 
-    assert moved_parent.joinpath(source.name).read_text(encoding="utf-8") == "{}"
-    assert list(parent.iterdir()) == []
+    assert replaced
+    assert source.read_text(encoding="utf-8") == "{}"
     assert os.path.isdir(parent)
 
 

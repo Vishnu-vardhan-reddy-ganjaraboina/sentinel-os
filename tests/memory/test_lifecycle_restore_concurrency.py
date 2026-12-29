@@ -88,7 +88,9 @@ def test_restore_uses_private_staging_directory(tmp_path, monkeypatch):
         created.append(path)
         return str(path)
 
-    monkeypatch.setattr("sentinel.memory.lifecycle.tempfile.mkdtemp", record_staging_directory)
+    monkeypatch.setattr(
+        "sentinel.memory.lifecycle.tempfile.mkdtemp", record_staging_directory
+    )
 
     MemoryLifecycle.restore(backup, destination)
 

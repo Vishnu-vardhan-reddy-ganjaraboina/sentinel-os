@@ -301,3 +301,49 @@ def test_maintenance_temporary_path_keeps_exclusive_file(tmp_path):
         assert not staged.exists()
     finally:
         staged.unlink(missing_ok=True)
+
+
+def test_owner_import_rejects_symlink_source(tmp_path):
+    source = tmp_path / "owner-export.json"
+    linked = tmp_path / "linked-export.json"
+    source.write_text("{}", encoding="utf-8")
+    try:
+        linked.symlink_to(source)
+    except (OSError, NotImplementedError):
+        pytest.skip("Symlink creation is unavailable")
+
+    with pytest.raises(ValueError, match="symlink or reparse point"):
+        MemoryMaintenanceService._read_owner_import(linked)
+
+
+def test_owner_import_detects_parent_replacement_while_reading(
+    tmp_path, monkeypatch
+):
+    import os
+    from pathlib import Path
+
+    parent = tmp_path / "imports"
+    moved_parent = tmp_path / "imports-original"
+    parent.mkdir()
+    source = parent / "owner-export.json"
+    source.write_text("{}", encoding="utf-8")
+    original_lstat = Path.lstat
+    parent_checks = 0
+
+    def replace_parent_on_final_check(path):
+        nonlocal parent_checks
+        if path == parent:
+            parent_checks += 1
+            if parent_checks == 2:
+                parent.rename(moved_parent)
+                parent.mkdir()
+        return original_lstat(path)
+
+    monkeypatch.setattr(Path, "lstat", replace_parent_on_final_check)
+
+    with pytest.raises(ValueError, match="parent changed while reading"):
+        MemoryMaintenanceService._read_owner_import(source)
+
+    assert moved_parent.joinpath(source.name).read_text(encoding="utf-8") == "{}"
+    assert list(parent.iterdir()) == []
+    assert os.path.isdir(parent)

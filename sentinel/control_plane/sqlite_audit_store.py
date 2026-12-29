@@ -49,7 +49,9 @@ class SQLiteControlAuditStore(ControlAuditStore):
             self._database.parent.mkdir(parents=True, exist_ok=True)
             validate_database_parent(self._database, require_existing=True)
         except (OSError, ValueError) as exc:
-            raise RuntimeError(f"SQLite audit database parent path is unsafe: {exc}") from exc
+            raise RuntimeError(
+                f"SQLite audit database parent path is unsafe: {exc}"
+            ) from exc
 
         self.connect()
 
@@ -64,7 +66,9 @@ class SQLiteControlAuditStore(ControlAuditStore):
             try:
                 validate_database_parent(self._database, require_existing=True)
             except ValueError as exc:
-                raise RuntimeError(f"SQLite audit database parent path is unsafe: {exc}") from exc
+                raise RuntimeError(
+                    f"SQLite audit database parent path is unsafe: {exc}"
+                ) from exc
 
             connection = sqlite3.connect(
                 self._database,

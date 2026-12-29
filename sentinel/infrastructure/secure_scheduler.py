@@ -959,8 +959,34 @@ class SecureSchedulerRuntimeService(Service):
             raise RuntimeError("durable scheduler storage is not configured.")
         try:
             self._database = self._validated_database_path(self._database)
-            before = self._database.lstat()
-            identity_before = (before.st_dev, before.st_ino)
+            nofollow = getattr(os, "O_NOFOLLOW", 0)
+            binary = getattr(os, "O_BINARY", 0)
+            try:
+                descriptor = os.open(
+                    self._database,
+                    os.O_CREAT | os.O_EXCL | os.O_RDWR | nofollow | binary,
+                    0o600,
+                )
+            except FileExistsError:
+                descriptor = os.open(
+                    self._database,
+                    os.O_RDONLY | nofollow | binary,
+                )
+            try:
+                descriptor_stat = os.fstat(descriptor)
+                if not stat.S_ISREG(descriptor_stat.st_mode):
+                    raise ValueError("scheduler database is not a regular file")
+                identity_before = (descriptor_stat.st_dev, descriptor_stat.st_ino)
+                path_stat = self._database.lstat()
+                if stat.S_ISLNK(path_stat.st_mode) or (
+                    getattr(path_stat, "st_file_attributes", 0)
+                    & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+                ):
+                    raise ValueError("scheduler database path is a link")
+                if (path_stat.st_dev, path_stat.st_ino) != identity_before:
+                    raise ValueError("scheduler database identity changed")
+            finally:
+                os.close(descriptor)
             connection = sqlite3.connect(self._database, timeout=10)
         except (OSError, ValueError) as exc:
             raise RuntimeError(

@@ -110,6 +110,19 @@ def test_backup_rejects_symlink_destination_parent(tmp_path):
     assert list(real_parent.iterdir()) == []
 
 
+def test_compact_sqlite_rejects_symlink_database(tmp_path):
+    database = tmp_path / "database.db"
+    linked = tmp_path / "linked.db"
+    _make_backup(database, "compact-target")
+    try:
+        linked.symlink_to(database)
+    except OSError:
+        pytest.skip("symlink creation is not permitted")
+
+    with pytest.raises(ValueError, match="symlinks or reparse"):
+        MemoryLifecycle.compact_sqlite(linked)
+
+
 def test_restore_uses_private_staging_directory(tmp_path, monkeypatch):
     backup = tmp_path / "backup.db"
     destination = tmp_path / "destination.db"

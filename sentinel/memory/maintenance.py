@@ -807,12 +807,23 @@ class MemoryMaintenanceService:
     @classmethod
     def _read_owner_import(cls, source: Path) -> tuple[bytes, str]:
         source = cls._path(source, "source")
+        parent_before = source.parent.lstat()
+        if not stat.S_ISDIR(parent_before.st_mode):
+            raise ValueError("Owner memory import parent must be a directory.")
+        parent_identity = (parent_before.st_dev, parent_before.st_ino)
         try:
             before = source.lstat()
         except FileNotFoundError:
             raise FileNotFoundError(
                 "Owner memory import file does not exist."
             ) from None
+        reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+        if stat.S_ISLNK(before.st_mode) or (
+            getattr(before, "st_file_attributes", 0) & reparse_flag
+        ):
+            raise ValueError(
+                "Owner memory import source must not be a symlink or reparse point."
+            )
         if not stat.S_ISREG(before.st_mode):
             raise ValueError("Owner memory import source must be a regular file.")
 
@@ -830,12 +841,21 @@ class MemoryMaintenanceService:
             with os.fdopen(descriptor, "rb", closefd=False) as handle:
                 raw = handle.read(cls._OWNER_EXPORT_MAX_BYTES + 1)
             after = source.lstat()
+            parent_after = source.parent.lstat()
             if (
                 stat.S_ISLNK(after.st_mode)
+                or getattr(after, "st_file_attributes", 0) & reparse_flag
                 or (opened.st_dev, opened.st_ino)
                 != (after.st_dev, after.st_ino)
             ):
                 raise ValueError("Owner memory import source changed while reading.")
+            if (
+                not stat.S_ISDIR(parent_after.st_mode)
+                or (parent_after.st_dev, parent_after.st_ino) != parent_identity
+            ):
+                raise ValueError(
+                    "Owner memory import parent changed while reading."
+                )
         finally:
             os.close(descriptor)
 

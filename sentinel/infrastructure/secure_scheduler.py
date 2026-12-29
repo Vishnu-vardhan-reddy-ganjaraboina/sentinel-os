@@ -666,10 +666,18 @@ class SecureSchedulerRuntimeService(Service):
             status,
         )
         with closing(self._connect()) as connection, connection:
-            connection.execute(
-                "UPDATE secure_schedules SET status=? WHERE schedule_id=?",
-                (status, record.schedule_id),
+            cursor = connection.execute(
+                "UPDATE secure_schedules SET status=? "
+                "WHERE schedule_id=? AND status=? AND next_run_at=?",
+                (
+                    status,
+                    record.schedule_id,
+                    record.status,
+                    record.next_run_at.isoformat(),
+                ),
             )
+            if cursor.rowcount != 1:
+                raise ValueError("schedule changed before status update.")
             if status == "cancelled":
                 connection.execute(
                     "UPDATE scheduled_occurrences SET status='cancelled' "

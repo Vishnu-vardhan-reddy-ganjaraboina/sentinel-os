@@ -23,7 +23,15 @@ class VoskRecognizer(SpeechRecognizer):
         *,
         sample_rate: int = 16_000,
         language: str | None = None,
+        max_audio_bytes: int = 10 * 1024 * 1024,
+        max_duration_seconds: int = 60,
     ) -> None:
+        if isinstance(max_audio_bytes, bool) or not isinstance(max_audio_bytes, int) or max_audio_bytes <= 0:
+            raise ValueError("max_audio_bytes must be a positive integer")
+        if isinstance(max_duration_seconds, bool) or not isinstance(max_duration_seconds, int) or max_duration_seconds <= 0:
+            raise ValueError("max_duration_seconds must be a positive integer")
+        self.max_audio_bytes = max_audio_bytes
+        self.max_duration_seconds = max_duration_seconds
         self.model_path = Path(model_path)
         if not self.model_path.is_dir():
             raise FileNotFoundError(
@@ -41,6 +49,8 @@ class VoskRecognizer(SpeechRecognizer):
     def transcribe(self, audio: bytes, *, language: str | None = None) -> SpeechResult:
         if not isinstance(audio, bytes) or not audio:
             raise ValueError("audio must be non-empty WAV bytes")
+        if len(audio) > self.max_audio_bytes:
+            raise ValueError("audio exceeds the configured byte limit")
         try:
             from vosk import KaldiRecognizer, Model  # type: ignore[import-not-found]
         except ImportError as exc:
@@ -58,10 +68,14 @@ class VoskRecognizer(SpeechRecognizer):
                 raise ValueError(
                     "audio must be mono 16-bit PCM WAV at the configured sample rate"
                 )
+            duration = wav.getnframes() / float(wav.getframerate())
+            if duration > self.max_duration_seconds:
+                raise ValueError("audio exceeds the configured duration limit")
+            frames = wav.readframes(wav.getnframes())
             model = Model(str(self.model_path))
             recognizer = KaldiRecognizer(model, float(self.sample_rate))
             recognizer.SetWords(True)
-            recognizer.AcceptWaveform(wav.readframes(wav.getnframes()))
+            recognizer.AcceptWaveform(frames)
             import json
 
             result = json.loads(recognizer.FinalResult())

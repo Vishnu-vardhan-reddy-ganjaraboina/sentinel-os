@@ -219,8 +219,13 @@ class MemoryLifecycle:
         finally:
             os.close(descriptor)
         try:
-            if _regular_file_identity(temporary, "Backup staging file") != temporary_identity:
-                raise RuntimeError("Backup staging file changed before SQLite opened it")
+            if (
+                _regular_file_identity(temporary, "Backup staging file")
+                != temporary_identity
+            ):
+                raise RuntimeError(
+                    "Backup staging file changed before SQLite opened it"
+                )
             src = sqlite3.connect(f"{source.as_uri()}?mode=ro", uri=True)
             try:
                 if _regular_file_identity(source, "Backup source") != source_identity:
@@ -229,14 +234,18 @@ class MemoryLifecycle:
                     _regular_file_identity(temporary, "Backup staging file")
                     != temporary_identity
                 ):
-                    raise RuntimeError("Backup staging file changed while opening SQLite")
+                    raise RuntimeError(
+                        "Backup staging file changed while opening SQLite"
+                    )
                 dst = sqlite3.connect(temporary)
                 try:
                     if (
                         _regular_file_identity(temporary, "Backup staging file")
                         != temporary_identity
                     ):
-                        raise RuntimeError("Backup staging file changed after SQLite open")
+                        raise RuntimeError(
+                            "Backup staging file changed after SQLite open"
+                        )
                     src.backup(dst)
                     if (
                         _regular_file_identity(source, "Backup source")

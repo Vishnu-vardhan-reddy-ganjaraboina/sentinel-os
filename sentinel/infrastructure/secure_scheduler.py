@@ -12,6 +12,7 @@ import logging
 import os
 import sqlite3
 import stat
+import sys
 from collections.abc import Mapping
 from contextlib import closing
 from dataclasses import dataclass, replace
@@ -906,6 +907,30 @@ class SecureSchedulerRuntimeService(Service):
         if not path.is_absolute():
             path = Path.cwd() / path
         path = Path(os.path.abspath(path))
+        # macOS exposes /var as a compatibility symlink to /private/var.
+        # tempfile APIs may return /var/folders/... while pathlib resolves
+        # the same directory under /private/var. Normalize only this exact
+        # OS-managed alias; arbitrary symlinked parents remain rejected.
+        if sys.platform == "darwin" and len(path.parts) >= 3:
+            alias = path.parts[1]
+            expected_target = {"var": "private/var", "tmp": "private/tmp"}.get(
+                alias
+            )
+            if expected_target is not None:
+                alias_path = Path("/") / alias
+                try:
+                    alias_info = alias_path.lstat()
+                    alias_target = os.readlink(alias_path)
+                except OSError as exc:
+                    raise ValueError(
+                        "macOS system path alias could not be verified"
+                    ) from exc
+                if (
+                    not stat.S_ISLNK(alias_info.st_mode)
+                    or alias_target != expected_target
+                ):
+                    raise ValueError("macOS system path alias is not trusted")
+                path = Path("/") / expected_target / Path(*path.parts[2:])
         if not path.name or path == path.parent:
             raise ValueError("database must identify a file")
 

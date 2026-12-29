@@ -226,8 +226,12 @@ class MemoryLifecycle:
         target = _validated_restore_path(destination, allow_missing=True)
         if not source.is_file() or source == target:
             raise ValueError("backup must exist and differ from restore destination")
+        source_identity = _regular_file_identity(source, "Restore backup")
 
         check = sqlite3.connect(f"{source.as_uri()}?mode=ro", uri=True)
+        if _regular_file_identity(source, "Restore backup") != source_identity:
+            check.close()
+            raise RuntimeError("Restore backup changed while opening SQLite")
         try:
             valid = check.execute("PRAGMA integrity_check").fetchone() == ("ok",)
             tables = {
@@ -282,11 +286,23 @@ class MemoryLifecycle:
             raise
 
         try:
+            if _regular_file_identity(source, "Restore backup") != source_identity:
+                raise RuntimeError("Restore backup changed before copying")
             src = sqlite3.connect(f"{source.as_uri()}?mode=ro", uri=True)
             try:
+                if (
+                    _regular_file_identity(source, "Restore backup")
+                    != source_identity
+                ):
+                    raise RuntimeError("Restore backup changed while opening SQLite")
                 dst = sqlite3.connect(temporary)
                 try:
                     src.backup(dst)
+                    if (
+                        _regular_file_identity(source, "Restore backup")
+                        != source_identity
+                    ):
+                        raise RuntimeError("Restore backup changed during copy")
                 finally:
                     dst.close()
             finally:

@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
+import stat
 from collections.abc import Iterator, Mapping
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
@@ -44,18 +46,87 @@ class SQLitePluginStateStore:
     def __init__(self, database: str | Path) -> None:
         if not isinstance(database, (str, Path)):
             raise TypeError("database must be a path.")
-        self._database = Path(database).expanduser().resolve()
+        requested = Path(database).expanduser()
+        self._database = requested.parent.resolve() / requested.name
+        self._database.parent.mkdir(parents=True, exist_ok=True)
+        self._prepare_database_file()
         self._ensure_schema()
 
     @property
     def database(self) -> Path:
         return self._database
 
+    @staticmethod
+    def _is_reparse_point(file_stat: os.stat_result) -> bool:
+        attributes = getattr(file_stat, "st_file_attributes", 0)
+        reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+        return bool(attributes & reparse_flag)
+
+    def _path_identity(self) -> tuple[int, int]:
+        try:
+            info = self._database.lstat()
+        except OSError as exc:
+            raise RuntimeError("Plugin state database path cannot be inspected safely.") from exc
+        if stat.S_ISLNK(info.st_mode) or self._is_reparse_point(info):
+            raise RuntimeError("Plugin state database must not be a symlink or reparse point.")
+        if not stat.S_ISREG(info.st_mode):
+            raise RuntimeError("Plugin state database must be a regular file.")
+        return info.st_dev, info.st_ino
+
+    def _prepare_database_file(self) -> None:
+        nofollow = getattr(os, "O_NOFOLLOW", 0)
+        binary = getattr(os, "O_BINARY", 0)
+        try:
+            try:
+                existing = self._database.lstat()
+            except FileNotFoundError:
+                existing = None
+            if existing is not None and (
+                stat.S_ISLNK(existing.st_mode)
+                or self._is_reparse_point(existing)
+                or not stat.S_ISREG(existing.st_mode)
+            ):
+                raise RuntimeError("Plugin state database must be a regular non-link file.")
+            try:
+                descriptor = os.open(
+                    self._database,
+                    os.O_CREAT | os.O_EXCL | os.O_RDWR | nofollow | binary,
+                    0o600,
+                )
+                created = True
+            except FileExistsError:
+                descriptor = os.open(self._database, os.O_RDONLY | nofollow | binary)
+                created = False
+            try:
+                opened = os.fstat(descriptor)
+                current = self._path_identity()
+                identity = (opened.st_dev, opened.st_ino)
+                if not stat.S_ISREG(opened.st_mode) or current != identity:
+                    raise RuntimeError("Plugin state database identity changed while opening.")
+                if created and os.name != "nt":
+                    os.fchmod(descriptor, 0o600)
+                    os.fsync(descriptor)
+            finally:
+                os.close(descriptor)
+        except RuntimeError:
+            raise
+        except OSError as exc:
+            raise RuntimeError("Plugin state database could not be opened safely.") from exc
+
     def _connect(self) -> sqlite3.Connection:
-        return sqlite3.connect(self._database, timeout=45.0)
+        identity_before = self._path_identity()
+        connection = sqlite3.connect(self._database, timeout=45.0)
+        try:
+            identity_after = self._path_identity()
+            if identity_before != identity_after:
+                raise RuntimeError("Plugin state database path changed while connecting.")
+            connection.execute("PRAGMA busy_timeout=45000")
+            return connection
+        except BaseException:
+            connection.close()
+            raise
 
     def _ensure_schema(self) -> None:
-        self._database.parent.mkdir(parents=True, exist_ok=True)
         with closing(self._connect()) as connection, connection:
             connection.execute("PRAGMA busy_timeout=45000")
             connection.executescript(
@@ -195,13 +266,31 @@ class SQLitePluginStateStore:
             ).fetchone()
             if revoked is not None:
                 raise PermissionError("Plugin trust has been revoked.")
-            cursor = connection.execute(
-                "UPDATE plugin_registry SET state=?, updated_at=? "
-                "WHERE plugin_id=? AND version=? AND state IN ("
-                + ",".join("?" for _ in source_states)
-                + ")",
-                (target_state, _now(), plugin_id, version, *source_states),
-            )
+            if operation == "load":
+                cursor = connection.execute(
+                    "UPDATE plugin_registry SET state=?, updated_at=? "
+                    "WHERE plugin_id=? AND version=? AND state='registered'",
+                    (target_state, _now(), plugin_id, version),
+                )
+            elif operation == "enable":
+                cursor = connection.execute(
+                    "UPDATE plugin_registry SET state=?, updated_at=? "
+                    "WHERE plugin_id=? AND version=? AND state='loaded'",
+                    (target_state, _now(), plugin_id, version),
+                )
+            elif operation == "disable":
+                cursor = connection.execute(
+                    "UPDATE plugin_registry SET state=?, updated_at=? "
+                    "WHERE plugin_id=? AND version=? AND state='enabled'",
+                    (target_state, _now(), plugin_id, version),
+                )
+            else:
+                cursor = connection.execute(
+                    "UPDATE plugin_registry SET state=?, updated_at=? "
+                    "WHERE plugin_id=? AND version=? "
+                    "AND state IN ('loaded', 'disabled')",
+                    (target_state, _now(), plugin_id, version),
+                )
             if cursor.rowcount != 1:
                 raise RuntimeError(
                     "Plugin lifecycle transition is stale or already in progress."

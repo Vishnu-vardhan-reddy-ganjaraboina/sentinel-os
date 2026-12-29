@@ -349,8 +349,11 @@ class ProcessManager:
             # The leader may exit while descendants retain the process group.
             try:
                 killpg(process.pid, sigkill)
-            except ProcessLookupError:
-                pass
+            except (ProcessLookupError, PermissionError):
+                # A concurrent terminator may have already reaped the group.
+                # Do not suppress permission errors while the leader is alive.
+                if process.poll() is None:
+                    raise
             if process.poll() is None:
                 process.wait()
             return

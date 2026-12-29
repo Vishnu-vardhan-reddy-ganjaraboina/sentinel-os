@@ -203,22 +203,37 @@ class MemoryLifecycle:
         if _regular_file_identity(source, "Backup source") != source_identity:
             raise RuntimeError("Backup source changed before SQLite opened it")
 
-        src = sqlite3.connect(f"{source.as_uri()}?mode=ro", uri=True)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target = _validated_restore_path(target, allow_missing=True)
+        descriptor, temporary_name = tempfile.mkstemp(
+            prefix=f".{target.name}.",
+            suffix=".backup-tmp",
+            dir=target.parent,
+        )
+        os.close(descriptor)
+        temporary = Path(temporary_name)
         try:
-            if _regular_file_identity(source, "Backup source") != source_identity:
-                raise RuntimeError("Backup source changed while opening SQLite")
-            dst = sqlite3.connect(target)
+            src = sqlite3.connect(f"{source.as_uri()}?mode=ro", uri=True)
             try:
-                src.backup(dst)
                 if _regular_file_identity(source, "Backup source") != source_identity:
-                    raise RuntimeError("Backup source changed during backup")
-                if dst.execute("PRAGMA integrity_check").fetchone() != ("ok",):
-                    raise RuntimeError("Backup integrity check failed")
+                    raise RuntimeError("Backup source changed while opening SQLite")
+                dst = sqlite3.connect(temporary)
+                try:
+                    src.backup(dst)
+                    if _regular_file_identity(source, "Backup source") != source_identity:
+                        raise RuntimeError("Backup source changed during backup")
+                    if dst.execute("PRAGMA integrity_check").fetchone() != ("ok",):
+                        raise RuntimeError("Backup integrity check failed")
+                finally:
+                    dst.close()
             finally:
-                dst.close()
+                src.close()
+
+            temporary = _validated_restore_path(temporary, allow_missing=False)
+            _replace_restore_target(temporary, target)
+            return target
         finally:
-            src.close()
-        return target
+            temporary.unlink(missing_ok=True)
 
     @staticmethod
     def restore(backup: str | Path, destination: str | Path) -> Path:

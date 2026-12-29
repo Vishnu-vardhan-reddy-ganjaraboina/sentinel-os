@@ -144,7 +144,10 @@ def test_worker_bounds_raw_stdout_writes() -> None:
     with pytest.raises(ProcessError, match="response exceeded"):
         execute(worker, "tests.execution.worker_fixtures:write_raw_stdout", 5_000_000)
 
-@pytest.mark.skipif(os.name != "posix", reason="POSIX rlimit assertion")
+@pytest.mark.skipif(
+    os.name != "posix" or sys.platform == "darwin",
+    reason="RLIMIT_AS is not enforced on macOS because shared mappings vary",
+)
 def test_worker_applies_os_resource_limits_before_callable() -> None:
     limits = WorkerLimits(
         cpu_seconds=7,

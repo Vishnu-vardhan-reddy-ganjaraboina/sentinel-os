@@ -394,7 +394,7 @@ class SQLitePluginStateStore:
         with closing(self._connect()) as connection:
             rows = connection.execute(
                 "SELECT plugin_id, version, owner_id, manifest_json, state "
-                "FROM plugin_registry ORDER BY plugin_id"
+                "FROM plugin_registry ORDER BY plugin_id, version"
             ).fetchall()
         return tuple(
             StoredPlugin(

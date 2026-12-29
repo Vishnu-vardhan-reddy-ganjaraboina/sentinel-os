@@ -782,3 +782,38 @@ def test_workflow_registration_recovers_after_audit_failure(
         ).fetchone()[0]
 
     assert history_count == 1
+
+
+
+def test_secure_scheduler_rejects_database_symlink_path(tmp_path: Path) -> None:
+    target = tmp_path / "target.sqlite3"
+    target.touch()
+    link = tmp_path / "scheduler.sqlite3"
+    try:
+        link.symlink_to(target)
+    except (NotImplementedError, OSError) as exc:
+        pytest.skip(f"symlink creation is unavailable: {exc}")
+
+    with pytest.raises(
+        ValueError,
+        match="database path must not contain symlinks or reparse points",
+    ):
+        SecureSchedulerRuntimeService._validated_database_path(link)
+
+
+def test_secure_scheduler_rejects_symlinked_database_parent(tmp_path: Path) -> None:
+    real_directory = tmp_path / "real"
+    real_directory.mkdir()
+    linked_directory = tmp_path / "linked"
+    try:
+        linked_directory.symlink_to(real_directory, target_is_directory=True)
+    except (NotImplementedError, OSError) as exc:
+        pytest.skip(f"directory symlink creation is unavailable: {exc}")
+
+    with pytest.raises(
+        ValueError,
+        match="database path must not contain symlinks or reparse points",
+    ):
+        SecureSchedulerRuntimeService._validated_database_path(
+            linked_directory / "scheduler.sqlite3"
+        )

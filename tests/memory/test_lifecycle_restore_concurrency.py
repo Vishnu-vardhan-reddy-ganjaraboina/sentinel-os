@@ -265,6 +265,37 @@ def test_restore_detects_backup_replacement_before_copy(tmp_path, monkeypatch):
     assert replaced
     assert not destination.exists()
 
+def test_restore_detects_staging_file_replacement_before_sqlite_open(
+    tmp_path, monkeypatch
+):
+    import sentinel.memory.lifecycle as lifecycle
+
+    backup = tmp_path / "backup.db"
+    destination = tmp_path / "restored.db"
+    _make_backup(backup, "trusted-backup")
+    real_mkstemp = lifecycle.tempfile.mkstemp
+    replaced = False
+
+    def replace_staging_file(*args, **kwargs):
+        nonlocal replaced
+        descriptor, name = real_mkstemp(*args, **kwargs)
+        if kwargs.get("suffix") == ".restore-tmp" and not replaced:
+            os.close(descriptor)
+            staged = Path(name)
+            replacement = staged.with_name("replacement.db")
+            _make_backup(replacement, "attacker-backup")
+            replacement.replace(staged)
+            descriptor = os.open(staged, os.O_RDONLY)
+            replaced = True
+        return descriptor, name
+
+    monkeypatch.setattr(lifecycle.tempfile, "mkstemp", replace_staging_file)
+    with pytest.raises(RuntimeError, match="Restore staging file changed before SQLite opened it"):
+        MemoryLifecycle.restore(backup, destination)
+
+    assert replaced
+    assert not destination.exists()
+
 def test_restore_rejects_destination_parent_replacement_before_publish(
     tmp_path, monkeypatch
 ):

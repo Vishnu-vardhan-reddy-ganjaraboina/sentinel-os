@@ -593,6 +593,31 @@ def test_schedule_cancel_between_run_binding_and_dispatch_stays_cancelled(
     assert secure_runtime.calls == []
 
 
+def test_stale_schedule_transition_cannot_overwrite_new_status(
+    secure_runtime: SecureRuntimeFixture,
+) -> None:
+    service = secure_runtime.application.workflows
+    spec = _spec()
+    service.register(secure_runtime.session.token, spec)
+    scheduler = secure_runtime.application.scheduler
+    schedule = scheduler.create(
+        secure_runtime.session.token,
+        spec.workflow_id,
+        spec.version,
+        3600,
+    )
+
+    cancelled = scheduler._replace_record(schedule, status="cancelled")
+
+    assert cancelled.status == "cancelled"
+    with pytest.raises(ValueError, match="schedule changed before status update"):
+        scheduler._replace_record(schedule, status="paused")
+
+    current = scheduler.get(secure_runtime.session.token, schedule.schedule_id)
+    assert current is not None
+    assert current.status == "cancelled"
+
+
 def test_restart_requires_rebinding_schedule_to_fresh_session(
     secure_runtime: SecureRuntimeFixture,
 ) -> None:

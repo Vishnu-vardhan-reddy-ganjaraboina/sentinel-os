@@ -136,9 +136,14 @@ class SQLitePluginStateStore:
             ) from exc
 
     def _connect(self) -> sqlite3.Connection:
+        try:
+            validate_database_parent(self._database, require_existing=True)
+        except ValueError as exc:
+            raise RuntimeError(str(exc)) from exc
         identity_before = self._path_identity()
         connection = sqlite3.connect(self._database, timeout=45.0)
         try:
+            validate_database_parent(self._database, require_existing=True)
             identity_after = self._path_identity()
             if identity_before != identity_after:
                 raise RuntimeError(

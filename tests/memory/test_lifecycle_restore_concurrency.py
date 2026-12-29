@@ -168,6 +168,36 @@ def test_restore_rejects_non_directory_destination_parent(tmp_path):
     assert parent_file.read_text(encoding="utf-8") == "not a directory"
 
 
+def test_restore_detects_backup_replacement_before_copy(tmp_path, monkeypatch):
+    import sentinel.memory.lifecycle as lifecycle
+
+    backup = tmp_path / "backup.db"
+    replacement = tmp_path / "replacement.db"
+    moved = tmp_path / "original.db"
+    destination = tmp_path / "restored.db"
+    _make_backup(backup, "original")
+    _make_backup(replacement, "replacement")
+    real_connect = lifecycle.sqlite3.connect
+    replaced = False
+
+    def replace_after_open(database, *args, **kwargs):
+        nonlocal replaced
+        connection = real_connect(database, *args, **kwargs)
+        if not replaced and str(database).startswith(backup.as_uri()):
+            connection.close()
+            backup.rename(moved)
+            replacement.rename(backup)
+            replaced = True
+            return real_connect(database, *args, **kwargs)
+        return connection
+
+    monkeypatch.setattr(lifecycle.sqlite3, "connect", replace_after_open)
+    with pytest.raises(RuntimeError, match="Restore backup changed while opening SQLite"):
+        MemoryLifecycle.restore(backup, destination)
+
+    assert replaced
+    assert not destination.exists()
+
 def test_restore_rejects_destination_parent_replacement_before_publish(
     tmp_path, monkeypatch
 ):

@@ -31,6 +31,7 @@ class SQLitePluginStateStore:
         {
             "registered",
             "loaded",
+            "unloaded",
             "enabled",
             "disabled",
             "transitioning_load",
@@ -358,13 +359,34 @@ class SQLitePluginStateStore:
             connection.close()
 
     def unregister(self, plugin_id: str, version: str) -> None:
-        with closing(self._connect()) as connection, connection:
-            cursor = connection.execute(
-                "DELETE FROM plugin_registry WHERE plugin_id=? AND version=?",
-                (plugin_id, version),
-            )
-            if cursor.rowcount != 1:
-                raise KeyError("Durable plugin registration was not found.")
+        """Remove only an inactive durable registration, atomically."""
+        with closing(self._connect()) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                row = connection.execute(
+                    "SELECT state FROM plugin_registry "
+                    "WHERE plugin_id=? AND version=?",
+                    (plugin_id, version),
+                ).fetchone()
+                if row is None:
+                    raise KeyError("Durable plugin registration was not found.")
+                if row[0] not in {"registered", "unloaded"}:
+                    raise RuntimeError(
+                        "Plugin must be unloaded before it can be unregistered."
+                    )
+                cursor = connection.execute(
+                    "DELETE FROM plugin_registry "
+                    "WHERE plugin_id=? AND version=? AND state IN ('registered', 'unloaded')",
+                    (plugin_id, version),
+                )
+                if cursor.rowcount != 1:
+                    raise RuntimeError(
+                        "Plugin lifecycle changed during unregister."
+                    )
+                connection.commit()
+            except BaseException:
+                connection.rollback()
+                raise
 
     def records(self) -> tuple[StoredPlugin, ...]:
         with closing(self._connect()) as connection:

@@ -65,9 +65,13 @@ class SQLiteControlAuditStore(ControlAuditStore):
         attributes = getattr(info, "st_file_attributes", 0)
         reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
         if stat.S_ISLNK(info.st_mode) or attributes & reparse_flag:
-            raise RuntimeError("SQLite audit database must not be a symlink or reparse point")
+            raise RuntimeError(
+                "SQLite audit database must not be a symlink or reparse point"
+            )
         if not stat.S_ISREG(info.st_mode):
-            raise RuntimeError("SQLite audit database path must be a regular file")
+            raise RuntimeError(
+                "SQLite audit database path must be a regular file"
+            )
         return (info.st_dev, info.st_ino)
 
     def connect(self) -> None:
@@ -92,12 +96,19 @@ class SQLiteControlAuditStore(ControlAuditStore):
             try:
                 opened = os.fstat(descriptor)
                 if not stat.S_ISREG(opened.st_mode):
-                    raise RuntimeError("SQLite audit database path must be a regular file")
+                    raise RuntimeError(
+                        "SQLite audit database path must be a regular file"
+                    )
                 descriptor_identity = (opened.st_dev, opened.st_ino)
                 path_identity = self._database_identity()
                 if descriptor_identity != path_identity:
-                    raise RuntimeError("SQLite audit database path changed during validation")
-                if initial_identity is not None and initial_identity != descriptor_identity:
+                    raise RuntimeError(
+                        "SQLite audit database path changed during validation"
+                    )
+                if (
+                    initial_identity is not None
+                    and initial_identity != descriptor_identity
+                ):
                     raise RuntimeError("SQLite audit database path changed during validation")
             finally:
                 os.close(descriptor)
@@ -108,7 +119,9 @@ class SQLiteControlAuditStore(ControlAuditStore):
             )
             try:
                 if self._database_identity() != descriptor_identity:
-                    raise RuntimeError("SQLite audit database path changed during connection")
+                    raise RuntimeError(
+                        "SQLite audit database path changed during connection"
+                    )
                 validate_database_parent(self._database, require_existing=True)
                 connection.execute(
                     """

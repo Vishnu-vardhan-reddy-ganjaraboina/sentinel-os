@@ -4,12 +4,12 @@ from __future__ import annotations
 
 import os
 import sqlite3
+import stat
 import tempfile
 import time
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-import stat
 from threading import Lock
 
 from sentinel.memory.persistent_store import PersistentMemoryStore
@@ -42,11 +42,15 @@ def _validated_restore_path(value: str | Path, *, allow_missing: bool) -> Path:
         except FileNotFoundError:
             if allow_missing:
                 continue
-            raise ValueError("restore source path contains a missing component")
+            raise ValueError(
+                "restore source path contains a missing component"
+            ) from None
         if stat.S_ISLNK(info.st_mode) or (
             getattr(info, "st_file_attributes", 0) & reparse_flag
         ):
-            raise ValueError("restore paths must not contain symlinks or reparse points")
+            raise ValueError(
+                "restore paths must not contain symlinks or reparse points"
+            )
     return path
 
 

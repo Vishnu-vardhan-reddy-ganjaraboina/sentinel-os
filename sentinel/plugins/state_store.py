@@ -377,7 +377,8 @@ class SQLitePluginStateStore:
                     )
                 cursor = connection.execute(
                     "DELETE FROM plugin_registry "
-                    "WHERE plugin_id=? AND version=? AND state IN ('registered', 'unloaded')",
+                    "WHERE plugin_id=? AND version=? "
+                    "AND state IN ('registered', 'unloaded')",
                     (plugin_id, version),
                 )
                 if cursor.rowcount != 1:

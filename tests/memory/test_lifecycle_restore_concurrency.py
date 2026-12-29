@@ -93,6 +93,36 @@ def test_backup_rejects_symlink_source(tmp_path):
 
 
 @pytest.mark.skipif(not hasattr(os, "symlink"), reason="symlinks unavailable")
+def test_backup_detects_source_replacement_during_open(tmp_path, monkeypatch):
+    import sentinel.memory.lifecycle as lifecycle
+
+    source = tmp_path / "source.db"
+    replacement = tmp_path / "replacement.db"
+    moved = tmp_path / "original.db"
+    destination = tmp_path / "backup.db"
+    _make_backup(source, "original")
+    _make_backup(replacement, "replacement")
+    real_connect = lifecycle.sqlite3.connect
+    replaced = False
+
+    def replace_after_open(database, *args, **kwargs):
+        nonlocal replaced
+        connection = real_connect(database, *args, **kwargs)
+        if not replaced and str(database).startswith(source.as_uri()):
+            source.rename(moved)
+            replacement.rename(source)
+            replaced = True
+        return connection
+
+    monkeypatch.setattr(lifecycle.sqlite3, "connect", replace_after_open)
+    with pytest.raises(RuntimeError, match="Backup source changed while opening SQLite"):
+        MemoryLifecycle.backup(source, destination)
+
+    assert replaced
+    assert not destination.exists()
+    assert source.exists()
+    assert moved.exists()
+
 def test_backup_rejects_symlink_destination_parent(tmp_path):
     source = tmp_path / "source.db"
     real_parent = tmp_path / "real-parent"

@@ -269,3 +269,24 @@ def test_maintenance_path_rejects_symlink_parent(tmp_path):
         MemoryMaintenanceService._path(
             linked_parent / "export.json", "destination"
         )
+
+
+
+def test_maintenance_temporary_path_keeps_exclusive_file(tmp_path):
+    destination = tmp_path / "export.json"
+
+    staged = MemoryMaintenanceService._temporary_path(destination)
+
+    try:
+        assert staged.parent == destination.parent
+        assert staged.is_file()
+        staged.write_bytes(b"staged content")
+
+        MemoryMaintenanceService._publish_without_overwrite(
+            staged, destination
+        )
+
+        assert destination.read_bytes() == b"staged content"
+        assert not staged.exists()
+    finally:
+        staged.unlink(missing_ok=True)

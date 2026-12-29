@@ -115,7 +115,9 @@ def test_backup_detects_source_replacement_during_open(tmp_path, monkeypatch):
         return connection
 
     monkeypatch.setattr(lifecycle.sqlite3, "connect", replace_after_open)
-    with pytest.raises(RuntimeError, match="Backup source changed while opening SQLite"):
+    with pytest.raises(
+        RuntimeError, match="Backup source changed while opening SQLite"
+    ):
         MemoryLifecycle.backup(source, destination)
 
     assert replaced

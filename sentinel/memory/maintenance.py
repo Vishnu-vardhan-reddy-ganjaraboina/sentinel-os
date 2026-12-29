@@ -1027,10 +1027,25 @@ class MemoryMaintenanceService:
             try:
                 document = self._owner_export_document(owner_id, records)
                 staged = self._temporary_path(target)
+                parent_before = target.parent.lstat()
+                if not stat.S_ISDIR(parent_before.st_mode):
+                    raise ValueError(
+                        "Owner export destination parent must be a directory."
+                    )
+                parent_identity = (parent_before.st_dev, parent_before.st_ino)
                 with staged.open("wb") as handle:
                     handle.write(document)
                     handle.flush()
                     os.fsync(handle.fileno())
+                target = self._path(target, "destination")
+                parent_after = target.parent.lstat()
+                if (
+                    not stat.S_ISDIR(parent_after.st_mode)
+                    or (parent_after.st_dev, parent_after.st_ino) != parent_identity
+                ):
+                    raise RuntimeError(
+                        "Owner export destination parent changed before publication."
+                    )
                 self._publish_without_overwrite(staged, target)
             except Exception:
                 if staged is not None:

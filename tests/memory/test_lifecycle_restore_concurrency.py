@@ -135,3 +135,38 @@ def test_restore_retries_transient_windows_replace_failures(tmp_path, monkeypatc
         check.close()
 
     assert list(tmp_path.glob(".retry-destination.db.*.restore-tmp")) == []
+
+
+@pytest.mark.skipif(not hasattr(os, "symlink"), reason="symlinks unavailable")
+def test_restore_rejects_symlink_backup(tmp_path):
+    backup = tmp_path / "real-backup.db"
+    link = tmp_path / "linked-backup.db"
+    destination = tmp_path / "destination.db"
+    _make_backup(backup, "trusted-snapshot")
+    try:
+        link.symlink_to(backup)
+    except OSError:
+        pytest.skip("symlink creation is not permitted")
+
+    with pytest.raises(ValueError, match="symlinks or reparse"):
+        MemoryLifecycle.restore(link, destination)
+
+    assert not destination.exists()
+
+
+@pytest.mark.skipif(not hasattr(os, "symlink"), reason="symlinks unavailable")
+def test_restore_rejects_symlink_destination_parent(tmp_path):
+    backup = tmp_path / "backup.db"
+    real_parent = tmp_path / "real-parent"
+    linked_parent = tmp_path / "linked-parent"
+    real_parent.mkdir()
+    _make_backup(backup, "trusted-snapshot")
+    try:
+        linked_parent.symlink_to(real_parent, target_is_directory=True)
+    except OSError:
+        pytest.skip("symlink creation is not permitted")
+
+    with pytest.raises(ValueError, match="symlinks or reparse"):
+        MemoryLifecycle.restore(backup, linked_parent / "destination.db")
+
+    assert list(real_parent.iterdir()) == []

@@ -220,7 +220,10 @@ class MemoryLifecycle:
                 dst = sqlite3.connect(temporary)
                 try:
                     src.backup(dst)
-                    if _regular_file_identity(source, "Backup source") != source_identity:
+                    if (
+                        _regular_file_identity(source, "Backup source")
+                        != source_identity
+                    ):
                         raise RuntimeError("Backup source changed during backup")
                     if dst.execute("PRAGMA integrity_check").fetchone() != ("ok",):
                         raise RuntimeError("Backup integrity check failed")

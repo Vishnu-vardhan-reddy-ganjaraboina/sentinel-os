@@ -243,7 +243,7 @@ class MemoryMaintenanceService:
             visited.add(marker)
             database = getattr(backend, "_database", None)
             if isinstance(database, (str, Path)):
-                path = Path(database).expanduser().resolve()
+                path = MemoryMaintenanceService._path(database, "database")
                 if not path.is_file():
                     raise FileNotFoundError(
                         "The underlying SQLite memory database does not exist"

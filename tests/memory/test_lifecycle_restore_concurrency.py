@@ -150,7 +150,9 @@ def test_backup_detects_staging_file_replacement_before_publication(
     monkeypatch.setattr(
         lifecycle, "_validated_restore_path", replace_before_publish
     )
-    with pytest.raises(RuntimeError, match="Backup staging file changed before publication"):
+    with pytest.raises(
+        RuntimeError, match="Backup staging file changed before publication"
+    ):
         MemoryLifecycle.backup(source, destination)
 
     assert replaced

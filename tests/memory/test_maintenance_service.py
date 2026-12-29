@@ -384,7 +384,10 @@ def test_owner_export_rejects_destination_parent_replacement(
     assert replaced
     assert list(parent.iterdir()) == []
     assert not (moved_parent / "owner.json").exists()
-    for staged in moved_parent.glob(".*.tmp"):
-        staged.unlink()
+    for staged in moved_parent.iterdir():
+        if staged.is_file() or staged.is_symlink():
+            staged.unlink()
+        else:
+            raise AssertionError(f"Unexpected staged export entry: {staged}")
     moved_parent.rmdir()
     backend.close()

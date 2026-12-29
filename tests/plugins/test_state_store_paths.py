@@ -129,3 +129,57 @@ def test_migrates_legacy_single_version_registry_atomically(tmp_path: Path) -> N
     finally:
         connection.close()
     assert primary_key == ["plugin_id", "version"]
+
+
+def test_unregister_rejects_active_plugin_state(tmp_path: Path) -> None:
+    store = SQLitePluginStateStore(tmp_path / "plugins.sqlite3")
+    connection = store._connect()
+    try:
+        connection.execute(
+            "INSERT INTO plugin_registry "
+            "(plugin_id, version, owner_id, manifest_json, state, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (
+                "active-plugin",
+                "1.0.0",
+                "owner-1",
+                "{}",
+                "enabled",
+                "2026-01-01T00:00:00+00:00",
+            ),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+    with pytest.raises(RuntimeError, match="must be unloaded"):
+        store.unregister("active-plugin", "1.0.0")
+    assert any(
+        record.plugin_id == "active-plugin" and record.state == "enabled"
+        for record in store.records()
+    )
+
+
+def test_unregister_rejects_transitioning_plugin_state(tmp_path: Path) -> None:
+    store = SQLitePluginStateStore(tmp_path / "plugins.sqlite3")
+    connection = store._connect()
+    try:
+        connection.execute(
+            "INSERT INTO plugin_registry "
+            "(plugin_id, version, owner_id, manifest_json, state, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (
+                "transitioning-plugin",
+                "1.0.0",
+                "owner-1",
+                "{}",
+                "transitioning_unload",
+                "2026-01-01T00:00:00+00:00",
+            ),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+    with pytest.raises(RuntimeError, match="must be unloaded"):
+        store.unregister("transitioning-plugin", "1.0.0")

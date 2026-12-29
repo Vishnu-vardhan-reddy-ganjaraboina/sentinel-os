@@ -13,6 +13,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from sentinel.plugins.manifest import PluginManifest
+from sentinel.storage.path_security import validate_database_parent
 
 
 @dataclass(frozen=True, slots=True)
@@ -48,8 +49,16 @@ class SQLitePluginStateStore:
         if not isinstance(database, (str, Path)):
             raise TypeError("database must be a path.")
         requested = Path(database).expanduser()
-        self._database = requested.parent.resolve() / requested.name
+        self._database = Path(os.path.abspath(os.fspath(requested)))
+        try:
+            validate_database_parent(self._database, require_existing=False)
+        except ValueError as exc:
+            raise RuntimeError(str(exc)) from exc
         self._database.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            validate_database_parent(self._database, require_existing=True)
+        except ValueError as exc:
+            raise RuntimeError(str(exc)) from exc
         self._prepare_database_file()
         self._ensure_schema()
 

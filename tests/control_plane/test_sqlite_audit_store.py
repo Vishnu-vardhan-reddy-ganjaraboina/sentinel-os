@@ -29,6 +29,27 @@ def make_event(
     )
 
 
+def test_rejects_symlinked_database_parent(tmp_path: Path) -> None:
+    real_parent = tmp_path / "real-parent"
+    real_parent.mkdir()
+    linked_parent = tmp_path / "linked-parent"
+    try:
+        linked_parent.symlink_to(real_parent, target_is_directory=True)
+    except (NotImplementedError, OSError):
+        pytest.skip(
+            "Creating directory symlinks requires platform support or privileges"
+        )
+
+    database = linked_parent / "audit.db"
+    with pytest.raises(
+        RuntimeError,
+        match="database parent path contains a symlink or reparse point",
+    ):
+        SQLiteControlAuditStore(database)
+
+    assert not (real_parent / "audit.db").exists()
+
+
 def test_append_and_read_event(tmp_path: Path) -> None:
     store = SQLiteControlAuditStore(
         tmp_path / "audit.db"

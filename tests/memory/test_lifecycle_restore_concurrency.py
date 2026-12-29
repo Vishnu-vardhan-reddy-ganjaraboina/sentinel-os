@@ -44,8 +44,15 @@ def test_concurrent_restores_use_independent_temporary_files(tmp_path):
     with ThreadPoolExecutor(max_workers=2) as executor:
         first = executor.submit(restore_after_barrier, backup_a)
         second = executor.submit(restore_after_barrier, backup_b)
-        assert first.result(timeout=30) == destination.resolve()
-        assert second.result(timeout=30) == destination.resolve()
+        outcomes = []
+        for future in (first, second):
+            try:
+                outcomes.append(future.result(timeout=30))
+            except FileExistsError:
+                outcomes.append("destination-already-published")
+
+    assert outcomes.count(destination.resolve()) == 1
+    assert outcomes.count("destination-already-published") == 1
 
     check = sqlite3.connect(destination)
     try:
@@ -126,19 +133,21 @@ def test_restore_retries_transient_windows_replace_failures(tmp_path, monkeypatc
     destination = tmp_path / "retry-destination.db"
     _make_backup(backup, "retry-snapshot")
 
-    real_replace = Path.replace
+    import sentinel.memory.lifecycle as lifecycle
+
+    real_rename = lifecycle.os.rename
     calls = 0
 
-    def fail_transiently_then_replace(self, target):
+    def fail_transiently_then_rename(source, target):
         nonlocal calls
         calls += 1
         if calls <= 3:
             error = PermissionError("simulated transient Windows access denial")
             error.winerror = 5
             raise error
-        return real_replace(self, target)
+        return real_rename(source, target)
 
-    monkeypatch.setattr(Path, "replace", fail_transiently_then_replace)
+    monkeypatch.setattr(lifecycle.os, "rename", fail_transiently_then_rename)
     monkeypatch.setattr("sentinel.memory.lifecycle.time.sleep", lambda _: None)
 
     result = MemoryLifecycle.restore(backup, destination)

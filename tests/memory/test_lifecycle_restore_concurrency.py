@@ -65,7 +65,29 @@ def test_concurrent_restores_use_independent_temporary_files(tmp_path):
     finally:
         check.close()
 
-    assert list(tmp_path.glob(".destination.db.*.restore-tmp")) == []
+    assert list(tmp_path.glob(".destination.db.*.restore-staging")) == []
+
+
+def test_restore_uses_private_staging_directory(tmp_path, monkeypatch):
+    backup = tmp_path / "backup.db"
+    destination = tmp_path / "destination.db"
+    _make_backup(backup, "private-stage")
+
+    real_mkdtemp = __import__("tempfile").mkdtemp
+    created = []
+
+    def record_staging_directory(*args, **kwargs):
+        path = Path(real_mkdtemp(*args, **kwargs))
+        created.append(path)
+        return str(path)
+
+    monkeypatch.setattr("sentinel.memory.lifecycle.tempfile.mkdtemp", record_staging_directory)
+
+    MemoryLifecycle.restore(backup, destination)
+
+    assert len(created) == 1
+    assert not created[0].exists()
+    assert destination.exists()
 
 
 def test_failed_restore_cleans_temporary_file_and_preserves_destination(
@@ -134,7 +156,7 @@ def test_restore_retries_transient_windows_replace_failures(tmp_path, monkeypatc
     finally:
         check.close()
 
-    assert list(tmp_path.glob(".retry-destination.db.*.restore-tmp")) == []
+    assert list(tmp_path.glob(".retry-destination.db.*.restore-staging")) == []
 
 
 @pytest.mark.skipif(not hasattr(os, "symlink"), reason="symlinks unavailable")

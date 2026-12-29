@@ -957,7 +957,28 @@ class SecureSchedulerRuntimeService(Service):
     def _connect(self) -> sqlite3.Connection:
         if self._database is None:
             raise RuntimeError("durable scheduler storage is not configured.")
-        return sqlite3.connect(self._database, timeout=10)
+        try:
+            self._database = self._validated_database_path(self._database)
+            before = self._database.lstat()
+            identity_before = (before.st_dev, before.st_ino)
+            connection = sqlite3.connect(self._database, timeout=10)
+        except (OSError, ValueError) as exc:
+            raise RuntimeError(
+                "Scheduler database path could not be opened safely."
+            ) from exc
+
+        try:
+            self._database = self._validated_database_path(self._database)
+            after = self._database.lstat()
+            identity_after = (after.st_dev, after.st_ino)
+            if identity_after != identity_before:
+                raise RuntimeError(
+                    "Scheduler database path changed while opening the file."
+                )
+        except (OSError, ValueError, RuntimeError):
+            connection.close()
+            raise
+        return connection
 
 
 def _schedule_from_row(row: tuple[object, ...]) -> ScheduleRecord:

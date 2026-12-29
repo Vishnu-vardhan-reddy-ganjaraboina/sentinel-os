@@ -15,6 +15,7 @@ import importlib.util
 import io
 import json
 import os
+import stat
 import sys
 from collections.abc import Callable, Sequence
 from importlib.machinery import ModuleSpec, PathFinder
@@ -52,6 +53,70 @@ class _BoundedSink(io.TextIOBase):
         return value
 
 
+def _read_pinned_source(path_value: str | Path, expected_sha256: str) -> bytes:
+    """Read one pinned source file without following a final-component link.
+
+    The digest is checked against bytes read from the opened descriptor. The
+    descriptor identity is compared with the path before and after the read so
+    a concurrent path replacement fails closed rather than changing the file
+    whose contents are executed.
+    """
+    path = Path(path_value)
+    try:
+        before = path.lstat()
+    except OSError as exc:
+        raise ImportError("Pinned plugin source is unavailable.") from exc
+    attributes = getattr(before, "st_file_attributes", 0)
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    if (
+        stat.S_ISLNK(before.st_mode)
+        or (attributes & reparse_flag)
+        or not stat.S_ISREG(before.st_mode)
+    ):
+        raise ImportError("Pinned plugin source is not a regular file.")
+
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
+    flags |= getattr(os, "O_NOFOLLOW", 0)
+    descriptor = -1
+    try:
+        descriptor = os.open(path, flags)
+        opened = os.fstat(descriptor)
+        opened_attributes = getattr(opened, "st_file_attributes", 0)
+        if (
+            not stat.S_ISREG(opened.st_mode)
+            or (opened_attributes & reparse_flag)
+            or (before.st_dev, before.st_ino) != (opened.st_dev, opened.st_ino)
+        ):
+            raise ImportError("Pinned plugin source changed while opening.")
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(descriptor, 1024 * 1024)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > 16 * 1024 * 1024:
+                raise ImportError("Pinned plugin source exceeds the size limit.")
+            chunks.append(chunk)
+        after = path.lstat()
+        if (
+            stat.S_ISLNK(after.st_mode)
+            or (getattr(after, "st_file_attributes", 0) & reparse_flag)
+            or (after.st_dev, after.st_ino) != (opened.st_dev, opened.st_ino)
+        ):
+            raise ImportError("Pinned plugin source changed while reading.")
+        source = b"".join(chunks)
+    except OSError as exc:
+        raise ImportError("Pinned plugin source could not be read safely.") from exc
+    finally:
+        if descriptor >= 0:
+            os.close(descriptor)
+
+    if hashlib.sha256(source).hexdigest() != expected_sha256:
+        raise ImportError("Plugin source does not match trusted content.")
+    return source
+
+
 class _PinnedSourceLoader(importlib.abc.Loader):
     def __init__(self, origin: str, expected_sha256: str) -> None:
         self._origin = origin
@@ -62,11 +127,7 @@ class _PinnedSourceLoader(importlib.abc.Loader):
 
     def exec_module(self, module: ModuleType) -> None:
         path = Path(self._origin)
-        if path.is_symlink() or not path.is_file():
-            raise ImportError("Pinned plugin dependency is not a regular file.")
-        source = path.read_bytes()
-        if hashlib.sha256(source).hexdigest() != self._expected:
-            raise ImportError("Plugin dependency does not match trusted content.")
+        source = _read_pinned_source(path, self._expected)
         exec(compile(source, str(path), "exec"), module.__dict__)
 
 
@@ -131,13 +192,11 @@ def _resolve_callable(
                 search_path = list(locations)
         if spec is None or spec.origin is None or not spec.origin.endswith(".py"):
             raise ValueError("Verified plugin entry point must be Python source.")
-        source_path = os.path.realpath(spec.origin)
-        if os.path.islink(spec.origin) or not os.path.isfile(source_path):
-            raise ValueError("Verified plugin source is not a regular file.")
-        with open(source_path, "rb") as source_file:
-            source = source_file.read()
-        if hashlib.sha256(source).hexdigest() != expected_sha256:
-            raise ValueError("Plugin source no longer matches trusted content.")
+        source_path = os.path.abspath(spec.origin)
+        try:
+            source = _read_pinned_source(source_path, expected_sha256)
+        except ImportError as exc:
+            raise ValueError("Verified plugin source failed integrity checks.") from exc
         # Construct parent package objects without executing their __init__.py.
         # Only the digest-verified entry source is executed at this boundary.
         for parent_spec in parent_specs:

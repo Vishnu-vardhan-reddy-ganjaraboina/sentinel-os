@@ -351,16 +351,35 @@ class MemoryMaintenanceService:
         destination = MemoryMaintenanceService._path(destination, "destination")
         destination.parent.mkdir(parents=True, exist_ok=True)
         destination = MemoryMaintenanceService._path(destination, "destination")
-        descriptor, name = tempfile.mkstemp(
-            prefix=f".{destination.name}.",
-            suffix=".maintenance-tmp",
-            dir=destination.parent,
+        staging_directory = Path(
+            tempfile.mkdtemp(
+                prefix=f".{destination.name}.",
+                suffix=".maintenance-staging",
+                dir=destination.parent,
+            )
         )
-        # Keep the securely-created file in place. Callers write into this
-        # private, exclusive temporary file rather than reopening a name that
-        # has been unlinked and could be substituted by another process.
-        os.close(descriptor)
-        return Path(name)
+        try:
+            descriptor, name = tempfile.mkstemp(
+                prefix="payload-",
+                suffix=".tmp",
+                dir=staging_directory,
+            )
+            # Keep the securely-created file in a private staging directory.
+            # On POSIX the directory is owner-only (0700), preventing other
+            # local users from replacing the staged pathname before publish.
+            os.close(descriptor)
+            return Path(name)
+        except Exception:
+            staging_directory.rmdir()
+            raise
+
+    @staticmethod
+    def _cleanup_temporary(staged: Path) -> None:
+        staged.unlink(missing_ok=True)
+        try:
+            staged.parent.rmdir()
+        except OSError:
+            pass
 
     @staticmethod
     def _publish_without_overwrite(staged: Path, destination: Path) -> None:
@@ -379,7 +398,7 @@ class MemoryMaintenanceService:
                 f"Maintenance destination already exists: {destination.name}"
             ) from exc
         finally:
-            staged.unlink(missing_ok=True)
+            MemoryMaintenanceService._cleanup_temporary(staged)
 
     def backup_database(
         self,
@@ -410,7 +429,7 @@ class MemoryMaintenanceService:
             self._validate_database(staged)
             self._publish_without_overwrite(staged, target)
         except Exception:
-            staged.unlink(missing_ok=True)
+            self._cleanup_temporary(staged)
             self._authorizer.policy.record_outcome(
                 session.identity,
                 action,
@@ -985,7 +1004,7 @@ class MemoryMaintenanceService:
                 self._publish_without_overwrite(staged, target)
             except Exception:
                 if staged is not None:
-                    staged.unlink(missing_ok=True)
+                    self._cleanup_temporary(staged)
                 self._authorizer.policy.record_outcome(
                     session.identity, action, succeeded=False,
                     detail="execution_failed", approval=approval,

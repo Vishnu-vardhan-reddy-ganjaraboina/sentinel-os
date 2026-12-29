@@ -356,8 +356,10 @@ class MemoryMaintenanceService:
             suffix=".maintenance-tmp",
             dir=destination.parent,
         )
+        # Keep the securely-created file in place. Callers write into this
+        # private, exclusive temporary file rather than reopening a name that
+        # has been unlinked and could be substituted by another process.
         os.close(descriptor)
-        os.unlink(name)
         return Path(name)
 
     @staticmethod
@@ -976,7 +978,7 @@ class MemoryMaintenanceService:
             try:
                 document = self._owner_export_document(owner_id, records)
                 staged = self._temporary_path(target)
-                with staged.open("xb") as handle:
+                with staged.open("wb") as handle:
                     handle.write(document)
                     handle.flush()
                     os.fsync(handle.fileno())

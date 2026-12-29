@@ -208,6 +208,13 @@ class SQLiteBackend(StorageBackend):
 
             connection: sqlite3.Connection | None = None
             try:
+                try:
+                    validate_database_parent(
+                        self._database,
+                        require_existing=True,
+                    )
+                except ValueError as exc:
+                    raise StorageConnectionError(str(exc)) from exc
                 identity_before = self._precreate_database_file()
                 connection = sqlite3.connect(
                     self._database,
@@ -215,6 +222,13 @@ class SQLiteBackend(StorageBackend):
                     check_same_thread=False,
                 )
 
+                try:
+                    validate_database_parent(
+                        self._database,
+                        require_existing=True,
+                    )
+                except ValueError as exc:
+                    raise StorageConnectionError(str(exc)) from exc
                 connection.execute(
                     f"PRAGMA busy_timeout = "
                     f"{int(_SQLITE_CONNECT_TIMEOUT_SECONDS * 1000)}"

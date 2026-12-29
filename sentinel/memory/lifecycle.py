@@ -45,12 +45,18 @@ def _validated_restore_path(value: str | Path, *, allow_missing: bool) -> Path:
             raise ValueError(
                 "restore source path contains a missing component"
             ) from None
+        except OSError as exc:
+            raise ValueError(
+                "restore path contains a component that cannot be inspected"
+            ) from exc
         if stat.S_ISLNK(info.st_mode) or (
             getattr(info, "st_file_attributes", 0) & reparse_flag
         ):
             raise ValueError(
                 "restore paths must not contain symlinks or reparse points"
             )
+        if current != path and not stat.S_ISDIR(info.st_mode):
+            raise ValueError("restore path parent components must be directories")
     return path
 
 

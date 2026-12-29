@@ -134,19 +134,22 @@ def test_backup_detects_staging_file_replacement_before_publication(
     source = tmp_path / "source.db"
     destination = tmp_path / "backup.db"
     _make_backup(source, "source-data")
-    real_publish = lifecycle._replace_restore_target
+    real_validated_path = lifecycle._validated_restore_path
     replaced = False
-
-    def replace_staging(staged, target):
+    def replace_before_publish(path, *, allow_missing):
         nonlocal replaced
-        replacement = tmp_path / "replacement.db"
-        _make_backup(replacement, "attacker-data")
-        staged.unlink()
-        replacement.rename(staged)
-        replaced = True
-        return real_publish(staged, target)
+        validated = real_validated_path(path, allow_missing=allow_missing)
+        if validated.suffix == ".backup-tmp" and not replaced:
+            replacement = tmp_path / "replacement.db"
+            _make_backup(replacement, "attacker-data")
+            validated.unlink()
+            replacement.rename(validated)
+            replaced = True
+        return validated
 
-    monkeypatch.setattr(lifecycle, "_replace_restore_target", replace_staging)
+    monkeypatch.setattr(
+        lifecycle, "_validated_restore_path", replace_before_publish
+    )
     with pytest.raises(RuntimeError, match="Backup staging file changed before publication"):
         MemoryLifecycle.backup(source, destination)
 

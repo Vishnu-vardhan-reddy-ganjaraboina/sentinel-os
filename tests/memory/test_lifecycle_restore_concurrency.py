@@ -123,6 +123,18 @@ def test_compact_sqlite_rejects_symlink_database(tmp_path):
         MemoryLifecycle.compact_sqlite(linked)
 
 
+def test_restore_rejects_non_directory_destination_parent(tmp_path):
+    backup = tmp_path / "backup.db"
+    parent_file = tmp_path / "not-a-directory"
+    _make_backup(backup, "trusted-snapshot")
+    parent_file.write_text("not a directory", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="parent components must be directories"):
+        MemoryLifecycle.restore(backup, parent_file / "destination.db")
+
+    assert parent_file.read_text(encoding="utf-8") == "not a directory"
+
+
 def test_restore_uses_private_staging_directory(tmp_path, monkeypatch):
     backup = tmp_path / "backup.db"
     destination = tmp_path / "destination.db"

@@ -26,9 +26,17 @@ class VoskRecognizer(SpeechRecognizer):
         max_audio_bytes: int = 10 * 1024 * 1024,
         max_duration_seconds: int = 60,
     ) -> None:
-        if isinstance(max_audio_bytes, bool) or not isinstance(max_audio_bytes, int) or max_audio_bytes <= 0:
+        if (
+            isinstance(max_audio_bytes, bool)
+            or not isinstance(max_audio_bytes, int)
+            or max_audio_bytes <= 0
+        ):
             raise ValueError("max_audio_bytes must be a positive integer")
-        if isinstance(max_duration_seconds, bool) or not isinstance(max_duration_seconds, int) or max_duration_seconds <= 0:
+        if (
+            isinstance(max_duration_seconds, bool)
+            or not isinstance(max_duration_seconds, int)
+            or max_duration_seconds <= 0
+        ):
             raise ValueError("max_duration_seconds must be a positive integer")
         self.max_audio_bytes = max_audio_bytes
         self.max_duration_seconds = max_duration_seconds

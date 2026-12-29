@@ -342,9 +342,13 @@ class MemoryLifecycle:
                 _regular_file_identity(temporary, "Restore staging file")
                 != temporary_identity
             ):
-                raise RuntimeError("Restore staging file changed before SQLite opened it")
+                raise RuntimeError(
+                    "Restore staging file changed before SQLite opened it"
+                )
             if _regular_file_identity(source, "Restore backup") != source_identity:
-                raise RuntimeError("Restore backup changed before copying")
+                raise RuntimeError(
+                    "Restore backup changed before copying"
+                )
             src = sqlite3.connect(f"{source.as_uri()}?mode=ro", uri=True)
             try:
                 if (
@@ -356,14 +360,18 @@ class MemoryLifecycle:
                     _regular_file_identity(temporary, "Restore staging file")
                     != temporary_identity
                 ):
-                    raise RuntimeError("Restore staging file changed before SQLite open")
+                    raise RuntimeError(
+                        "Restore staging file changed before SQLite open"
+                    )
                 dst = sqlite3.connect(temporary)
                 try:
                     if (
                         _regular_file_identity(temporary, "Restore staging file")
                         != temporary_identity
                     ):
-                        raise RuntimeError("Restore staging file changed after SQLite open")
+                        raise RuntimeError(
+                            "Restore staging file changed after SQLite open"
+                        )
                     src.backup(dst)
                     if (
                         _regular_file_identity(source, "Restore backup")
@@ -421,7 +429,9 @@ class MemoryLifecycle:
                     _regular_file_identity(temporary, "Restore staging file")
                     != temporary_identity
                 ):
-                    raise RuntimeError("Restore staging file changed before publication")
+                    raise RuntimeError(
+                        "Restore staging file changed before publication"
+                    )
                 _replace_restore_target(temporary, target)
             return target
         finally:

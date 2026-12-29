@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import os
 import sqlite3
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 from pathlib import Path
 
 import pytest
@@ -204,3 +206,46 @@ def test_unregister_rejects_transitioning_plugin_state(tmp_path: Path) -> None:
 
     with pytest.raises(RuntimeError, match="must be unloaded"):
         store.unregister("transitioning-plugin", "1.0.0")
+
+
+def test_concurrent_plugin_transitions_allow_only_one_winner(
+    tmp_path: Path,
+) -> None:
+    store = SQLitePluginStateStore(tmp_path / "plugins.sqlite3")
+    connection = store._connect()
+    try:
+        connection.execute(
+            "INSERT INTO plugin_registry "
+            "(plugin_id, version, owner_id, manifest_json, state, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (
+                "concurrent-plugin",
+                "1.0.0",
+                "owner-1",
+                "{}",
+                "registered",
+                "2026-01-01T00:00:00+00:00",
+            ),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+    barrier = Barrier(2)
+
+    def claim_transition() -> bool:
+        barrier.wait()
+        try:
+            store.begin_transition("concurrent-plugin", "1.0.0", "load")
+        except RuntimeError:
+            return False
+        return True
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        outcomes = list(executor.map(lambda _: claim_transition(), range(2)))
+
+    assert outcomes.count(True) == 1
+    assert outcomes.count(False) == 1
+    records = store.records()
+    assert len(records) == 1
+    assert records[0].state == "transitioning_load"

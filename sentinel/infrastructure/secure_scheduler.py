@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import os
 import sqlite3
+import stat
 from collections.abc import Mapping
 from contextlib import closing
 from dataclasses import dataclass, replace
@@ -76,7 +78,9 @@ class SecureSchedulerRuntimeService(Service):
         self._security = security_service
         self._policy = action_policy
         self._database = (
-            None if database is None else Path(database).expanduser().resolve()
+            None
+            if database is None
+            else self._validated_database_path(database)
         )
         if poll_interval <= 0:
             raise ValueError("poll_interval must be positive.")
@@ -893,10 +897,50 @@ class SecureSchedulerRuntimeService(Service):
                 (status, schedule_id),
             )
 
+    @staticmethod
+    def _validated_database_path(database: str | Path) -> Path:
+        """Return a lexical absolute path without following filesystem links."""
+        if not isinstance(database, (str, Path)):
+            raise TypeError("database must be a path")
+        path = Path(database).expanduser()
+        if not path.is_absolute():
+            path = Path.cwd() / path
+        path = Path(os.path.abspath(path))
+        if not path.name or path == path.parent:
+            raise ValueError("database must identify a file")
+
+        current = Path(path.parts[0])
+        reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+        for part in path.parts[1:]:
+            current = current / part
+            try:
+                info = current.lstat()
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                raise ValueError(
+                    "database path contains a component that cannot be inspected"
+                ) from exc
+            if stat.S_ISLNK(info.st_mode) or (
+                getattr(info, "st_file_attributes", 0) & reparse_flag
+            ):
+                raise ValueError(
+                    "database path must not contain symlinks or reparse points"
+                )
+            if current == path and not stat.S_ISREG(info.st_mode):
+                raise ValueError("database path must identify a regular file")
+            if current != path and not stat.S_ISDIR(info.st_mode):
+                raise ValueError("database path parent components must be directories")
+        return path
+
     def _ensure_store(self) -> None:
         if self._database is None:
             return
+        # Validate before and after creating parents: mkdir must never traverse
+        # an already-present symlink or reparse point in the configured path.
+        self._database = self._validated_database_path(self._database)
         self._database.parent.mkdir(parents=True, exist_ok=True)
+        self._database = self._validated_database_path(self._database)
         with closing(self._connect()) as connection, connection:
             connection.executescript(
                 "CREATE TABLE IF NOT EXISTS secure_schedules ("

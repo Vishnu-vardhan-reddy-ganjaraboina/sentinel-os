@@ -212,7 +212,15 @@ class MemoryLifecycle:
                     "SELECT name FROM sqlite_master WHERE type='table'"
                 )
             }
-            if not valid or "storage" not in tables:
+            columns = {
+                row[1]
+                for row in check.execute("PRAGMA table_info(storage)")
+            }
+            if (
+                not valid
+                or "storage" not in tables
+                or not {"key", "value"}.issubset(columns)
+            ):
                 raise RuntimeError(
                     "Backup is not a valid Sentinel SQLite storage database"
                 )
@@ -268,7 +276,15 @@ class MemoryLifecycle:
                         "SELECT name FROM sqlite_master WHERE type='table'"
                     )
                 }
-                if not valid or "storage" not in tables:
+                columns = {
+                    row[1]
+                    for row in verify.execute("PRAGMA table_info(storage)")
+                }
+                if (
+                    not valid
+                    or "storage" not in tables
+                    or not {"key", "value"}.issubset(columns)
+                ):
                     raise RuntimeError(
                         "Restored copy is not a valid Sentinel SQLite storage database"
                     )

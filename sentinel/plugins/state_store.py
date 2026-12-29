@@ -141,18 +141,59 @@ class SQLitePluginStateStore:
             raise
 
     def _ensure_schema(self) -> None:
-        with closing(self._connect()) as connection, connection:
+        """Create the durable schema and migrate legacy single-version stores."""
+        with closing(self._connect()) as connection:
             connection.execute("PRAGMA busy_timeout=45000")
-            connection.executescript(
-                "CREATE TABLE IF NOT EXISTS plugin_registry ("
-                "plugin_id TEXT PRIMARY KEY, version TEXT NOT NULL, "
-                "owner_id TEXT NOT NULL, manifest_json TEXT NOT NULL, "
-                "state TEXT NOT NULL, updated_at TEXT NOT NULL);"
-                "CREATE TABLE IF NOT EXISTS plugin_revocations ("
-                "plugin_id TEXT NOT NULL, version TEXT NOT NULL, "
-                "reason TEXT NOT NULL, revoked_at TEXT NOT NULL, "
-                "PRIMARY KEY(plugin_id, version));"
-            )
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                connection.execute(
+                    "CREATE TABLE IF NOT EXISTS plugin_registry ("
+                    "plugin_id TEXT NOT NULL, version TEXT NOT NULL, "
+                    "owner_id TEXT NOT NULL, manifest_json TEXT NOT NULL, "
+                    "state TEXT NOT NULL, updated_at TEXT NOT NULL, "
+                    "PRIMARY KEY(plugin_id, version))"
+                )
+                connection.execute(
+                    "CREATE TABLE IF NOT EXISTS plugin_revocations ("
+                    "plugin_id TEXT NOT NULL, version TEXT NOT NULL, "
+                    "reason TEXT NOT NULL, revoked_at TEXT NOT NULL, "
+                    "PRIMARY KEY(plugin_id, version))"
+                )
+                columns = connection.execute(
+                    "PRAGMA table_info(plugin_registry)"
+                ).fetchall()
+                primary_key = [
+                    str(row[1])
+                    for row in sorted(columns, key=lambda row: int(row[5]))
+                    if int(row[5]) > 0
+                ]
+                if primary_key == ["plugin_id"]:
+                    connection.execute(
+                        "ALTER TABLE plugin_registry "
+                        "RENAME TO plugin_registry_legacy"
+                    )
+                    connection.execute(
+                        "CREATE TABLE plugin_registry ("
+                        "plugin_id TEXT NOT NULL, version TEXT NOT NULL, "
+                        "owner_id TEXT NOT NULL, manifest_json TEXT NOT NULL, "
+                        "state TEXT NOT NULL, updated_at TEXT NOT NULL, "
+                        "PRIMARY KEY(plugin_id, version))"
+                    )
+                    connection.execute(
+                        "INSERT INTO plugin_registry "
+                        "(plugin_id, version, owner_id, manifest_json, state, updated_at) "
+                        "SELECT plugin_id, version, owner_id, manifest_json, state, updated_at "
+                        "FROM plugin_registry_legacy"
+                    )
+                    connection.execute("DROP TABLE plugin_registry_legacy")
+                elif primary_key != ["plugin_id", "version"]:
+                    raise RuntimeError(
+                        "Plugin registry schema has an unsupported primary key."
+                    )
+                connection.commit()
+            except BaseException:
+                connection.rollback()
+                raise
 
     @staticmethod
     def serialize_manifest(manifest: PluginManifest) -> str:

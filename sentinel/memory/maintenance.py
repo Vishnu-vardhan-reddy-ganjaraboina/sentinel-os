@@ -473,7 +473,7 @@ class MemoryMaintenanceService:
             target_fingerprint=self._fingerprint(source, target),
             approval=approval,
         )
-        staged = self._temporary_path(target)
+        staged = self._temporary_path(target, reserve_empty=False)
         try:
             MemoryLifecycle.restore(source, staged)
             self._validate_database(staged)

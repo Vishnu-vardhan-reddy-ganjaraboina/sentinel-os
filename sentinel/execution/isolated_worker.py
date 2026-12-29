@@ -1132,8 +1132,11 @@ class IsolatedWorker:
                     pass
             try:
                 getattr(os, "killpg")(process.pid, getattr(signal, "SIGKILL"))  # noqa: B009
-            except ProcessLookupError:
-                pass
+            except (ProcessLookupError, PermissionError):
+                # macOS may deny a second signal after the worker leader has
+                # exited and the process group is no longer signalable.
+                if process.poll() is None:
+                    raise
         elif process.poll() is None:
             process.terminate()
 

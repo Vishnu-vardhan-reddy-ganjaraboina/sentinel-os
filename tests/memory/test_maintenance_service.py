@@ -278,7 +278,8 @@ def test_maintenance_temporary_path_keeps_exclusive_file(tmp_path):
     staged = MemoryMaintenanceService._temporary_path(destination)
 
     try:
-        assert staged.parent == destination.parent
+        assert staged.parent.parent == destination.parent
+        assert staged.parent.is_dir()
         assert staged.is_file()
         staged.write_bytes(b"staged content")
 

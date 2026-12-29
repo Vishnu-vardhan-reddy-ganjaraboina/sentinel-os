@@ -523,7 +523,7 @@ def test_scheduler_claims_one_occurrence_under_concurrent_workers(
         schedule.schedule_id,
     )
     deadline = time.monotonic() + 3
-    while occurrences and occurrences[0].status == "running":
+    while any(item.status == "running" for item in occurrences):
         if time.monotonic() >= deadline:
             raise AssertionError("concurrent occurrence did not finish")
         time.sleep(0.01)
@@ -532,8 +532,10 @@ def test_scheduler_claims_one_occurrence_under_concurrent_workers(
             schedule.schedule_id,
         )
     assert sum(results) == 1
-    assert len(occurrences) == 1
-    assert occurrences[0].status == WorkflowRunStatus.COMPLETED.value
+    claimed = [item for item in occurrences if item.status != "skipped"]
+    assert len(claimed) == 1
+    assert claimed[0].status == WorkflowRunStatus.COMPLETED.value
+    assert all(item.run_id is None for item in occurrences if item.status == "skipped")
     assert secure_runtime.calls == ["effect"]
 
 

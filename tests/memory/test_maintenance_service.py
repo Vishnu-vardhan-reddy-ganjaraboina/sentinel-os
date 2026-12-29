@@ -353,7 +353,9 @@ def test_owner_import_detects_parent_replacement_while_reading(
     assert os.path.isdir(parent)
 
 
-@pytest.mark.skipif(os.name == "nt", reason="Windows prevents renaming an open staging directory")
+@pytest.mark.skipif(
+    os.name == "nt", reason="Windows prevents renaming an open staging directory"
+)
 def test_owner_export_rejects_destination_parent_replacement(
     tmp_path, monkeypatch
 ):

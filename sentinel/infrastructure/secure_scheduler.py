@@ -791,34 +791,75 @@ class SecureSchedulerRuntimeService(Service):
                 )
 
     def _advance(self, record: ScheduleRecord) -> None:
-        next_run = record.next_run_at + timedelta(seconds=record.interval_seconds)
-        now = _utcnow()
-        # Record each missed interval instead of silently jumping over it.
-        while next_run <= now and (
-            record.expires_at is None or next_run < record.expires_at
-        ):
-            missed_id = hashlib.sha256(
-                f"{record.schedule_id}\0{next_run.isoformat()}".encode()
-            ).hexdigest()
-            skipped_record = replace(record, next_run_at=next_run)
-            if self._claim_occurrence(missed_id, skipped_record, "skipped"):
-                self._record_schedule_status(
-                    skipped_record, missed_id, "schedule_occurrence_skipped"
+        skipped: list[tuple[ScheduleRecord, str]] = []
+        with closing(self._connect()) as connection:
+            try:
+                # Linearize schedule cancellation against missed-occurrence
+                # creation. A stale in-memory active record must never create
+                # skipped work after cancellation has committed.
+                connection.execute("BEGIN IMMEDIATE")
+                row = connection.execute(
+                    "SELECT schedule_id, workflow_id, workflow_version, "
+                    "workflow_fingerprint, owner_id, interval_seconds, "
+                    "next_run_at, expires_at, status "
+                    "FROM secure_schedules WHERE schedule_id=?",
+                    (record.schedule_id,),
+                ).fetchone()
+                if row is None:
+                    connection.rollback()
+                    return
+                current = _schedule_from_row(row)
+                if current.status != "active":
+                    connection.rollback()
+                    return
+
+                now = _utcnow()
+                next_run = current.next_run_at + timedelta(
+                    seconds=current.interval_seconds
                 )
-            next_run += timedelta(seconds=record.interval_seconds)
-        with closing(self._connect()) as connection, connection:
-            if record.expires_at is not None and now >= record.expires_at:
-                connection.execute(
-                    "UPDATE secure_schedules SET next_run_at=?, status='expired' "
-                    "WHERE schedule_id=? AND status='active'",
-                    (next_run.isoformat(), record.schedule_id),
-                )
-            else:
-                connection.execute(
-                    "UPDATE secure_schedules SET next_run_at=? "
-                    "WHERE schedule_id=? AND status='active'",
-                    (next_run.isoformat(), record.schedule_id),
-                )
+                # Record each missed interval instead of silently jumping over it.
+                while next_run <= now and (
+                    current.expires_at is None or next_run < current.expires_at
+                ):
+                    missed_id = hashlib.sha256(
+                        f"{current.schedule_id}\0{next_run.isoformat()}".encode()
+                    ).hexdigest()
+                    skipped_record = replace(current, next_run_at=next_run)
+                    cursor = connection.execute(
+                        "INSERT OR IGNORE INTO scheduled_occurrences "
+                        "(occurrence_id, schedule_id, due_at, status, run_id) "
+                        "VALUES (?, ?, ?, 'skipped', NULL)",
+                        (
+                            missed_id,
+                            current.schedule_id,
+                            next_run.isoformat(),
+                        ),
+                    )
+                    if cursor.rowcount == 1:
+                        skipped.append((skipped_record, missed_id))
+                    next_run += timedelta(seconds=current.interval_seconds)
+
+                if current.expires_at is not None and now >= current.expires_at:
+                    connection.execute(
+                        "UPDATE secure_schedules SET next_run_at=?, status='expired' "
+                        "WHERE schedule_id=? AND status='active'",
+                        (next_run.isoformat(), current.schedule_id),
+                    )
+                else:
+                    connection.execute(
+                        "UPDATE secure_schedules SET next_run_at=? "
+                        "WHERE schedule_id=? AND status='active'",
+                        (next_run.isoformat(), current.schedule_id),
+                    )
+                connection.commit()
+            except BaseException:
+                connection.rollback()
+                raise
+
+        for skipped_record, missed_id in skipped:
+            self._record_schedule_status(
+                skipped_record, missed_id, "schedule_occurrence_skipped"
+            )
 
     def _set_status_internal(self, schedule_id: str, status: str) -> None:
         with closing(self._connect()) as connection, connection:

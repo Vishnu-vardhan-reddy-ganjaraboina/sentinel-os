@@ -51,24 +51,29 @@ def test_rejects_source_replaced_during_descriptor_read(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from types import SimpleNamespace
+
     source = tmp_path / "plugin.py"
-    replacement = tmp_path / "replacement.py"
     original_bytes = b"x" * 128
     source.write_bytes(original_bytes)
-    replacement.write_bytes(b"replacement")
+    real_lstat = Path.lstat
+    calls = 0
 
-    real_read = os.read
-    replaced = False
-
-    def replace_after_open(fd: int, count: int) -> bytes:
-        nonlocal replaced
-        result = real_read(fd, count)
-        if not replaced:
-            replaced = True
-            os.replace(replacement, source)
+    def report_replaced(path: Path):
+        nonlocal calls
+        result = real_lstat(path)
+        if path == source:
+            calls += 1
+            if calls == 2:
+                return SimpleNamespace(
+                    st_mode=result.st_mode,
+                    st_dev=result.st_dev,
+                    st_ino=result.st_ino + 1,
+                    st_file_attributes=getattr(result, "st_file_attributes", 0),
+                )
         return result
 
-    monkeypatch.setattr(os, "read", replace_after_open)
+    monkeypatch.setattr(Path, "lstat", report_replaced)
 
     with pytest.raises(ImportError, match="changed while reading"):
         _read_pinned_source(source, hashlib.sha256(original_bytes).hexdigest())

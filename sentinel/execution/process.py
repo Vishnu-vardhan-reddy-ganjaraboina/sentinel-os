@@ -65,6 +65,7 @@ class ProcessManager:
         )
         self._process: subprocess.Popen[str] | None = None
         self._lock = RLock()
+        self._termination_lock = threading.Lock()
         self._shutdown = False
         self._stdout = bytearray()
         self._stderr = bytearray()
@@ -261,16 +262,22 @@ class ProcessManager:
         if process is None:
             return
 
-        try:
-            self._terminate_process_tree(process)
-        finally:
+        # Serialize process-tree teardown. Concurrent callers may otherwise
+        # signal a process group after the first caller has already removed it.
+        with self._termination_lock:
             with self._lock:
-                if self._process is process:
-                    self._close_streams(process)
-                    self._process = None
-            for reader in self._readers:
-                reader.join(timeout=2.0)
-            self._record_outcome(succeeded=False, detail="terminated")
+                if self._process is not process:
+                    return
+            try:
+                self._terminate_process_tree(process)
+            finally:
+                with self._lock:
+                    if self._process is process:
+                        self._close_streams(process)
+                        self._process = None
+                for reader in self._readers:
+                    reader.join(timeout=2.0)
+                self._record_outcome(succeeded=False, detail="terminated")
 
     def read_output(
         self,

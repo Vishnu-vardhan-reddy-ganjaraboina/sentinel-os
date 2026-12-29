@@ -135,6 +135,42 @@ def test_restore_rejects_non_directory_destination_parent(tmp_path):
     assert parent_file.read_text(encoding="utf-8") == "not a directory"
 
 
+def test_restore_rejects_destination_parent_replacement_before_publish(
+    tmp_path, monkeypatch
+):
+    import sentinel.memory.lifecycle as lifecycle
+
+    backup = tmp_path / "backup.db"
+    parent = tmp_path / "destination-parent"
+    moved_parent = tmp_path / "moved-parent"
+    parent.mkdir()
+    _make_backup(backup, "parent-swap")
+    real_lock = lifecycle._restore_publication_lock
+
+    def replace_parent_before_publish(target: Path):
+        parent.rename(moved_parent)
+        parent.mkdir()
+        return real_lock(target)
+
+    monkeypatch.setattr(
+        lifecycle, "_restore_publication_lock", replace_parent_before_publish
+    )
+    destination = parent / "restored.db"
+
+    with pytest.raises(
+        RuntimeError, match="Restore destination parent changed before publication"
+    ):
+        MemoryLifecycle.restore(backup, destination)
+
+    assert not destination.exists()
+    assert list(parent.iterdir()) == []
+    assert list(moved_parent.glob("*.restore-tmp")) == []
+    for staging in moved_parent.glob(".*.restore-staging"):
+        for child in staging.iterdir():
+            child.unlink()
+        staging.rmdir()
+    moved_parent.rmdir()
+
 def test_restore_uses_private_staging_directory(tmp_path, monkeypatch):
     backup = tmp_path / "backup.db"
     destination = tmp_path / "destination.db"

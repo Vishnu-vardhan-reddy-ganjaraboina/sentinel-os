@@ -45,7 +45,7 @@
 |---|---|---|
 | Model or plugin attempts host execution | Deterministic ActionPolicy, no model-origin host execution | Implemented in core policy; read-only preview API added; continue adversarial tests |
 | Child process reads Sentinel secrets | Environment allowlist, no implicit full environment inheritance | Implemented for CommandExecutor and ProcessManager; validate integrations |
-| Child process escapes timeout | Process-group/job containment and descendant cleanup | POSIX process groups added; Windows descendant containment remains incomplete |
+| Child process escapes timeout | Process-group/job containment and descendant cleanup | POSIX process groups and Windows Job Object descendant containment are implemented; continue native integration testing, and note that Job Objects do not provide filesystem or network isolation |
 | Worker reads host files | Minimal filesystem namespace, no host-root bind, no network by default | Bubblewrap profile narrowed; test on supported Linux distributions before claiming sandbox isolation |
 | Cross-owner memory access | Resolve owner from validated live session; owner-scoped persistent keys | Store/service support exists; production persistence now requires encrypted SQLite + keyring |
 | Database path confusion | Explicit production environment, rooted paths, atomic file creation and identity checks | Partially implemented; hostile Windows reparse-point/TOCTOU testing remains required |

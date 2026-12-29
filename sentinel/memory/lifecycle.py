@@ -60,6 +60,23 @@ def _validated_restore_path(value: str | Path, *, allow_missing: bool) -> Path:
     return path
 
 
+
+def _regular_file_identity(path: Path, label: str) -> tuple[int, int]:
+    """Return a regular file identity without following the final component."""
+    try:
+        info = path.lstat()
+    except OSError as exc:
+        raise RuntimeError(f"{label} changed or became inaccessible") from exc
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+    if stat.S_ISLNK(info.st_mode) or (
+        getattr(info, "st_file_attributes", 0) & reparse_flag
+    ):
+        raise RuntimeError(f"{label} must not be a symlink or reparse point")
+    if not stat.S_ISREG(info.st_mode):
+        raise RuntimeError(f"{label} must be a regular file")
+    return (info.st_dev, info.st_ino)
+
+
 def _replace_restore_target(temporary: Path, target: Path) -> None:
     """Atomically publish a restore without replacing an existing target."""
     max_attempts = 8
@@ -175,9 +192,7 @@ class MemoryLifecycle:
         target = _validated_restore_path(destination, allow_missing=True)
         if source == target:
             raise ValueError("backup destination must differ from source")
-        source_info = source.lstat()
-        if not stat.S_ISREG(source_info.st_mode):
-            raise ValueError("backup source must be a regular file")
+        source_identity = _regular_file_identity(source, "Backup source")
 
         target.parent.mkdir(parents=True, exist_ok=True)
         # Revalidate after directory creation and immediately before SQLite
@@ -185,15 +200,18 @@ class MemoryLifecycle:
         # observed during validation; it is not a dirfd-based race guarantee.
         source = _validated_restore_path(source, allow_missing=False)
         target = _validated_restore_path(target, allow_missing=True)
-        source_info = source.lstat()
-        if not stat.S_ISREG(source_info.st_mode):
-            raise ValueError("backup source must be a regular file")
+        if _regular_file_identity(source, "Backup source") != source_identity:
+            raise RuntimeError("Backup source changed before SQLite opened it")
 
         src = sqlite3.connect(f"{source.as_uri()}?mode=ro", uri=True)
         try:
+            if _regular_file_identity(source, "Backup source") != source_identity:
+                raise RuntimeError("Backup source changed while opening SQLite")
             dst = sqlite3.connect(target)
             try:
                 src.backup(dst)
+                if _regular_file_identity(source, "Backup source") != source_identity:
+                    raise RuntimeError("Backup source changed during backup")
                 if dst.execute("PRAGMA integrity_check").fetchone() != ("ok",):
                     raise RuntimeError("Backup integrity check failed")
             finally:

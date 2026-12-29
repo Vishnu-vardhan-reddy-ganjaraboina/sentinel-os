@@ -192,7 +192,9 @@ def test_restore_detects_backup_replacement_before_copy(tmp_path, monkeypatch):
         return connection
 
     monkeypatch.setattr(lifecycle.sqlite3, "connect", replace_after_open)
-    with pytest.raises(RuntimeError, match="Restore backup changed while opening SQLite"):
+    with pytest.raises(
+        RuntimeError, match="Restore backup changed while opening SQLite"
+    ):
         MemoryLifecycle.restore(backup, destination)
 
     assert replaced

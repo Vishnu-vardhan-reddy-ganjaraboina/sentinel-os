@@ -165,18 +165,34 @@ class MemoryLifecycle:
 
     @staticmethod
     def backup(database: str | Path, destination: str | Path) -> Path:
-        source, target = Path(database).resolve(), Path(destination).resolve()
+        source = _validated_restore_path(database, allow_missing=False)
+        target = _validated_restore_path(destination, allow_missing=True)
         if source == target:
             raise ValueError("backup destination must differ from source")
+        source_info = source.lstat()
+        if not stat.S_ISREG(source_info.st_mode):
+            raise ValueError("backup source must be a regular file")
+
         target.parent.mkdir(parents=True, exist_ok=True)
+        # Revalidate after directory creation and immediately before SQLite
+        # opens either pathname. This rejects symlink/reparse substitutions
+        # observed during validation; it is not a dirfd-based race guarantee.
+        source = _validated_restore_path(source, allow_missing=False)
+        target = _validated_restore_path(target, allow_missing=True)
+        source_info = source.lstat()
+        if not stat.S_ISREG(source_info.st_mode):
+            raise ValueError("backup source must be a regular file")
+
         src = sqlite3.connect(f"{source.as_uri()}?mode=ro", uri=True)
-        dst = sqlite3.connect(target)
         try:
-            src.backup(dst)
-            if dst.execute("PRAGMA integrity_check").fetchone() != ("ok",):
-                raise RuntimeError("Backup integrity check failed")
+            dst = sqlite3.connect(target)
+            try:
+                src.backup(dst)
+                if dst.execute("PRAGMA integrity_check").fetchone() != ("ok",):
+                    raise RuntimeError("Backup integrity check failed")
+            finally:
+                dst.close()
         finally:
-            dst.close()
             src.close()
         return target
 

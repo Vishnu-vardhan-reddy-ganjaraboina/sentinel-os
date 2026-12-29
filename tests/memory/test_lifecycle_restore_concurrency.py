@@ -93,6 +93,7 @@ def test_backup_rejects_symlink_source(tmp_path):
 
 
 @pytest.mark.skipif(not hasattr(os, "symlink"), reason="symlinks unavailable")
+@pytest.mark.skipif(os.name == "nt", reason="Windows locks an open SQLite source")
 def test_backup_detects_source_replacement_during_open(tmp_path, monkeypatch):
     import sentinel.memory.lifecycle as lifecycle
 

@@ -440,6 +440,25 @@ def test_precreate_rejects_path_descriptor_identity_mismatch(
         backend._precreate_database_file()
 
 
+def test_rejects_symlinked_database_parent(tmp_path: Path) -> None:
+    real_parent = tmp_path / "real-parent"
+    real_parent.mkdir()
+    linked_parent = tmp_path / "linked-parent"
+    try:
+        linked_parent.symlink_to(real_parent, target_is_directory=True)
+    except (NotImplementedError, OSError):
+        pytest.skip("Creating directory symlinks requires platform support or privileges")
+
+    database = linked_parent / "sentinel.sqlite3"
+    with pytest.raises(
+        StorageConnectionError,
+        match="database parent path contains a symlink or reparse point",
+    ):
+        SQLiteBackend(database)
+
+    assert not (real_parent / "sentinel.sqlite3").exists()
+
+
 def test_database_path_preserves_final_component_before_validation(
     tmp_path: Path,
 ) -> None:

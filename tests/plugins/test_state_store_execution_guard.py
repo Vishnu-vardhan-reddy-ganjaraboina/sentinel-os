@@ -96,3 +96,27 @@ def test_execution_guard_rejects_revocation_table_entry(tmp_path) -> None:
     with pytest.raises(PermissionError, match="trust has been revoked"):
         with store.execution_guard("guard-test", "1.0.0"):
             pytest.fail("Revocation table entry must always deny admission.")
+
+def test_revocation_blocks_admissions_after_existing_guard_exits(tmp_path) -> None:
+    store = _store_with_state(tmp_path, "enabled")
+
+    with store.execution_guard("guard-test", "1.0.0", require_enabled=True):
+        # The current admission is already committed and may finish.
+        store.revoke("guard-test", "1.0.0", "security review")
+
+    with pytest.raises(PermissionError, match="trust has been revoked"):
+        with store.execution_guard("guard-test", "1.0.0"):
+            pytest.fail("Revocation must block every later admission.")
+
+    assert store.is_revoked("guard-test", "1.0.0")
+    assert store.records()[0].state == "revoked"
+
+
+def test_failed_revocation_rolls_back_revocation_record(tmp_path) -> None:
+    store = SQLitePluginStateStore(tmp_path / "plugins.sqlite3")
+
+    with pytest.raises(KeyError, match="not found"):
+        store.revoke("missing-plugin", "1.0.0", "unknown registration")
+
+    assert not store.is_revoked("missing-plugin", "1.0.0")
+    assert store.revoked_records() == ()

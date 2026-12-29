@@ -126,6 +126,34 @@ def test_backup_detects_source_replacement_during_open(tmp_path, monkeypatch):
     assert source.exists()
     assert moved.exists()
 
+def test_backup_detects_staging_file_replacement_before_publication(
+    tmp_path, monkeypatch
+):
+    import sentinel.memory.lifecycle as lifecycle
+
+    source = tmp_path / "source.db"
+    destination = tmp_path / "backup.db"
+    _make_backup(source, "source-data")
+    real_publish = lifecycle._replace_restore_target
+    replaced = False
+
+    def replace_staging(staged, target):
+        nonlocal replaced
+        replacement = tmp_path / "replacement.db"
+        _make_backup(replacement, "attacker-data")
+        staged.unlink()
+        replacement.rename(staged)
+        replaced = True
+        return real_publish(staged, target)
+
+    monkeypatch.setattr(lifecycle, "_replace_restore_target", replace_staging)
+    with pytest.raises(RuntimeError, match="Backup staging file changed before publication"):
+        MemoryLifecycle.backup(source, destination)
+
+    assert replaced
+    assert not destination.exists()
+
+
 def test_backup_does_not_overwrite_existing_destination(tmp_path):
     source = tmp_path / "source.db"
     destination = tmp_path / "existing-backup.db"

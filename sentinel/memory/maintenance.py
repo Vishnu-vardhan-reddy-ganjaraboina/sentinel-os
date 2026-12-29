@@ -364,10 +364,11 @@ class MemoryMaintenanceService:
                 suffix=".tmp",
                 dir=staging_directory,
             )
-            # Keep the securely-created file in a private staging directory.
-            # On POSIX the directory is owner-only (0700), preventing other
-            # local users from replacing the staged pathname before publish.
+            # Reserve a unique name inside the private staging directory,
+            # then remove the placeholder so SQLite's no-overwrite publisher
+            # can atomically create the staged database at that path.
             os.close(descriptor)
+            Path(name).unlink()
             return Path(name)
         except Exception:
             staging_directory.rmdir()

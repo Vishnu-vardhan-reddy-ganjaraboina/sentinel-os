@@ -207,14 +207,27 @@ class MemoryLifecycle:
         # Recheck after creating missing directories, before staging publication.
         target = _validated_restore_path(target, allow_missing=True)
 
-        # Each restore owns a unique temporary file on the destination filesystem.
-        descriptor, temporary_name = tempfile.mkstemp(
-            prefix=f".{target.name}.",
-            suffix=".restore-tmp",
-            dir=target.parent,
+        # Keep the SQLite staging pathname inside an owner-only directory.
+        # SQLite opens the database by pathname, so retaining only the mkstemp
+        # descriptor would not protect its later pathname-based open.
+        staging_directory = Path(
+            tempfile.mkdtemp(
+                prefix=f".{target.name}.",
+                suffix=".restore-staging",
+                dir=target.parent,
+            )
         )
-        os.close(descriptor)
-        temporary = Path(temporary_name)
+        try:
+            descriptor, temporary_name = tempfile.mkstemp(
+                prefix="database-",
+                suffix=".restore-tmp",
+                dir=staging_directory,
+            )
+            os.close(descriptor)
+            temporary = Path(temporary_name)
+        except Exception:
+            staging_directory.rmdir()
+            raise
 
         try:
             src = sqlite3.connect(f"{source.as_uri()}?mode=ro", uri=True)
@@ -253,6 +266,10 @@ class MemoryLifecycle:
             return target
         finally:
             temporary.unlink(missing_ok=True)
+            try:
+                staging_directory.rmdir()
+            except OSError:
+                pass
 
     @staticmethod
     def compact_sqlite(database: str | Path) -> None:

@@ -387,4 +387,4 @@ def test_owner_export_rejects_destination_parent_replacement(
     for staged in moved_parent.glob(".*.tmp"):
         staged.unlink()
     moved_parent.rmdir()
-    backend.close()    backend.close()
+    backend.close()

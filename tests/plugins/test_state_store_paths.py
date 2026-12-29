@@ -29,7 +29,9 @@ def test_rejects_symlinked_database_parent(tmp_path: Path) -> None:
     try:
         linked_parent.symlink_to(real_parent, target_is_directory=True)
     except (NotImplementedError, OSError):
-        pytest.skip("Creating directory symlinks requires platform support or privileges")
+        pytest.skip(
+            "Creating directory symlinks requires platform support or privileges"
+        )
 
     database = linked_parent / "plugins.sqlite3"
     with pytest.raises(

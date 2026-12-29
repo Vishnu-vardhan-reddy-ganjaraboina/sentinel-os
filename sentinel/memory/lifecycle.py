@@ -310,8 +310,17 @@ class MemoryLifecycle:
         This cannot guarantee physical erasure on SSDs, snapshots, backups, or
         copy-on-write filesystems. Use encryption-key destruction for crypto-erasure.
         """
-        connection = sqlite3.connect(Path(database))
+        path = _validated_restore_path(database, allow_missing=False)
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError("SQLite compaction target must be a regular file")
+        identity = (info.st_dev, info.st_ino)
+        connection = sqlite3.connect(path)
         try:
+            current = _validated_restore_path(path, allow_missing=False)
+            current_info = current.lstat()
+            if (current_info.st_dev, current_info.st_ino) != identity:
+                raise RuntimeError("SQLite compaction target changed while connecting")
             connection.execute("PRAGMA secure_delete = ON")
             connection.commit()
             connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")

@@ -240,3 +240,32 @@ def test_compaction_failure_records_failed_outcome(tmp_path):
 
     assert audit.events[-1].phase == "failed"
     assert audit.events[-1].allowed is True
+
+
+
+def test_maintenance_path_rejects_symlink_file(tmp_path):
+    target = tmp_path / "real-export.json"
+    target.write_text("{}", encoding="utf-8")
+    link = tmp_path / "linked-export.json"
+    try:
+        link.symlink_to(target)
+    except (OSError, NotImplementedError):
+        pytest.skip("Symlink creation is unavailable")
+
+    with pytest.raises(ValueError, match="symlinks or reparse points"):
+        MemoryMaintenanceService._path(link, "source")
+
+
+def test_maintenance_path_rejects_symlink_parent(tmp_path):
+    real_parent = tmp_path / "real-parent"
+    real_parent.mkdir()
+    linked_parent = tmp_path / "linked-parent"
+    try:
+        linked_parent.symlink_to(real_parent, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pytest.skip("Directory symlink creation is unavailable")
+
+    with pytest.raises(ValueError, match="symlinks or reparse points"):
+        MemoryMaintenanceService._path(
+            linked_parent / "export.json", "destination"
+        )

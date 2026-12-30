@@ -1169,6 +1169,7 @@ def test_owner_import_rejects_non_integer_version_even_when_checksum_is_valid(
         document = json.loads(export_path.read_text(encoding="utf-8"))
         body = {key: value for key, value in document.items() if key != "sha256"}
         body["version"] = 1.0
+        document["version"] = 1.0
         document["sha256"] = hashlib.sha256(
             json.dumps(
                 body,

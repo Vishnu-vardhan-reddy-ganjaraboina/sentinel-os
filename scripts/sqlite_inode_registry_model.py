@@ -6,9 +6,9 @@ retain descriptors, perform OS locking, or implement a SQLite VFS.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
 import os
 import stat
+from dataclasses import dataclass, field
 from threading import RLock
 
 from scripts.sqlite_lock_model import LockLevel, ProcessLockModel

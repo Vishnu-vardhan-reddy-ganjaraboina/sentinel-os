@@ -1303,7 +1303,11 @@ def test_cancelled_schedule_can_rebind_only_to_finish_pending_cancellation(
     monkeypatch.setattr(service, "cancel", fail_first_cancel)
     assert scheduler.cancel(secure_runtime.session.token, schedule.schedule_id)
     assert calls == ["unresolved-run-after-cancel"]
-    assert scheduler.get(secure_runtime.session.token, schedule.schedule_id).status == "cancelled"
+    cancelled_schedule = scheduler.get(
+        secure_runtime.session.token, schedule.schedule_id
+    )
+    assert cancelled_schedule is not None
+    assert cancelled_schedule.status == "cancelled"
     assert scheduler.list_occurrences(
         secure_runtime.session.token, schedule.schedule_id
     )[0].status == "cancel_requested"
@@ -1335,9 +1339,11 @@ def test_cancelled_schedule_can_rebind_only_to_finish_pending_cancellation(
         assert scheduler.list_occurrences(
             secure_runtime.session.token, schedule.schedule_id
         )[0].status == "cancelled"
-        assert scheduler.get(
+        cancelled_schedule = scheduler.get(
             secure_runtime.session.token, schedule.schedule_id
-        ).status == "cancelled"
+        )
+        assert cancelled_schedule is not None
+        assert cancelled_schedule.status == "cancelled"
     finally:
         scheduler.shutdown()
 

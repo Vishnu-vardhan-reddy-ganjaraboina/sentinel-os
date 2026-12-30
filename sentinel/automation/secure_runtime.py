@@ -1316,7 +1316,7 @@ class SecureWorkflowRuntimeService(Service):
             with closing(self._connect()) as connection:
                 try:
                     connection.execute("BEGIN IMMEDIATE")
-                    recorder.record_in_transaction(connection, event)
+                    sqlite_recorder.record_in_transaction(connection, event)
                     connection.execute(
                         "INSERT INTO workflow_history "
                         "(run_id, owner_id, operation, resource, "

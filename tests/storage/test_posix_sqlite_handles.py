@@ -10,6 +10,8 @@ import pytest
 from scripts.probe_posix_sqlite_handles import (
     exercise_retained_descriptor,
     open_regular_at,
+    read_exact_at,
+    write_all_at,
 )
 
 
@@ -84,3 +86,56 @@ def test_retained_directory_descriptor_survives_parent_path_replacement(
         if descriptor >= 0:
             os.close(descriptor)
         os.close(directory_fd)
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX positional descriptor I/O")
+def test_write_all_at_retries_interruptions_and_partial_writes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    descriptor = os.open(tmp_path / "write-probe", os.O_CREAT | os.O_RDWR, 0o600)
+    original_pwrite = os.pwrite
+    calls = 0
+
+    def partial_pwrite(fd: int, data: bytes, offset: int) -> int:
+        nonlocal calls
+        if calls == 0:
+            calls += 1
+            raise InterruptedError
+        calls += 1
+        return original_pwrite(fd, data[:2], offset)
+
+    monkeypatch.setattr(os, "pwrite", partial_pwrite)
+    try:
+        write_all_at(descriptor, b"abcdef")
+        assert original_pwrite is not None
+        assert os.fstat(descriptor).st_size == 6
+        assert os.pread(descriptor, 6, 0) == b"abcdef"
+        assert calls >= 4
+    finally:
+        os.close(descriptor)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX positional descriptor I/O")
+def test_read_exact_at_retries_interruptions_and_partial_reads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "read-probe"
+    path.write_bytes(b"abcdef")
+    descriptor = os.open(path, os.O_RDONLY)
+    original_pread = os.pread
+    calls = 0
+
+    def partial_pread(fd: int, amount: int, offset: int) -> bytes:
+        nonlocal calls
+        if calls == 0:
+            calls += 1
+            raise InterruptedError
+        calls += 1
+        return original_pread(fd, min(amount, 2), offset)
+
+    monkeypatch.setattr(os, "pread", partial_pread)
+    try:
+        assert read_exact_at(descriptor, 6) == b"abcdef"
+        assert calls >= 4
+    finally:
+        os.close(descriptor)
+

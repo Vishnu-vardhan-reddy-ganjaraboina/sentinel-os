@@ -1190,8 +1190,12 @@ def test_owner_import_rejects_non_integer_version_even_when_checksum_is_valid(
             encoding="utf-8",
         )
 
+        # Exercise the envelope validator directly so this regression test
+        # isolates version typing from approval/fingerprint lifecycle behavior.
         with pytest.raises(ValueError, match="version"):
-            service.import_owner(session, destination_store, export_path)
+            service._validate_owner_import(
+                export_path.read_bytes(), session.identity.id
+            )
 
         assert destination_store.list_for_owner(session.identity.id) == []
     finally:

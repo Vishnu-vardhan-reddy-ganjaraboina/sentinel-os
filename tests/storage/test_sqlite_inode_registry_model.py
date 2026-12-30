@@ -230,3 +230,37 @@ def test_concurrent_connections_share_inode_lock_exclusion() -> None:
     assert sum(results) == 1
     snapshot = registry.snapshot(identity)
     assert sum(level >= LockLevel.RESERVED for level in snapshot.values()) == 1
+
+
+def test_same_inode_second_writer_cannot_reserve_or_enter_pending() -> None:
+    registry = InodeLockRegistry()
+    identity = FileIdentity(10, 700)
+    registry.attach(identity, "writer-a")
+    registry.attach(identity, "writer-b")
+
+    assert registry.acquire(identity, "writer-a", LockLevel.SHARED)
+    assert registry.acquire(identity, "writer-a", LockLevel.RESERVED)
+    assert registry.acquire(identity, "writer-b", LockLevel.SHARED)
+
+    assert registry.acquire(identity, "writer-b", LockLevel.RESERVED) is False
+    assert registry.acquire(identity, "writer-b", LockLevel.PENDING) is False
+    assert registry.snapshot(identity) == {
+        "writer-a": LockLevel.RESERVED,
+        "writer-b": LockLevel.SHARED,
+    }
+
+
+def test_detach_reserved_writer_does_not_release_other_reader() -> None:
+    registry = InodeLockRegistry()
+    identity = FileIdentity(10, 701)
+    registry.attach(identity, "writer")
+    registry.attach(identity, "reader")
+
+    assert registry.acquire(identity, "writer", LockLevel.SHARED)
+    assert registry.acquire(identity, "writer", LockLevel.RESERVED)
+    assert registry.acquire(identity, "reader", LockLevel.SHARED)
+
+    registry.detach(identity, "writer")
+
+    assert registry.snapshot(identity) == {"reader": LockLevel.SHARED}
+    assert registry.acquire(identity, "reader", LockLevel.RESERVED)

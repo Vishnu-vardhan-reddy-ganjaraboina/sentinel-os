@@ -1,0 +1,117 @@
+"""Tests for the process-local SQLite lock compatibility model."""
+
+from __future__ import annotations
+
+import threading
+
+import pytest
+
+from scripts.sqlite_lock_model import (
+    LockLevel,
+    LockTransitionError,
+    ProcessLockModel,
+)
+
+
+def test_shared_readers_are_compatible() -> None:
+    locks = ProcessLockModel()
+    assert locks.acquire("reader-a", LockLevel.SHARED)
+    assert locks.acquire("reader-b", LockLevel.SHARED)
+    assert locks.snapshot() == {
+        "reader-a": LockLevel.SHARED,
+        "reader-b": LockLevel.SHARED,
+    }
+
+
+def test_only_one_reserved_writer_can_coexist_with_readers() -> None:
+    locks = ProcessLockModel()
+    assert locks.acquire("reader", LockLevel.SHARED)
+    assert locks.acquire("writer-a", LockLevel.SHARED)
+    assert locks.acquire("writer-a", LockLevel.RESERVED)
+    assert locks.acquire("writer-b", LockLevel.SHARED)
+    assert locks.acquire("writer-b", LockLevel.RESERVED) is False
+    assert locks.check_reserved("reader") is True
+    assert locks.check_reserved("writer-a") is False
+
+
+def test_pending_blocks_new_readers_but_existing_reader_can_drain() -> None:
+    locks = ProcessLockModel()
+    assert locks.acquire("writer", LockLevel.SHARED)
+    assert locks.acquire("writer", LockLevel.RESERVED)
+    assert locks.acquire("reader", LockLevel.SHARED)
+    assert locks.acquire("writer", LockLevel.PENDING)
+    assert locks.acquire("new-reader", LockLevel.SHARED) is False
+    locks.unlock("reader", LockLevel.NONE)
+    assert locks.acquire("writer", LockLevel.EXCLUSIVE)
+
+
+def test_exclusive_waits_for_other_shared_connections() -> None:
+    locks = ProcessLockModel()
+    assert locks.acquire("writer", LockLevel.SHARED)
+    assert locks.acquire("writer", LockLevel.RESERVED)
+    assert locks.acquire("reader", LockLevel.SHARED)
+    assert locks.acquire("writer", LockLevel.PENDING)
+    assert locks.acquire("writer", LockLevel.EXCLUSIVE) is False
+    locks.unlock("reader", LockLevel.NONE)
+    assert locks.acquire("writer", LockLevel.EXCLUSIVE)
+
+
+def test_exclusive_blocks_shared_and_reserved_acquisition() -> None:
+    locks = ProcessLockModel()
+    assert locks.acquire("writer", LockLevel.SHARED)
+    assert locks.acquire("writer", LockLevel.RESERVED)
+    assert locks.acquire("writer", LockLevel.PENDING)
+    assert locks.acquire("writer", LockLevel.EXCLUSIVE)
+    assert locks.acquire("reader", LockLevel.SHARED) is False
+    assert locks.acquire("other", LockLevel.SHARED) is False
+
+
+def test_unlock_downgrades_and_close_releases_all_levels() -> None:
+    locks = ProcessLockModel()
+    assert locks.acquire("writer", LockLevel.SHARED)
+    assert locks.acquire("writer", LockLevel.RESERVED)
+    locks.unlock("writer", LockLevel.SHARED)
+    assert locks.level("writer") == LockLevel.SHARED
+    assert locks.acquire("other", LockLevel.SHARED)
+    locks.close("writer")
+    assert locks.level("writer") == LockLevel.NONE
+    assert locks.snapshot() == {"other": LockLevel.SHARED}
+
+
+def test_invalid_transition_is_rejected() -> None:
+    locks = ProcessLockModel()
+    with pytest.raises(LockTransitionError):
+        locks.acquire("writer", LockLevel.RESERVED)
+    assert locks.acquire("writer", LockLevel.SHARED)
+    with pytest.raises(LockTransitionError):
+        locks.acquire("writer", LockLevel.NONE)
+    with pytest.raises(LockTransitionError):
+        locks.unlock("writer", LockLevel.RESERVED)
+
+
+def test_concurrent_shared_acquisitions_are_serialized() -> None:
+    locks = ProcessLockModel()
+    barrier = threading.Barrier(9)
+    results: list[bool] = []
+    result_lock = threading.Lock()
+
+    def acquire_reader(index: int) -> None:
+        barrier.wait()
+        result = locks.acquire(f"reader-{index}", LockLevel.SHARED)
+        with result_lock:
+            results.append(result)
+
+    workers = [
+        threading.Thread(target=acquire_reader, args=(index,))
+        for index in range(8)
+    ]
+    for worker in workers:
+        worker.start()
+    barrier.wait()
+    for worker in workers:
+        worker.join(timeout=5)
+        assert not worker.is_alive()
+
+    assert len(results) == 8
+    assert all(results)
+    assert len(locks.snapshot()) == 8

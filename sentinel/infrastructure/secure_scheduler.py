@@ -874,6 +874,24 @@ class SecureSchedulerRuntimeService(Service):
                     str(run_id),
                     allow_cancel_requested=True,
                 )
+                self._release_cancelled_schedule_token_if_idle(str(schedule_id))
+
+    def _release_cancelled_schedule_token_if_idle(self, schedule_id: str) -> None:
+        """Drop the rebound bearer token once a cancelled schedule has no pending runs."""
+        with closing(self._connect()) as connection, connection:
+            row = connection.execute(
+                "SELECT status FROM secure_schedules WHERE schedule_id=?",
+                (schedule_id,),
+            ).fetchone()
+            if row is None or row[0] != "cancelled":
+                return
+            pending = connection.execute(
+                "SELECT 1 FROM scheduled_occurrences "
+                "WHERE schedule_id=? AND status='cancel_requested' LIMIT 1",
+                (schedule_id,),
+            ).fetchone()
+        if pending is None:
+            self._tokens.pop(schedule_id, None)
 
     def _advance(self, record: ScheduleRecord) -> None:
         """Advance only the exact active schedule snapshot that was processed.

@@ -53,6 +53,8 @@ def test_open_regular_at_rejects_non_leaf_names(tmp_path, name: str) -> None:
     finally:
         os.close(directory_fd)
 
+
+
 @pytest.mark.skipif(os.name != "posix", reason="POSIX descriptor-relative probe")
 def test_retained_directory_descriptor_survives_parent_path_replacement(
     tmp_path,
@@ -60,27 +62,23 @@ def test_retained_directory_descriptor_survives_parent_path_replacement(
     original_directory = tmp_path / "database-root"
     moved_directory = tmp_path / "database-root-moved"
     original_directory.mkdir()
+    (original_directory / "sentinel.db").write_bytes(b"original")
     directory_fd = os.open(
         original_directory, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
     )
     descriptor = -1
     try:
-        descriptor = open_regular_at(
-            directory_fd, "sentinel.db", create=True
-        )
-        os.write(descriptor, b"original")
         os.rename(original_directory, moved_directory)
         original_directory.mkdir()
-
-        os.lseek(descriptor, 0, os.SEEK_SET)
-        assert os.read(descriptor, 64) == b"original"
-
         replacement = original_directory / "sentinel.db"
         replacement.write_bytes(b"replacement")
+
+        descriptor = open_regular_at(directory_fd, "sentinel.db")
+        assert os.read(descriptor, 64) == b"original"
         os.lseek(descriptor, 0, os.SEEK_END)
         os.write(descriptor, b"-held")
 
-        assert (moved_directory / "sentinel.db").read_bytes() == b"original-held"
+        assert (moved_directory / "sentinel.db").read_bytes() == "original-held".encode()
         assert replacement.read_bytes() == b"replacement"
     finally:
         if descriptor >= 0:

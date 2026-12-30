@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+
 import pytest
 
 from scripts.sqlite_inode_registry_model import FileIdentity, InodeLockRegistry
@@ -107,8 +109,6 @@ def test_attach_rejects_empty_connection_identity_without_mutation() -> None:
 
 
 def test_file_identity_from_descriptor_groups_hard_links(tmp_path) -> None:
-    import os
-
     original = tmp_path / "database.sqlite"
     alias = tmp_path / "database-hardlink.sqlite"
     original.write_bytes(b"db")
@@ -129,8 +129,6 @@ def test_file_identity_from_descriptor_groups_hard_links(tmp_path) -> None:
 
 
 def test_file_identity_from_descriptor_rejects_non_regular_file() -> None:
-    import os
-
     read_fd, write_fd = os.pipe()
     try:
         with pytest.raises(ValueError, match="regular file"):
@@ -151,8 +149,6 @@ def test_file_identity_from_descriptor_rejects_non_integer_fd() -> None:
 
 
 def test_same_inode_aliases_share_registry_lock_state(tmp_path) -> None:
-    import os
-
     original = tmp_path / "database.sqlite"
     alias = tmp_path / "database-hardlink.sqlite"
     original.write_bytes(b"db")
@@ -184,8 +180,6 @@ def test_same_inode_aliases_share_registry_lock_state(tmp_path) -> None:
 
 
 def test_descriptor_close_does_not_change_captured_identity(tmp_path) -> None:
-    import os
-
     path = tmp_path / "database.sqlite"
     path.write_bytes(b"db")
     descriptor = os.open(path, os.O_RDONLY)
@@ -197,3 +191,42 @@ def test_descriptor_close_does_not_change_captured_identity(tmp_path) -> None:
         assert identity == FileIdentity.from_descriptor(reopened)
     finally:
         os.close(reopened)
+
+
+def test_concurrent_registry_attach_and_detach_preserves_consistency() -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    registry = InodeLockRegistry()
+    identity = FileIdentity(10, 500)
+
+    def attach_and_detach(index: int) -> None:
+        connection = f"connection-{index}"
+        registry.attach(identity, connection)
+        assert registry.acquire(identity, connection, LockLevel.SHARED)
+        registry.detach(identity, connection)
+
+    with ThreadPoolExecutor(max_workers=8) as executor:
+        list(executor.map(attach_and_detach, range(100)))
+
+    assert registry.snapshot(identity) == {}
+
+
+def test_concurrent_connections_share_inode_lock_exclusion() -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    registry = InodeLockRegistry()
+    identity = FileIdentity(10, 501)
+    names = [f"writer-{index}" for index in range(16)]
+    for name in names:
+        registry.attach(identity, name)
+
+    def acquire_reserved(name: str) -> bool:
+        assert registry.acquire(identity, name, LockLevel.SHARED)
+        return registry.acquire(identity, name, LockLevel.RESERVED)
+
+    with ThreadPoolExecutor(max_workers=8) as executor:
+        results = list(executor.map(acquire_reserved, names))
+
+    assert sum(results) == 1
+    snapshot = registry.snapshot(identity)
+    assert sum(level >= LockLevel.RESERVED for level in snapshot.values()) == 1

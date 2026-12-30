@@ -314,3 +314,25 @@ This review narrows the prototype sequence: first prove descriptor-retained
 rollback-journal I/O without pathname reopen; then design and test WAL shared
 memory and locking; finally address Windows. The existing passthrough probe
 remains instrumentation only.
+
+
+## POSIX byte-range lock primitive probe (2026-12-30)
+
+The research helper now exposes non-blocking POSIX byte-range lock and unlock
+operations against an already-open descriptor. A cross-process test verifies
+that an exclusive lock blocks a second process's shared lock, that shared locks
+are compatible, and that a shared lock blocks a competing exclusive lock.
+
+This is deliberately a primitive-level experiment. It does not implement
+SQLite's rollback-journal lock-byte layout, SHARED/RESERVED/PENDING/EXCLUSIVE
+state transitions, pending-byte coordination, process-wide lock bookkeeping,
+or SQLite's required lock downgrade and error behavior. It must not be used as
+an APSW xLock/xUnlock implementation. POSIX record-lock behavior also has
+process and descriptor lifetime semantics that must be accounted for before
+any production design is selected.
+
+The next review must map the exact SQLite locking contract from the SQLite
+VFS documentation and source for the pinned SQLite version, then compare
+platform-specific implementations (including Windows byte-range locks) before
+building a cross-process state-machine test. WAL remains explicitly out of
+scope until shared-memory mapping and locking are implemented and validated.

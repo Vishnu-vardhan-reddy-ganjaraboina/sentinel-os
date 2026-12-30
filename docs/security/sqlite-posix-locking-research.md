@@ -168,3 +168,19 @@ coordination, fork handling, or WAL shared-memory implementation. Its tests
 validate only the stated in-memory transition and compatibility rules. Any
 production coordinator must be designed against the exact SQLite source and
 platform VFS behavior, then validated independently at the OS boundary.
+
+## Inode registry model boundary
+
+The experimental `scripts/sqlite_inode_registry_model.py` adds a registry
+keyed by a caller-supplied `(device, inode)` pair. Its tests verify that
+connections assigned the same identity share one logical compatibility model,
+while different identities remain isolated, and that attach/detach bookkeeping
+does not silently discard another connection's logical state.
+
+This is not evidence that the registry has identified a real file safely.
+Production callers would have to derive identity from `fstat()` on a safely
+opened descriptor, and would still need to retain and coordinate descriptors
+according to the platform's locking rules. The model does not handle inode
+reuse after the last descriptor closes, hard-link security policy, fork,
+cross-process coordination, or actual lock syscalls. It must not be used as a
+replacement for SQLite's Unix inode bookkeeping or connected to VFS callbacks.

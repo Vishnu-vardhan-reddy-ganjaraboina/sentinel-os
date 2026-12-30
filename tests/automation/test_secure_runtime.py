@@ -1081,3 +1081,86 @@ def test_scheduler_rejected_dispatch_is_marked_uncertain(
     assert occurrences[0].status == "uncertain"
     assert occurrences[0].run_id is not None
     assert secure_runtime.calls == []
+
+
+def test_scheduler_approval_resume_rejected_dispatch_is_uncertain(
+    secure_runtime: SecureRuntimeFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    base_policy = secure_runtime.application.action_policy
+    assert base_policy is not None
+    rules = tuple(
+        ActionRule(
+            rule.action_type,
+            rule.operation,
+            risk=(
+                ActionRisk.HIGH
+                if rule.operation == "schedule:trigger@1"
+                else rule.risk
+            ),
+            resource=rule.resource,
+            resource_prefix=rule.resource_prefix,
+            argument_schema=rule.argument_schema,
+            permission=rule.permission,
+        )
+        for rule in base_policy.rules
+    )
+    policy = ActionPolicy(
+        secure_runtime.security.security_manager,
+        rules,
+        audit_recorder=secure_runtime.audit,
+        approval_verifier=secure_runtime.approvals,
+    )
+    scheduler = SecureSchedulerRuntimeService(
+        secure_runtime.application.workflows,
+        secure_runtime.security,
+        policy,
+        secure_runtime.database,
+    )
+    service = secure_runtime.application.workflows
+    spec = _spec()
+    service.register(secure_runtime.session.token, spec)
+    schedule = scheduler.create(
+        secure_runtime.session.token,
+        spec.workflow_id,
+        spec.version,
+        1,
+    )
+    with closing(sqlite3.connect(secure_runtime.database)) as connection, connection:
+        connection.execute(
+            "UPDATE secure_schedules SET next_run_at=? WHERE schedule_id=?",
+            (
+                (datetime.now(UTC) - timedelta(milliseconds=500)).isoformat(),
+                schedule.schedule_id,
+            ),
+        )
+
+    assert scheduler.run_due_once() == 1
+    waiting = scheduler.list_occurrences(
+        secure_runtime.session.token,
+        schedule.schedule_id,
+    )
+    assert len(waiting) == 1
+    assert waiting[0].status == "waiting_for_approval"
+    action = scheduler.occurrence_action(
+        secure_runtime.session.token,
+        waiting[0].occurrence_id,
+    )
+    approval = policy.request_approval(secure_runtime.owner, action)
+    request = secure_runtime.approvals.pending_requests(secure_runtime.approver)[0]
+    secure_runtime.approvals.decide(
+        request.approval_id,
+        secure_runtime.approver,
+        approved=True,
+    )
+
+    monkeypatch.setattr(service, "dispatch", lambda _token, _run_id: False)
+    resumed = scheduler.resume_occurrence(
+        secure_runtime.session.token,
+        waiting[0].occurrence_id,
+        approval,
+    )
+
+    assert resumed.status == "uncertain"
+    assert resumed.run_id is not None
+    assert secure_runtime.calls == []

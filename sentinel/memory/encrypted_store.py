@@ -121,9 +121,7 @@ class EncryptedStorageBackend(StorageBackend):
         return self._backend.keys()
 
     def rotate_key(self, new_key: bytes | str) -> None:
-        replacement = Fernet(
-            new_key.encode("ascii") if isinstance(new_key, str) else new_key
-        )
+        replacement = self.validate_key(new_key)
         with self._backend.atomic():
             converted: dict[str, str] = {}
             for name in self._backend.keys():

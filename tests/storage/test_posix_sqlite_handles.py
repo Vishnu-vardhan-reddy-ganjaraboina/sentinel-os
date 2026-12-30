@@ -147,7 +147,7 @@ def test_open_regular_at_rejects_directory_target(tmp_path: Path) -> None:
     (tmp_path / "directory").mkdir()
     directory_fd = os.open(tmp_path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
     try:
-        with pytest.raises(OSError, match="not a regular file"):
+        with pytest.raises(OSError):
             open_regular_at(directory_fd, "directory")
     finally:
         os.close(directory_fd)

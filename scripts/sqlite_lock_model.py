@@ -72,6 +72,8 @@ class ProcessLockModel:
                 LockLevel.EXCLUSIVE,
             }:
                 raise LockTransitionError("Invalid transition from RESERVED")
+            if target == LockLevel.EXCLUSIVE and current != LockLevel.PENDING:
+                raise LockTransitionError("EXCLUSIVE requires a PENDING lock")
             if current == LockLevel.PENDING and target != LockLevel.EXCLUSIVE:
                 raise LockTransitionError("PENDING can only upgrade to EXCLUSIVE")
 

@@ -88,6 +88,24 @@ def test_invalid_transition_is_rejected() -> None:
         locks.unlock("writer", LockLevel.RESERVED)
 
 
+def test_lock_model_rejects_raw_integer_levels() -> None:
+    locks = ProcessLockModel()
+    with pytest.raises(LockTransitionError, match="held lock level"):
+        locks.acquire("reader", 1)  # type: ignore[arg-type]
+    with pytest.raises(LockTransitionError, match="NONE or SHARED"):
+        locks.unlock("reader", 0)  # type: ignore[arg-type]
+    assert locks.snapshot() == {}
+
+
+def test_lock_model_rejects_invalid_connection_identities() -> None:
+    locks = ProcessLockModel()
+    with pytest.raises(ValueError, match="non-empty string"):
+        locks.acquire("", LockLevel.SHARED)
+    with pytest.raises(ValueError, match="non-empty string"):
+        locks.unlock("", LockLevel.NONE)
+    assert locks.snapshot() == {}
+
+
 def test_concurrent_shared_acquisitions_are_serialized() -> None:
     locks = ProcessLockModel()
     barrier = threading.Barrier(9)

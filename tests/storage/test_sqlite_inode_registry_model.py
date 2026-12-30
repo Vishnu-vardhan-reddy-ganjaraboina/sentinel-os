@@ -790,3 +790,54 @@ def test_fork_child_cleanup_handles_multiple_retained_descriptors(tmp_path) -> N
             registry.detach(identity, f"connection-{identities.index(identity)}")
         for descriptor in descriptors:
             os.close(descriptor)
+
+
+def test_registry_close_retries_multiple_descriptor_failures(tmp_path, monkeypatch) -> None:
+    registry = InodeLockRegistry()
+    caller_descriptors: list[int] = []
+    retained_descriptors: list[int] = []
+    identities: list[FileIdentity] = []
+    for index in range(3):
+        path = tmp_path / f"shutdown-multiple-errors-{index}.sqlite"
+        path.write_bytes(b"db")
+        descriptor = os.open(path, os.O_RDONLY)
+        caller_descriptors.append(descriptor)
+        identity = registry.attach_descriptor(descriptor, f"connection-{index}")
+        identities.append(identity)
+        retained = registry._entries[identity].retained_descriptor
+        assert retained is not None
+        retained_descriptors.append(retained)
+
+    real_close = os.close
+    failed: set[int] = set(retained_descriptors[:2])
+
+    def fail_first_attempts(fd: int) -> None:
+        if fd in failed:
+            failed.remove(fd)
+            raise OSError(f"simulated close failure for {fd}")
+        real_close(fd)
+
+    monkeypatch.setattr(os, "close", fail_first_attempts)
+    try:
+        with pytest.raises(OSError, match="simulated close failure"):
+            registry.close()
+        assert len(registry._entries) == 3
+        # All descriptors that did not fail were closed during the same pass.
+        for identity, retained in zip(
+            identities, retained_descriptors, strict=True
+        ):
+            entry = registry._entries[identity]
+            if retained in failed:
+                assert entry.retained_descriptor is None
+            else:
+                assert entry.retained_descriptor == retained
+
+        registry.close()
+        assert registry._entries == {}
+        for retained in retained_descriptors:
+            with pytest.raises(OSError):
+                os.fstat(retained)
+    finally:
+        monkeypatch.setattr(os, "close", real_close)
+        for descriptor in caller_descriptors:
+            real_close(descriptor)

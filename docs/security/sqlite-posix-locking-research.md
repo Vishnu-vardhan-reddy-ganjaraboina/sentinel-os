@@ -201,3 +201,15 @@ race-resistant path procedure and retain the descriptor for the lifetime
 required by the eventual locking design. The hard-link test establishes
 identity grouping on the test filesystem only; it does not define whether
 hard links should be allowed by the production threat model.
+
+## Registry concurrency experiment
+
+The inode registry tests now exercise concurrent attach/acquire/detach operations
+and concurrent RESERVED acquisition attempts from multiple logical
+connections. These tests check the in-memory registry mutex and lock-model
+exclusion invariants only. They do not simulate POSIX process-associated
+record-lock semantics, descriptor close side effects, process crashes, or
+cross-process contention. In particular, detaching the final logical
+connection and reclaiming its entry is only safe for this model; a production
+coordinator must tie registry reclamation to the actual OS lock and descriptor
+lifetime, not merely to a connection count.

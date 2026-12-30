@@ -7,6 +7,7 @@ to APSW's default VFS and provides NO path-race or reparse-point protection.
 from __future__ import annotations
 
 import json
+import os
 import tempfile
 from pathlib import Path
 from typing import Any
@@ -20,6 +21,10 @@ class ObservingVFS(apsw.VFS):
     def __init__(self, name: str, opened_files: list[str]) -> None:
         self.opened_files = opened_files
         super().__init__(name, "")
+
+    def xFullPathname(self, name: str) -> str:
+        """Return an absolute pathname for SQLite's database open request."""
+        return os.path.abspath(name)
 
     def xOpen(self, name: Any, flags: list[int]) -> apsw.VFSFile:
         if name is None:

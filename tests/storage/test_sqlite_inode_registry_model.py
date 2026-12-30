@@ -398,3 +398,40 @@ def test_registry_rejects_reuse_in_child_even_if_mutex_was_locked_at_fork() -> N
     finally:
         os.close(read_fd)
         registry.detach(identity, "parent-connection")
+
+
+def test_final_detach_close_failure_preserves_connection_for_retry(
+    tmp_path, monkeypatch
+) -> None:
+    path = tmp_path / "close-retry.sqlite"
+    path.write_bytes(b"db")
+    descriptor = os.open(path, os.O_RDONLY)
+    registry = InodeLockRegistry()
+    identity = registry.attach_descriptor(descriptor, "connection")
+    retained = registry._entries[identity].retained_descriptor
+    assert retained is not None
+    real_close = os.close
+    calls = 0
+
+    def fail_once(fd: int) -> None:
+        nonlocal calls
+        if fd == retained and calls == 0:
+            calls += 1
+            raise OSError("simulated close failure")
+        real_close(fd)
+
+    monkeypatch.setattr(os, "close", fail_once)
+    try:
+        with pytest.raises(OSError, match="simulated close failure"):
+            registry.detach(identity, "connection")
+        assert registry.snapshot(identity) == {}
+        assert registry._entries[identity].connections == {"connection"}
+        assert registry._entries[identity].retained_descriptor == retained
+
+        registry.detach(identity, "connection")
+        assert identity not in registry._entries
+        with pytest.raises(OSError):
+            os.fstat(retained)
+    finally:
+        monkeypatch.setattr(os, "close", real_close)
+        real_close(descriptor)

@@ -1,7 +1,8 @@
 """Process-local registry for experimental SQLite inode lock models.
 
-This module is a design/test aid only. It does not inspect filesystem identity,
-retain descriptors, perform OS locking, or implement a SQLite VFS.
+This module is a design/test aid only. It derives file identity from open
+descriptors and can retain a duplicate descriptor, but it does not perform OS
+locking or implement a SQLite VFS.
 """
 
 from __future__ import annotations
@@ -154,10 +155,12 @@ class InodeLockRegistry:
             entry.locks.close(connection)
             entry.connections.remove(connection)
             if not entry.connections:
-                del self._entries[identity]
+                # Close before removing the entry so a close failure remains
+                # visible and the retained descriptor can be retried at shutdown.
                 if entry.retained_descriptor is not None:
                     os.close(entry.retained_descriptor)
                     entry.retained_descriptor = None
+                del self._entries[identity]
 
     def snapshot(self, identity: FileIdentity) -> dict[str, LockLevel]:
         """Return the current logical lock snapshot for one inode."""

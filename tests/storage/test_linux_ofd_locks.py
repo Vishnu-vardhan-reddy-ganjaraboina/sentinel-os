@@ -115,3 +115,46 @@ def test_child_process_cannot_take_conflicting_independent_ofd_lock(
         assert _child_lock(path, exclusive=True) is True
     finally:
         os.close(descriptor)
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="requires POSIX fork")
+def test_fork_inherits_ofd_lock_but_new_open_description_conflicts(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "ofd-fork"
+    descriptor = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+    read_fd, write_fd = os.pipe()
+    try:
+        assert try_ofd_lock(descriptor, 12288, 1, exclusive=True)
+        child = os.fork()
+        if child == 0:
+            try:
+                os.close(read_fd)
+                inherited_result = try_ofd_lock(
+                    descriptor, 12288, 1, exclusive=True
+                )
+                independent = os.open(path, os.O_RDWR)
+                try:
+                    independent_result = try_ofd_lock(
+                        independent, 12288, 1, exclusive=True
+                    )
+                finally:
+                    os.close(independent)
+                os.write(
+                    write_fd,
+                    b"1" if inherited_result and not independent_result else b"0",
+                )
+            finally:
+                os.close(write_fd)
+                os._exit(0)
+        os.close(write_fd)
+        write_fd = -1
+        result = os.read(read_fd, 1)
+        _, status = os.waitpid(child, 0)
+        assert os.waitstatus_to_exitcode(status) == 0
+        assert result == b"1"
+    finally:
+        os.close(read_fd)
+        if write_fd >= 0:
+            os.close(write_fd)
+        os.close(descriptor)

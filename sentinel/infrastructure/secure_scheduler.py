@@ -713,7 +713,12 @@ class SecureSchedulerRuntimeService(Service):
             return cursor.rowcount == 1
 
     def _finish_occurrence(
-        self, occurrence_id: str, status: str, run_id: str | None
+        self,
+        occurrence_id: str,
+        status: str,
+        run_id: str | None,
+        *,
+        allow_cancel_requested: bool = False,
     ) -> None:
         with closing(self._connect()) as connection, connection:
             if status == "running":
@@ -724,7 +729,7 @@ class SecureSchedulerRuntimeService(Service):
                     "WHERE occurrence_id=? AND status IN ('claimed', 'running')",
                     (status, run_id, occurrence_id),
                 )
-            elif status == "uncertain":
+            elif status == "uncertain" and not allow_cancel_requested:
                 # Do not overwrite a concurrent cancellation request when a
                 # rejected dispatch cannot establish the workflow outcome.
                 connection.execute(
@@ -842,7 +847,10 @@ class SecureSchedulerRuntimeService(Service):
             run_status = self._workflows.lifecycle_status(str(run_id))
             if run_status is not None and run_status.value in terminal:
                 self._finish_occurrence(
-                    str(occurrence_id), run_status.value, str(run_id)
+                    str(occurrence_id),
+                    run_status.value,
+                    str(run_id),
+                    allow_cancel_requested=True,
                 )
 
     def _advance(self, record: ScheduleRecord) -> None:

@@ -42,7 +42,9 @@ def native_probe(tmp_path: Path) -> ctypes.CDLL:
         text=True,
     )
     if result.returncode != 0:
-        pytest.skip(f"Compiler headers do not support OFD locks: {result.stderr}")
+        if "F_OFD_SETLK" in result.stderr:
+            pytest.skip(f"Compiler headers do not support OFD locks: {result.stderr}")
+        pytest.fail(f"Native OFD bridge compilation failed: {result.stderr}")
     bridge = ctypes.CDLL(str(library), use_errno=True)
     bridge.sentinel_ofd_try_lock.argtypes = [
         ctypes.c_int,

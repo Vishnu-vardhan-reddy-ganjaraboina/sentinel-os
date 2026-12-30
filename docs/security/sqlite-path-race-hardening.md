@@ -71,3 +71,32 @@ untrusted processes from replacing database files or parent components.
 - CI runs native Windows integration tests plus Linux and macOS regression tests.
 - The threat model and production storage guide describe only guarantees
   demonstrated by those tests.
+
+## Python integration constraint
+
+A runtime-loadable VFS extension is a candidate integration path, not an assumed
+capability. SQLite documents that loadable extensions can register VFSes and
+that the extension entry point receives SQLite's API table. Python documents
+that extension loading is not enabled in every `sqlite3` build by default;
+notably, some macOS SQLite builds omit it. Therefore:
+
+- Probe extension-loading support in the actual Python runtime used by each
+  supported wheel and platform; do not infer support from the system SQLite
+  command-line executable.
+- Build the VFS extension against the SQLite extension ABI and register it
+  through the active Python connection's extension-loading API, so the VFS is
+  registered with the SQLite instance serving that connection.
+- Use a bootstrap in-memory connection only to load/register the VFS, then open
+  the file database with Python's URI support and an explicit `vfs=` selection.
+  Verify at runtime that the intended VFS is selected; never silently fall back
+  to the default OS VFS.
+- If the deployed Python build cannot load the extension, the secure backend
+  must fail closed in the security-required configuration or use a separately
+  packaged, supported native binding that owns both SQLite and its VFS. It must
+  not quietly downgrade to pathname preflight checks.
+- Disable extension loading immediately after registration and never load a
+  VFS library from a user-writable directory. Verify the library's package
+  integrity before loading.
+
+This constraint must be resolved in CI for Windows, macOS, and Linux before
+selecting runtime-loadable VFS as the production integration.

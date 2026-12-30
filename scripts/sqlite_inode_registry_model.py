@@ -7,6 +7,8 @@ retain descriptors, perform OS locking, or implement a SQLite VFS.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import os
+import stat
 from threading import RLock
 
 from scripts.sqlite_lock_model import LockLevel, ProcessLockModel
@@ -18,6 +20,20 @@ class FileIdentity:
 
     device: int
     inode: int
+
+    @classmethod
+    def from_descriptor(cls, descriptor: int) -> FileIdentity:
+        """Build identity from fstat() on an already-open regular file.
+
+        The caller owns descriptor lifetime. This method does not retain or
+        duplicate the descriptor and does not make its pathname safe.
+        """
+        if not isinstance(descriptor, int) or isinstance(descriptor, bool):
+            raise TypeError("Descriptor must be an integer file descriptor")
+        metadata = os.fstat(descriptor)
+        if not stat.S_ISREG(metadata.st_mode):
+            raise ValueError("Descriptor must refer to a regular file")
+        return cls(device=metadata.st_dev, inode=metadata.st_ino)
 
     def __post_init__(self) -> None:
         if (

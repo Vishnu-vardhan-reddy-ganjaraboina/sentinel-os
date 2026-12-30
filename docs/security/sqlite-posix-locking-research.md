@@ -309,3 +309,21 @@ Additional tests cover compatible shared OFD locks, refusal of an exclusive
 lock while another open description holds a shared lock, successful exclusive
 upgrade after the shared lock is released, and rejection of negative byte
 ranges. These are protocol-level probe tests, not SQLite VFS conformance tests.
+
+## Native OFD bridge lifecycle coverage
+
+The C bridge is compiled at test time against the runner's native headers.
+The tests exercise cross-process contention, duplicated-descriptor lifetime,
+fork inheritance, invalid descriptors, and range validation through the
+compiled bridge itself. This complements the earlier ctypes-only probe and
+avoids relying on its hand-declared `struct flock` for these test paths.
+
+The test fixture skips only when the host is not Linux, no C compiler exists,
+or the headers do not expose `F_OFD_SETLK`. Other compilation errors fail
+the test. The resulting shared library is created in pytest's temporary
+directory and is not installed or packaged.
+
+This remains a kernel/filesystem experiment. It does not establish behavior
+on network filesystems or every Linux distribution, and it does not solve
+SQLite's same-process connection aggregation, WAL shared-memory locks, or
+secure database path opening.

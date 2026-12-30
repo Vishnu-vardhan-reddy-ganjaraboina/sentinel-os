@@ -745,3 +745,28 @@ def test_output_limit_termination_failure_is_reported_without_thread_exception(
             process.stdin.close()
         if process.stdout is not None:
             process.stdout.close()
+
+
+def test_worker_rejects_success_response_without_result(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    import sentinel.execution.isolated_worker as worker_module
+
+    worker = make_worker()
+    process = SimpleNamespace(pid=43213)
+    monkeypatch.setattr(
+        worker_module,
+        "os",
+        SimpleNamespace(name="nt", environ=os.environ),
+    )
+    monkeypatch.setattr(worker_module, "_WindowsJob", lambda pid, limits: None)
+    monkeypatch.setattr(worker, "_start_worker", lambda **kwargs: process)
+    monkeypatch.setattr(
+        worker,
+        "_communicate_bounded",
+        lambda *args, **kwargs: (b'{"ok": true}', False),
+    )
+    monkeypatch.setattr(worker, "_terminate", lambda *args, **kwargs: None)
+
+    with pytest.raises(ProcessError, match="invalid protocol response"):
+        execute(worker, "tests.execution.worker_fixtures:add", 1, 2)

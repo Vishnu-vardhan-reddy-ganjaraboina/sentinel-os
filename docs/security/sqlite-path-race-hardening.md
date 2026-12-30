@@ -265,3 +265,52 @@ The API review used the APSW VFS and example documentation:
 
 These documents establish the extension points, not the security of any
 implementation built on them.
+
+## APSW API contract review (2026-12-30)
+
+The current APSW documentation clarifies an important implementation detail:
+a custom file object can either be independent or inherit from an existing
+`apsw.VFSFile`. Inheriting from the default VFS file preserves its WAL
+shared-memory methods, but also preserves the default file-open path and is
+therefore not acceptable for the secure implementation. An independent file
+object avoids that delegation, but must implement the complete required file
+contract itself, including shared-memory mapping/locking for WAL. This is a
+substantial correctness requirement, not an optional optimization.
+
+The first prototype must therefore be deliberately limited to a capability
+test, not a production backend:
+
+1. Use a dedicated, private temporary directory and a directory descriptor
+   opened before any database operation.
+2. Resolve each relative path component from the retained directory descriptor;
+   reject absolute paths, parent traversal, symlinks, and unexpected file types.
+3. Open the final file relative to the retained parent descriptor with
+   no-follow and exclusive-creation semantics where requested; verify the
+   opened descriptor with `fstat` and retain it until `xClose`.
+4. Implement complete offset-based reads and writes, truncation, file-size,
+   sync, and close using the retained descriptor. Handle partial system calls
+   and interruptions; never reopen the pathname during an operation.
+5. Do not enable WAL until the file object has a reviewed shared-memory
+   implementation with cross-process locking. A temporary rollback-journal
+   mode probe may validate basic descriptor-backed I/O, but cannot be used as
+   evidence for WAL security.
+6. Test replacement of the database leaf and parent entries during open and
+   write attempts. Assert that operations either continue on the original
+   opened object or fail closed, and never touch the substituted target.
+
+On POSIX, `openat`-style operations (exposed by Python through `dir_fd` on
+supported platforms) can form part of this experiment. They do not solve the
+Windows parent-component problem, and a Python prototype must report the
+platform capability it actually used. Do not claim equivalent protection on
+Windows until a handle-relative traversal design is implemented and tested.
+
+The APSW API reference documents that `VFSFile` inheritance from the base VFS
+also inherits WAL shared-memory support, while the SQLite I/O contract defines
+the operations that a fully independent file object must provide. References:
+- https://rogerbinns.github.io/apsw/vfs.html
+- https://www.sqlite.org/c3ref/io_methods.html
+
+This review narrows the prototype sequence: first prove descriptor-retained
+rollback-journal I/O without pathname reopen; then design and test WAL shared
+memory and locking; finally address Windows. The existing passthrough probe
+remains instrumentation only.

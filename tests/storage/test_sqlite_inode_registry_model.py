@@ -264,3 +264,74 @@ def test_detach_reserved_writer_does_not_release_other_reader() -> None:
 
     assert registry.snapshot(identity) == {"reader": LockLevel.SHARED}
     assert registry.acquire(identity, "reader", LockLevel.RESERVED)
+
+
+def test_descriptor_attachment_retains_inode_until_final_detach(tmp_path) -> None:
+    path = tmp_path / "retained.sqlite"
+    path.write_bytes(b"db")
+    descriptor = os.open(path, os.O_RDONLY)
+    registry = InodeLockRegistry()
+    try:
+        identity = registry.attach_descriptor(descriptor, "first")
+        registry.attach_descriptor(descriptor, "second")
+        os.unlink(path)
+
+        # The retained duplicate keeps the underlying inode alive after the
+        # caller closes its descriptor and unlinks the pathname.
+        os.close(descriptor)
+        descriptor = -1
+        assert registry.snapshot(identity) == {}
+        registry.detach(identity, "first")
+        registry.detach(identity, "second")
+        assert registry.snapshot(identity) == {}
+    finally:
+        if descriptor >= 0:
+            os.close(descriptor)
+
+
+def test_descriptor_attachment_rejects_duplicate_connection_without_leak(
+    tmp_path,
+) -> None:
+    path = tmp_path / "duplicate-attach.sqlite"
+    path.write_bytes(b"db")
+    descriptor = os.open(path, os.O_RDONLY)
+    registry = InodeLockRegistry()
+    try:
+        identity = registry.attach_descriptor(descriptor, "connection")
+        with pytest.raises(ValueError, match="already attached"):
+            registry.attach_descriptor(descriptor, "connection")
+        assert registry.snapshot(identity) == {}
+        registry.detach(identity, "connection")
+    finally:
+        os.close(descriptor)
+
+
+def test_descriptor_attachment_rejects_non_regular_file_without_leak() -> None:
+    read_fd, write_fd = os.pipe()
+    registry = InodeLockRegistry()
+    try:
+        with pytest.raises(ValueError, match="regular file"):
+            registry.attach_descriptor(read_fd, "pipe")
+        assert registry._entries == {}
+    finally:
+        os.close(read_fd)
+        os.close(write_fd)
+
+
+def test_descriptor_attachment_pins_inode_after_unlink_until_detach(tmp_path) -> None:
+    path = tmp_path / "pinned.sqlite"
+    path.write_bytes(b"db")
+    descriptor = os.open(path, os.O_RDONLY)
+    registry = InodeLockRegistry()
+    identity = registry.attach_descriptor(descriptor, "connection")
+    retained = registry._entries[identity].retained_descriptor
+    assert retained is not None
+    os.unlink(path)
+    os.close(descriptor)
+
+    try:
+        assert FileIdentity.from_descriptor(retained) == identity
+    finally:
+        registry.detach(identity, "connection")
+        with pytest.raises(OSError):
+            os.fstat(retained)

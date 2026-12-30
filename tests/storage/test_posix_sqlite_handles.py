@@ -262,3 +262,44 @@ def test_byte_range_lock_contention_across_processes(tmp_path: Path) -> None:
         assert child_attempt("exclusive") is True
     finally:
         os.close(descriptor)
+
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX process-associated record locks")
+def test_record_locks_are_not_per_descriptor_within_one_process(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "same-process-lock"
+    first = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+    second = os.open(path, os.O_RDWR)
+    child_code = (
+        "import os, sys; "
+        "from scripts.probe_posix_sqlite_handles import try_lock_region; "
+        "fd=os.open(sys.argv[1], os.O_RDWR); "
+        "print(try_lock_region(fd, 4096, 1, exclusive=True)); "
+        "os.close(fd)"
+    )
+
+    def child_can_lock() -> bool:
+        result = subprocess.run(
+            [sys.executable, "-c", child_code, str(path)],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        return result.stdout.strip() == "True"
+
+    try:
+        assert try_lock_region(first, 4096, 1, exclusive=True)
+        # Traditional POSIX record locks belong to the process, not each fd.
+        assert try_lock_region(second, 4096, 1, exclusive=True)
+        assert child_can_lock() is False
+
+        # Closing any descriptor for this file releases this process's locks.
+        os.close(second)
+        second = -1
+        assert child_can_lock() is True
+    finally:
+        if second >= 0:
+            os.close(second)
+        os.close(first)

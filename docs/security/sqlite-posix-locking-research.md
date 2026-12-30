@@ -371,3 +371,18 @@ traditional POSIX close-any-descriptor lock-release behavior. The registry
 also has no cross-process state and must not be inherited as a valid
 multi-process coordinator after `fork()`. Production use would require
 explicit fork invalidation/reinitialization and native locking integration.
+
+## Native OFD bridge validation notes
+
+The native bridge is compiled by Linux CI against the runner's system headers.
+Its tests exercise real kernel lock acquisition, independent-open contention,
+cross-process contention, duplicate-descriptor lifetime, and fork inheritance.
+The test fixture treats missing OFD declarations as a platform capability
+skip locally, while the Linux CI step explicitly fails if any native test is
+skipped. Compiler failures unrelated to missing OFD declarations are test
+failures, not skips.
+
+The C bridge also rejects values that cannot round-trip through `off_t` and
+rejects lock modes other than the explicit shared/exclusive values. This
+narrows the callable interface but does not make the bridge a SQLite VFS or
+establish suitability for SQLite's lock-byte protocol.

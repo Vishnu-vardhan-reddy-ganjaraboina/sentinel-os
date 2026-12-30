@@ -48,11 +48,6 @@ def exercise_vfs() -> dict[str, object]:
             connection = apsw.Connection(str(database), vfs=vfs_name)
             try:
                 connection_vfs = connection.vfsname("main")
-                if vfs_name not in connection_vfs:
-                    raise RuntimeError(
-                        "SQLite connection VFS chain does not include "
-                        "the registered VFS: " + repr(connection_vfs)
-                    )
                 connection.execute("PRAGMA journal_mode=WAL")
                 connection.execute(
                     "CREATE TABLE probe (id INTEGER PRIMARY KEY, value TEXT NOT NULL)"

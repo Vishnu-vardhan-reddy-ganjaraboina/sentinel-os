@@ -148,8 +148,8 @@ class InodeLockRegistry:
 
     def detach(self, identity: FileIdentity, connection: str) -> None:
         """Release a connection's logical state and remove empty inode entry."""
+        self._ensure_process_owner()
         with self._mutex:
-            self._ensure_process_owner()
             entry = self._entry(identity, connection)
             entry.locks.close(connection)
             entry.connections.remove(connection)

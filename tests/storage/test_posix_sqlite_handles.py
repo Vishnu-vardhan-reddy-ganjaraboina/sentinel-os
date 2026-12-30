@@ -8,9 +8,9 @@ from pathlib import Path
 import pytest
 
 from scripts.probe_posix_sqlite_handles import (
+    descriptor_size,
     exercise_retained_descriptor,
     open_regular_at,
-    descriptor_size,
     read_exact_at,
     sync_descriptor,
     truncate_descriptor,

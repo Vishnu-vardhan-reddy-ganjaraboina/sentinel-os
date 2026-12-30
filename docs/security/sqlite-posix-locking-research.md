@@ -150,3 +150,21 @@ locking; macOS-specific locking variants; or production path-race protection.
 The source mirrors above are explanatory references, not a substitute for
 reviewing the exact SQLite source revision embedded by the selected APSW or
 other native binding build.
+
+## Scope of the process-local logical model
+
+The separate `scripts/sqlite_lock_model.py` helper and its tests are an
+abstract compatibility model for reasoning about connections that share one
+database identity inside a process. They are not a direct implementation of
+SQLite's VFS `xLock` callback contract. In particular, this model requires
+the logical sequence `RESERVED -> PENDING -> EXCLUSIVE` (or
+`SHARED -> PENDING -> EXCLUSIVE`) and exposes `PENDING` as an explicit
+state. A Unix VFS may receive an `EXCLUSIVE` request and internally acquire
+the pending-byte lock as part of that operation. Do not infer callback
+sequencing, retry behavior, or result-code mapping from the model.
+
+The model also has no inode key, file descriptor, OS lock, cross-process
+coordination, fork handling, or WAL shared-memory implementation. Its tests
+validate only the stated in-memory transition and compatibility rules. Any
+production coordinator must be designed against the exact SQLite source and
+platform VFS behavior, then validated independently at the OS boundary.

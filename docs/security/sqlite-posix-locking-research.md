@@ -327,3 +327,24 @@ This remains a kernel/filesystem experiment. It does not establish behavior
 on network filesystems or every Linux distribution, and it does not solve
 SQLite's same-process connection aggregation, WAL shared-memory locks, or
 secure database path opening.
+
+## Inode registry boundary and lock-model coverage
+
+The process-local inode registry keys logical lock state by the
+`(st_dev, st_ino)` identity captured from an already-open regular-file
+descriptor. Hard-link aliases therefore share one registry entry in the
+model, while distinct inode identities remain independent. Detaching a
+connection removes only that connection's logical state; the inode entry is
+reclaimed when its final registered connection detaches.
+
+New tests exercise competing writers attached through one identity: the
+second connection cannot obtain RESERVED or PENDING while the first holds
+RESERVED, and its existing SHARED state is preserved. A detach test verifies
+that removing a reserved writer leaves another connection's SHARED state
+intact.
+
+This registry is still an abstract in-process model. It does not retain an
+open descriptor, protect against inode reuse, coordinate across processes,
+or implement SQLite's Unix VFS locking protocol. In particular, a production
+registry must tie identity lifetime to retained descriptors and account for
+fork, close, and process teardown before relying on `(st_dev, st_ino)`.

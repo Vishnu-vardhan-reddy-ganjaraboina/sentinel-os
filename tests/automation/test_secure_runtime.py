@@ -1168,6 +1168,47 @@ def test_scheduler_dispatch_exception_is_marked_uncertain(
     assert secure_runtime.calls == []
 
 
+def test_scheduler_lifecycle_lookup_failure_after_dispatch_is_uncertain(
+    secure_runtime: SecureRuntimeFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = secure_runtime.application.workflows
+    spec = _spec()
+    service.register(secure_runtime.session.token, spec)
+    scheduler = secure_runtime.application.scheduler
+    schedule = scheduler.create(
+        secure_runtime.session.token,
+        spec.workflow_id,
+        spec.version,
+        1,
+    )
+    with closing(sqlite3.connect(secure_runtime.database)) as connection, connection:
+        connection.execute(
+            "UPDATE secure_schedules SET next_run_at=? WHERE schedule_id=?",
+            (
+                (datetime.now(UTC) - timedelta(milliseconds=500)).isoformat(),
+                schedule.schedule_id,
+            ),
+        )
+
+    monkeypatch.setattr(service, "dispatch", lambda _token, _run_id: False)
+
+    def fail_lifecycle_lookup(_run_id: str) -> WorkflowRunStatus:
+        raise RuntimeError("lifecycle store temporarily unavailable")
+
+    monkeypatch.setattr(service, "lifecycle_status", fail_lifecycle_lookup)
+
+    assert scheduler.run_due_once() == 1
+    occurrences = scheduler.list_occurrences(
+        secure_runtime.session.token,
+        schedule.schedule_id,
+    )
+    assert len(occurrences) == 1
+    assert occurrences[0].status == "uncertain"
+    assert occurrences[0].run_id is not None
+    assert secure_runtime.calls == []
+
+
 def test_scheduler_approval_resume_rejected_dispatch_is_uncertain(
     secure_runtime: SecureRuntimeFixture,
     monkeypatch: pytest.MonkeyPatch,

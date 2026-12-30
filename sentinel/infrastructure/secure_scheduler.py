@@ -877,7 +877,7 @@ class SecureSchedulerRuntimeService(Service):
                 self._release_cancelled_schedule_token_if_idle(str(schedule_id))
 
     def _release_cancelled_schedule_token_if_idle(self, schedule_id: str) -> None:
-        """Drop the rebound bearer token once a cancelled schedule has no pending runs."""
+        """Drop the rebound token when a cancelled schedule has no pending runs."""
         with closing(self._connect()) as connection, connection:
             row = connection.execute(
                 "SELECT status FROM secure_schedules WHERE schedule_id=?",

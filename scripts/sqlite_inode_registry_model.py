@@ -61,15 +61,14 @@ class InodeLockRegistry:
         if not isinstance(connection, str) or not connection:
             raise ValueError("Connection identity must be a non-empty string")
         with self._mutex:
-            entry = self._entries.setdefault(identity, _InodeEntry())
-            if connection in entry.connections:
+            entry = self._entries.get(identity)
+            if entry is not None and connection in entry.connections:
                 raise ValueError("Connection is already attached to this file")
-            if any(
-                connection in other.connections
-                for key, other in self._entries.items()
-                if key != identity
-            ):
+            if any(connection in other.connections for other in self._entries.values()):
                 raise ValueError("Connection is already attached to another file")
+            if entry is None:
+                entry = _InodeEntry()
+                self._entries[identity] = entry
             entry.connections.add(connection)
 
     def acquire(
@@ -105,6 +104,8 @@ class InodeLockRegistry:
     def _entry(self, identity: FileIdentity, connection: str) -> _InodeEntry:
         if not isinstance(identity, FileIdentity):
             raise TypeError("identity must be a FileIdentity")
+        if not isinstance(connection, str) or not connection:
+            raise ValueError("Connection identity must be a non-empty string")
         entry = self._entries.get(identity)
         if entry is None or connection not in entry.connections:
             raise ValueError("Connection is not attached to this file identity")

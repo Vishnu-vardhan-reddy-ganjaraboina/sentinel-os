@@ -641,3 +641,56 @@ def test_attach_racing_with_close_never_leaves_live_registry_entry() -> None:
     assert len(outcomes) == 1
     assert outcomes[0] == "attached" or "shutting down or closed" in outcomes[0]
     assert registry._entries == {}
+
+
+def test_detach_racing_with_close_preserves_descriptor_ownership(tmp_path) -> None:
+    path = tmp_path / "detach-close-race.sqlite"
+    path.write_bytes(b"db")
+    descriptor = os.open(path, os.O_RDONLY)
+    registry = InodeLockRegistry()
+    identity = registry.attach_descriptor(descriptor, "racing-connection")
+    retained = registry._entries[identity].retained_descriptor
+    assert retained is not None
+    barrier = threading.Barrier(3)
+    outcomes: list[str] = []
+
+    def detach() -> None:
+        barrier.wait()
+        try:
+            registry.detach(identity, "racing-connection")
+        except RuntimeError as error:
+            outcomes.append(f"rejected: {error}")
+        else:
+            outcomes.append("detached")
+
+    def close() -> None:
+        barrier.wait()
+        try:
+            registry.close()
+        except BaseException as error:
+            outcomes.append(f"close error: {error}")
+        else:
+            outcomes.append("closed")
+
+    detach_worker = threading.Thread(target=detach)
+    close_worker = threading.Thread(target=close)
+    try:
+        detach_worker.start()
+        close_worker.start()
+        barrier.wait()
+        detach_worker.join(timeout=5)
+        close_worker.join(timeout=5)
+
+        assert not detach_worker.is_alive()
+        assert not close_worker.is_alive()
+        assert len(outcomes) == 2
+        assert "closed" in outcomes
+        assert any(
+            outcome == "detached" or outcome.startswith("rejected:")
+            for outcome in outcomes
+        )
+        assert registry._entries == {}
+        with pytest.raises(OSError):
+            os.fstat(retained)
+    finally:
+        os.close(descriptor)

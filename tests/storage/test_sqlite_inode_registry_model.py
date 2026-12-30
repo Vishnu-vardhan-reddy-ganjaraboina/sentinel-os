@@ -738,3 +738,55 @@ def test_fork_child_shutdown_does_not_close_parent_descriptor(tmp_path) -> None:
         if write_fd >= 0:
             os.close(write_fd)
         os.close(descriptor)
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="requires POSIX fork")
+def test_fork_child_cleanup_handles_multiple_retained_descriptors(tmp_path) -> None:
+    registry = InodeLockRegistry()
+    descriptors: list[int] = []
+    retained: list[int] = []
+    identities: list[FileIdentity] = []
+    for index in range(4):
+        path = tmp_path / f"fork-many-{index}.sqlite"
+        path.write_bytes(b"db")
+        descriptor = os.open(path, os.O_RDONLY)
+        descriptors.append(descriptor)
+        identity = registry.attach_descriptor(descriptor, f"connection-{index}")
+        identities.append(identity)
+        child_descriptor = registry._entries[identity].retained_descriptor
+        assert child_descriptor is not None
+        retained.append(child_descriptor)
+
+    read_fd, write_fd = os.pipe()
+    try:
+        child = os.fork()
+        if child == 0:
+            try:
+                os.close(read_fd)
+                closed = True
+                for fd in retained:
+                    try:
+                        os.fstat(fd)
+                    except OSError:
+                        continue
+                    closed = False
+                os.write(write_fd, b"1" if closed else b"0")
+            finally:
+                os.close(write_fd)
+                os._exit(0)
+        os.close(write_fd)
+        write_fd = -1
+        result = os.read(read_fd, 1)
+        _, status = os.waitpid(child, 0)
+        assert os.waitstatus_to_exitcode(status) == 0
+        assert result == b"1"
+        for fd, identity in zip(retained, identities, strict=True):
+            assert FileIdentity.from_descriptor(fd) == identity
+    finally:
+        os.close(read_fd)
+        if write_fd >= 0:
+            os.close(write_fd)
+        for identity in identities:
+            registry.detach(identity, f"connection-{identities.index(identity)}")
+        for descriptor in descriptors:
+            os.close(descriptor)

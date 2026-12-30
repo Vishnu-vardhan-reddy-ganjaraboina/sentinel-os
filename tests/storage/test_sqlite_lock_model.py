@@ -122,6 +122,8 @@ def test_second_writer_cannot_enter_pending_while_first_is_reserved() -> None:
     assert locks.acquire("writer-a", LockLevel.RESERVED)
     assert locks.acquire("writer-b", LockLevel.SHARED)
     assert locks.acquire("writer-b", LockLevel.PENDING) is False
+    # A failed upgrade must leave the connection at its prior held level.
+    assert locks.level("writer-b") == LockLevel.SHARED
 
 
 def test_reserved_check_reports_any_connection_holding_reserved_or_higher() -> None:

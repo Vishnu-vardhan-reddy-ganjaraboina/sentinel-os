@@ -509,3 +509,70 @@ def test_detach_close_failure_preserves_registry_ownership(
         monkeypatch.setattr(os, "close", real_close)
         registry.detach(identity, "connection")
         os.close(descriptor)
+
+
+def test_registry_close_releases_descriptors_and_rejects_new_operations(tmp_path) -> None:
+    path = tmp_path / "registry-shutdown.sqlite"
+    path.write_bytes(b"db")
+    descriptor = os.open(path, os.O_RDONLY)
+    registry = InodeLockRegistry()
+    identity = registry.attach_descriptor(descriptor, "connection")
+    retained = registry._entries[identity].retained_descriptor
+    assert retained is not None
+
+    registry.close()
+    with pytest.raises(OSError):
+        os.fstat(retained)
+    assert registry._entries == {}
+    with pytest.raises(RuntimeError, match="shutting down or closed"):
+        registry.attach(identity, "new-connection")
+
+    registry.close()  # shutdown is idempotent
+    os.close(descriptor)
+
+
+def test_registry_close_continues_after_error_and_can_be_retried(
+    tmp_path, monkeypatch
+) -> None:
+    first_path = tmp_path / "registry-shutdown-first.sqlite"
+    second_path = tmp_path / "registry-shutdown-second.sqlite"
+    first_path.write_bytes(b"one")
+    second_path.write_bytes(b"two")
+    first_fd = os.open(first_path, os.O_RDONLY)
+    second_fd = os.open(second_path, os.O_RDONLY)
+    registry = InodeLockRegistry()
+    first_identity = registry.attach_descriptor(first_fd, "first")
+    second_identity = registry.attach_descriptor(second_fd, "second")
+    first_retained = registry._entries[first_identity].retained_descriptor
+    second_retained = registry._entries[second_identity].retained_descriptor
+    assert first_retained is not None and second_retained is not None
+    real_close = os.close
+    failed = False
+
+    def fail_one_retained_close(fd: int) -> None:
+        nonlocal failed
+        if fd == first_retained and not failed:
+            failed = True
+            raise OSError("simulated shutdown close failure")
+        real_close(fd)
+
+    monkeypatch.setattr(os, "close", fail_one_retained_close)
+    try:
+        with pytest.raises(OSError, match="simulated shutdown close failure"):
+            registry.close()
+        # The other descriptor was still closed despite the first failure.
+        with pytest.raises(OSError):
+            os.fstat(second_retained)
+        assert registry._entries[first_identity].retained_descriptor == first_retained
+        assert registry._entries[second_identity].retained_descriptor is None
+        with pytest.raises(RuntimeError, match="shutting down or closed"):
+            registry.snapshot(first_identity)
+
+        registry.close()
+        assert registry._entries == {}
+        with pytest.raises(OSError):
+            os.fstat(first_retained)
+    finally:
+        monkeypatch.setattr(os, "close", real_close)
+        os.close(first_fd)
+        os.close(second_fd)

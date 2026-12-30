@@ -377,7 +377,7 @@ class SecureSchedulerRuntimeService(Service):
                         "cancelled",
                         run_id,
                     )
-                self._workflows.dispatch(session_token, run_id)
+                status = self._dispatch_occurrence(session_token, run_id)
             else:
                 receipt = self._policy_required().authorize_and_issue_receipt(
                     identity, action, approval=approval
@@ -412,8 +412,7 @@ class SecureSchedulerRuntimeService(Service):
                         "cancelled",
                         run_id,
                     )
-                self._workflows.dispatch(session_token, run_id)
-            status = "running"
+                status = self._dispatch_occurrence(session_token, run_id)
         except Exception as exc:
             if run_id is not None:
                 try:
@@ -783,6 +782,27 @@ class SecureSchedulerRuntimeService(Service):
             )
             connection.commit()
             return allowed
+
+    def _dispatch_occurrence(self, session_token: str, run_id: str) -> str:
+        """Resolve a rejected dispatch from the workflow's durable lifecycle."""
+        if self._workflows.dispatch(session_token, run_id):
+            return "running"
+        status = self._workflows.lifecycle_status(run_id)
+        if status is None:
+            return "uncertain"
+        value = status.value
+        if value in {
+            "completed",
+            "failed",
+            "cancelled",
+            "uncertain",
+            "expired",
+            "waiting_for_approval",
+        }:
+            return value
+        # A rejected dispatch with a non-terminal state (for example, queued)
+        # has no reliable proof that execution did or did not start.
+        return "uncertain"
 
     def _reconcile_running(self) -> None:
         with closing(self._connect()) as connection, connection:

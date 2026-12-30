@@ -274,16 +274,22 @@ def test_descriptor_attachment_retains_inode_until_final_detach(tmp_path) -> Non
     try:
         identity = registry.attach_descriptor(descriptor, "first")
         registry.attach_descriptor(descriptor, "second")
-        os.unlink(path)
+        if os.name == "nt":
+            # Windows prevents unlinking while the retained duplicate is open.
+            with pytest.raises(PermissionError):
+                os.unlink(path)
+        else:
+            os.unlink(path)
 
-        # The retained duplicate keeps the underlying inode alive after the
-        # caller closes its descriptor and unlinks the pathname.
+        # The retained duplicate remains owned until the final detach.
         os.close(descriptor)
         descriptor = -1
         assert registry.snapshot(identity) == {}
         registry.detach(identity, "first")
         registry.detach(identity, "second")
         assert registry.snapshot(identity) == {}
+        if os.name == "nt":
+            os.unlink(path)
     finally:
         if descriptor >= 0:
             os.close(descriptor)
@@ -318,6 +324,9 @@ def test_descriptor_attachment_rejects_non_regular_file_without_leak() -> None:
         os.close(write_fd)
 
 
+@pytest.mark.skipif(
+    os.name == "nt", reason="Windows does not allow unlinking an open file"
+)
 def test_descriptor_attachment_pins_inode_after_unlink_until_detach(tmp_path) -> None:
     path = tmp_path / "pinned.sqlite"
     path.write_bytes(b"db")

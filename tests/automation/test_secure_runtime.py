@@ -883,3 +883,60 @@ def test_secure_scheduler_detects_database_replacement_during_connect(
         match="database path must not contain symlinks or reparse points",
     ):
         scheduler._connect()
+
+
+def test_scheduler_claim_is_atomic_across_runtime_instances(
+    secure_runtime: SecureRuntimeFixture,
+) -> None:
+    application = secure_runtime.application
+    service = application.workflows
+    spec = _spec()
+    service.register(secure_runtime.session.token, spec)
+    first = application.scheduler
+    schedule = first.create(
+        secure_runtime.session.token,
+        spec.workflow_id,
+        spec.version,
+        1,
+    )
+    second = SecureSchedulerRuntimeService(
+        service,
+        secure_runtime.security,
+        application.action_policy,
+        secure_runtime.database,
+    )
+    second._tokens[schedule.schedule_id] = secure_runtime.session.token
+    due_at = (datetime.now(UTC) - timedelta(milliseconds=500)).isoformat()
+    with closing(sqlite3.connect(secure_runtime.database)) as connection, connection:
+        connection.execute(
+            "UPDATE secure_schedules SET next_run_at=? WHERE schedule_id=?",
+            (due_at, schedule.schedule_id),
+        )
+
+    barrier = Barrier(2)
+
+    def process(scheduler: SecureSchedulerRuntimeService) -> int:
+        barrier.wait(timeout=5)
+        return scheduler.run_due_once()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = tuple(pool.map(process, (first, second)))
+
+    occurrences = first.list_occurrences(
+        secure_runtime.session.token,
+        schedule.schedule_id,
+    )
+    deadline = time.monotonic() + 3
+    while any(item.status == "running" for item in occurrences):
+        if time.monotonic() >= deadline:
+            raise AssertionError("cross-instance occurrence did not finish")
+        time.sleep(0.01)
+        occurrences = first.list_occurrences(
+            secure_runtime.session.token,
+            schedule.schedule_id,
+        )
+
+    assert sum(results) == 1
+    assert len(occurrences) == 1
+    assert occurrences[0].status == WorkflowRunStatus.COMPLETED.value
+    assert secure_runtime.calls == ["effect"]

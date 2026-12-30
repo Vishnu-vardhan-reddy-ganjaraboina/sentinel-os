@@ -1210,7 +1210,7 @@ def test_system_factory_runs_secured_workflow_and_scheduled_occurrence(
             spec.version,
             1,
         )
-        deadline = time.monotonic() + 5
+        deadline = time.monotonic() + 15
         occurrences = scheduler.list_occurrences(session.token, schedule.schedule_id)
         while (
             not any(

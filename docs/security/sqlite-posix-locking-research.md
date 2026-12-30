@@ -401,3 +401,18 @@ parent until it closes or execs them, and this guard does not coordinate
 parent/child OS locks or automatically close inherited descriptors. Production
 integration must define at-fork behavior for native handles and SQLite
 connections, not rely solely on a PID check.
+
+### Fork guard ordering
+
+The registry now checks its creating PID before acquiring its inherited
+mutex. This ordering matters: if another thread held the mutex at the instant
+of `fork()`, the child would inherit a locked mutex whose owning thread no
+longer exists. Checking the PID only after entering the mutex could deadlock
+instead of failing closed. A regression test forks while the parent holds the
+registry mutex and verifies the child receives the ownership error. The
+parent releases the mutex after `fork()` and remains usable.
+
+This does not make arbitrary Python objects or native descriptors fork-safe;
+it only prevents this model from entering its inherited lock state in the
+child. The production design still needs an explicit at-fork and descriptor
+ownership policy.

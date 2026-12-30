@@ -104,3 +104,46 @@ def test_attach_rejects_empty_connection_identity_without_mutation() -> None:
     with pytest.raises(ValueError, match="non-empty string"):
         registry.attach(identity, "")
     assert registry.snapshot(identity) == {}
+
+
+def test_file_identity_from_descriptor_groups_hard_links(tmp_path) -> None:
+    import os
+
+    original = tmp_path / "database.sqlite"
+    alias = tmp_path / "database-hardlink.sqlite"
+    original.write_bytes(b"db")
+    try:
+        os.link(original, alias)
+    except (OSError, NotImplementedError) as error:
+        pytest.skip(f"Hard links unavailable: {error}")
+
+    first_fd = os.open(original, os.O_RDONLY)
+    second_fd = os.open(alias, os.O_RDONLY)
+    try:
+        first = FileIdentity.from_descriptor(first_fd)
+        second = FileIdentity.from_descriptor(second_fd)
+        assert first == second
+    finally:
+        os.close(second_fd)
+        os.close(first_fd)
+
+
+def test_file_identity_from_descriptor_rejects_non_regular_file(tmp_path) -> None:
+    import os
+
+    directory_fd = os.open(tmp_path, os.O_RDONLY)
+    try:
+        with pytest.raises(ValueError, match="regular file"):
+            FileIdentity.from_descriptor(directory_fd)
+    finally:
+        os.close(directory_fd)
+
+
+def test_file_identity_from_descriptor_rejects_invalid_fd() -> None:
+    with pytest.raises(OSError):
+        FileIdentity.from_descriptor(-1)
+
+
+def test_file_identity_from_descriptor_rejects_non_integer_fd() -> None:
+    with pytest.raises(TypeError, match="integer"):
+        FileIdentity.from_descriptor("not-a-file-descriptor")  # type: ignore[arg-type]

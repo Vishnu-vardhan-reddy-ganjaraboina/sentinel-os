@@ -301,6 +301,8 @@ def test_workflow_state_and_audit_roll_back_together_on_audit_failure(
         ).fetchone()[0]
     assert row == (WorkflowRunStatus.QUEUED.value,)
     assert history_count == 0
+    # Restore the recorder before fixture shutdown, which also persists run state.
+    monkeypatch.undo()
 
 
 def test_secure_workflow_rejects_callback_payloads_and_scopes_state(
@@ -843,6 +845,10 @@ def test_workflow_registration_recovers_after_audit_failure(
         if getattr(event, "operation", None) == "workflow.registered":
             raise RuntimeError("simulated lifecycle audit failure")
         original_record(connection, event)
+
+    monkeypatch.setattr(
+        secure_runtime.audit, "record_in_transaction", fail_lifecycle_audit
+    )
 
     with pytest.raises(RuntimeError, match="simulated lifecycle audit failure"):
         service.register(secure_runtime.session.token, spec)

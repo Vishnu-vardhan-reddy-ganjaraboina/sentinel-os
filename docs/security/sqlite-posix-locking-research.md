@@ -386,3 +386,18 @@ The C bridge also rejects values that cannot round-trip through `off_t` and
 rejects lock modes other than the explicit shared/exclusive values. This
 narrows the callable interface but does not make the bridge a SQLite VFS or
 establish suitability for SQLite's lock-byte protocol.
+
+## Registry fork ownership guard
+
+The experimental process-local inode registry now records its creating PID
+and rejects operations when called from a different PID after `fork()`.
+The child must construct a fresh registry rather than reuse inherited logical
+connection state or the inherited mutex. A POSIX fork test verifies the child
+receives a clear runtime error while the parent registry remains usable.
+
+This is a fail-closed guard for this model, not a complete fork-safe
+descriptor lifecycle. The child still inherits kernel descriptors from the
+parent until it closes or execs them, and this guard does not coordinate
+parent/child OS locks or automatically close inherited descriptors. Production
+integration must define at-fork behavior for native handles and SQLite
+connections, not rely solely on a PID check.

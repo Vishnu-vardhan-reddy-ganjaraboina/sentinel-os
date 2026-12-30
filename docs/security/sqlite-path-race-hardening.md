@@ -336,3 +336,52 @@ VFS documentation and source for the pinned SQLite version, then compare
 platform-specific implementations (including Windows byte-range locks) before
 building a cross-process state-machine test. WAL remains explicitly out of
 scope until shared-memory mapping and locking are implemented and validated.
+
+
+## Rollback-journal lock contract research (2026-12-30)
+
+The SQLite VFS contract defines five database lock levels: NONE, SHARED,
+RESERVED, PENDING, and EXCLUSIVE. `xLock` only upgrades toward EXCLUSIVE;
+`xUnlock` downgrades to SHARED or NONE; `xCheckReservedLock` must detect a
+RESERVED, PENDING, or EXCLUSIVE lock held by any connection, including another
+process. A request at or below the current lock level is a no-op. These are
+observable VFS semantics, not merely advisory-lock convenience wrappers.
+
+The standard Unix locking scheme coordinates readers and writers with three
+well-known regions in the database file: PENDING_BYTE, RESERVED_BYTE, and a
+510-byte SHARED range beginning at SHARED_FIRST. A shared lock is acquired by
+temporarily coordinating on PENDING_BYTE and then locking a selected byte in
+the shared range; RESERVED uses the reserved byte; PENDING prevents new shared
+locks while existing readers drain; EXCLUSIVE requires the shared range to be
+held exclusively. The standard offsets are rooted at 0x40000000, with
+RESERVED_BYTE one byte later and SHARED_FIRST two bytes later. These offsets
+must be verified against the exact SQLite source/version selected for the
+prototype before implementation.
+
+Critical implementation constraints:
+
+- POSIX `fcntl` record locks are process-associated. A correct VFS must model
+  multiple SQLite file objects/connections in one process, not just competing
+  processes. Closing another descriptor for the same file can affect process
+  locks, so descriptor lifetime and lock bookkeeping require explicit design.
+- A per-file lock state machine must handle upgrade contention, pending-lock
+  acquisition, exclusive-lock retry, downgrade, reserved-lock probing, and
+  close cleanup without accidentally releasing another connection's lock.
+- Lock failures must be translated into the correct SQLite result codes; do not
+  treat every contention or OS error as the same outcome.
+- The current byte-range helper proves only basic OS contention. It is not a
+  SQLite lock implementation and must not be connected to APSW xLock/xUnlock.
+- WAL remains out of scope: its shared-memory lock and mapping contract is a
+  separate requirement.
+
+References used for this contract review:
+- SQLite I/O methods: https://www.sqlite.org/c3ref/io_methods.html
+- SQLite Unix VFS overview: https://www2.sqlite.org/matrix/vfs.html
+- SQLite database lock-byte page: https://www.sqlite.org/fileformat2.html
+- SQLite Unix locking implementation notes: https://sqlite.org/tea/artifact/3004f917bada4274
+
+Next prototype gate: pin APSW's bundled SQLite version, obtain the matching
+SQLite source, and design process-local shared-lock bookkeeping plus the
+cross-process byte-range state machine. Add tests for multiple independent
+connections in one process as well as multiple processes before implementing
+any APSW lock callbacks.

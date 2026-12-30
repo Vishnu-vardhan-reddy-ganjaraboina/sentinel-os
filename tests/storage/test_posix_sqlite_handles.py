@@ -87,6 +87,7 @@ def test_retained_directory_descriptor_survives_parent_path_replacement(
             os.close(descriptor)
         os.close(directory_fd)
 
+
 @pytest.mark.skipif(os.name != "posix", reason="POSIX positional descriptor I/O")
 def test_write_all_at_retries_interruptions_and_partial_writes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -106,7 +107,6 @@ def test_write_all_at_retries_interruptions_and_partial_writes(
     monkeypatch.setattr(os, "pwrite", partial_pwrite)
     try:
         write_all_at(descriptor, b"abcdef")
-        assert original_pwrite is not None
         assert os.fstat(descriptor).st_size == 6
         assert os.pread(descriptor, 6, 0) == b"abcdef"
         assert calls >= 4
@@ -138,4 +138,26 @@ def test_read_exact_at_retries_interruptions_and_partial_reads(
         assert calls >= 4
     finally:
         os.close(descriptor)
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX descriptor-relative probe")
+def test_open_regular_at_rejects_directory_target(tmp_path: Path) -> None:
+    (tmp_path / "directory").mkdir()
+    directory_fd = os.open(tmp_path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        with pytest.raises(OSError, match="not a regular file"):
+            open_regular_at(directory_fd, "directory")
+    finally:
+        os.close(directory_fd)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX descriptor-relative probe")
+def test_open_regular_at_create_is_exclusive(tmp_path: Path) -> None:
+    (tmp_path / "existing").write_bytes(b"keep")
+    directory_fd = os.open(tmp_path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        with pytest.raises(FileExistsError):
+            open_regular_at(directory_fd, "existing", create=True)
+        assert (tmp_path / "existing").read_bytes() == b"keep"
+    finally:
+        os.close(directory_fd)
 

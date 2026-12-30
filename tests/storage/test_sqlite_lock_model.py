@@ -158,3 +158,36 @@ def test_connection_close_releases_pending_state_and_admits_reader() -> None:
     assert locks.acquire("reader", LockLevel.SHARED) is False
     locks.close("writer")
     assert locks.acquire("reader", LockLevel.SHARED)
+
+
+def test_failed_pending_and_exclusive_attempts_preserve_existing_state() -> None:
+    locks = ProcessLockModel()
+    assert locks.acquire("writer", LockLevel.SHARED)
+    assert locks.acquire("writer", LockLevel.RESERVED)
+    assert locks.acquire("reader", LockLevel.SHARED)
+    assert locks.acquire("writer", LockLevel.PENDING)
+    assert locks.acquire("writer", LockLevel.EXCLUSIVE) is False
+    assert locks.level("writer") == LockLevel.PENDING
+    assert locks.level("reader") == LockLevel.SHARED
+
+
+def test_exclusive_downgrade_releases_writer_reservation() -> None:
+    locks = ProcessLockModel()
+    assert locks.acquire("writer", LockLevel.SHARED)
+    assert locks.acquire("writer", LockLevel.RESERVED)
+    assert locks.acquire("writer", LockLevel.PENDING)
+    assert locks.acquire("writer", LockLevel.EXCLUSIVE)
+    assert locks.check_reserved() is True
+    locks.unlock("writer", LockLevel.SHARED)
+    assert locks.level("writer") == LockLevel.SHARED
+    assert locks.check_reserved() is False
+    assert locks.acquire("reader", LockLevel.SHARED)
+
+
+def test_reacquiring_current_lock_level_is_idempotent() -> None:
+    locks = ProcessLockModel()
+    assert locks.acquire("reader", LockLevel.SHARED)
+    assert locks.acquire("reader", LockLevel.SHARED)
+    assert locks.acquire("writer", LockLevel.SHARED)
+    assert locks.acquire("writer", LockLevel.RESERVED)
+    assert locks.acquire("writer", LockLevel.RESERVED)

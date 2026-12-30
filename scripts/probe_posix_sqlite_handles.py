@@ -15,7 +15,7 @@ from pathlib import Path
 
 def open_regular_at(directory_fd: int, name: str, *, create: bool = False) -> int:
     """Open one regular-file leaf relative to a retained directory descriptor."""
-    if not name or name in {".", ".."} or "/" in name or "\\\\" in name:
+    if not name or name in {".", ".."} or "/" in name or "\\" in name:
         raise ValueError("Only a single path-component filename is allowed")
 
     flags = os.O_RDWR | getattr(os, "O_CLOEXEC", 0)
@@ -39,7 +39,10 @@ def write_all_at(descriptor: int, data: bytes, offset: int = 0) -> None:
     view = memoryview(data)
     written = 0
     while written < len(view):
-        count = os.pwrite(descriptor, view[written:], offset + written)
+        try:
+            count = os.pwrite(descriptor, view[written:], offset + written)
+        except InterruptedError:
+            continue
         if count <= 0:
             raise OSError("Short write while exercising retained descriptor")
         written += count
@@ -50,7 +53,12 @@ def read_exact_at(descriptor: int, amount: int, offset: int = 0) -> bytes:
     chunks: list[bytes] = []
     remaining = amount
     while remaining:
-        chunk = os.pread(descriptor, remaining, offset + amount - remaining)
+        try:
+            chunk = os.pread(
+                descriptor, remaining, offset + amount - remaining
+            )
+        except InterruptedError:
+            continue
         if not chunk:
             raise OSError("Unexpected EOF while exercising retained descriptor")
         chunks.append(chunk)

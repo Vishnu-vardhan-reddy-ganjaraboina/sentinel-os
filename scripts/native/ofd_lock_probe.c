@@ -19,7 +19,8 @@
 int sentinel_ofd_try_lock(int fd, int64_t start, int64_t length, int exclusive) {
     struct flock lock = {0};
 
-    if (start < 0 || length < 0 || (int64_t)(off_t)start != start ||
+    if ((exclusive != 0 && exclusive != 1) || start < 0 || length < 0 ||
+        (int64_t)(off_t)start != start ||
         (int64_t)(off_t)length != length) {
         errno = EINVAL;
         return -1;

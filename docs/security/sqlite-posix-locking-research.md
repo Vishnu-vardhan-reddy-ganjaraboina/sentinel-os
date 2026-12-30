@@ -230,3 +230,49 @@ uncoordinated opens/closes for the locked inode, or use a different locking
 primitive with semantics appropriate to the platform. This test is specific
 to traditional POSIX process-associated record locks and must not be
 generalized to OFD locks, flock, Windows byte-range locks, or every filesystem.
+
+## Linux OFD-lock assessment (research only)
+
+Linux open-file-description (OFD) locks are a credible alternative to
+traditional process-associated record locks for a Linux-specific experiment.
+The Linux `F_OFD_SETLK`, `F_OFD_SETLKW`, and `F_OFD_GETLK` operations
+associate locks with an open file description. They are available since Linux
+3.15, are inherited across `fork()` through the shared open-file description,
+and are released only when the last descriptor referring to that open-file
+description is closed. This avoids the traditional rule where closing any
+descriptor for the inode drops all of the process's traditional record locks.
+See the Linux man-pages description of OFD locks:
+https://man7.org/linux/man-pages/man2/F_OFD_SETLK.2const.html
+
+Important constraints prevent treating OFD locks as a drop-in fix:
+
+- OFD locks are Linux-specific in deployed kernels and are not a portable
+  POSIX/macOS/Windows solution.
+- Locks taken through the same open file description are compatible with
+  themselves; therefore separate logical SQLite connections that need to
+  conflict must not accidentally share one open file description for their
+  independently owned lock state.
+- Different open file descriptions can conflict, including within one process.
+  The VFS must still aggregate local SQLite connection state and implement
+  the SQLite lock protocol correctly.
+- OFD locks conflict with traditional record locks, including those taken by
+  the same process. Mixing lock families on SQLite lock bytes is unsafe.
+- The Linux kernel does not perform deadlock detection for OFD locks.
+- OFD locks do not solve pathname races, inode reuse, file replacement,
+  SQLite result-code mapping, rollback-journal state transitions, or WAL
+  shared-memory coordination.
+- The `struct flock` ABI and `fcntl()` command constants must be handled by
+  a native, architecture-correct implementation; do not guess binary packing
+  in Python or assume one layout across 32-bit and 64-bit ABIs.
+
+A Linux-only prototype should therefore be a separate experiment with
+capability detection and explicit failure when OFD locks are unavailable. It
+must test independent open descriptions, duplicated descriptors, fork
+inheritance, last-close release, interactions with traditional locks, and
+cross-process contention. It must not be used for macOS or Windows and must
+not be mixed with the existing `lockf` probe on the same lock ranges.
+
+This assessment does not authorize changing SQLite's production locking
+backend. First validate the selected SQLite build's VFS assumptions and
+whether a custom VFS can safely use OFD locks without violating its same-
+process inode bookkeeping contract.

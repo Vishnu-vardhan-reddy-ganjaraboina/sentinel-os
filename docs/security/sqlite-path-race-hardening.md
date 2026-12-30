@@ -162,3 +162,30 @@ SQLite library can register a VFS for the SQLite instance embedded in Python.
 
 All three reports correctly state that no secure VFS is registered or verified.
 The probe results are capability data, not proof of TOCTOU protection.
+
+## Native integration decision gate
+
+The 2026-12-30 CI evidence rules out relying exclusively on
+`sqlite3.Connection.enable_load_extension()` for the current three-platform
+matrix. Before writing the VFS, evaluate these implementation shapes:
+
+| Option | Advantage | Blocking proof required |
+|---|---|---|
+| Replace stdlib `sqlite3` with a maintained native SQLite binding that exposes VFS registration | Binding and VFS can share one SQLite instance on every platform | Confirm supported Python 3.13 wheels/builds, VFS API coverage, encryption compatibility, and safe handle-relative file operations |
+| Ship a custom CPython extension that owns the SQLite connection and VFS | Full control over SQLite instance and file I/O | Build/ABI matrix, Python packaging, SQLite updates, concurrency, WAL, backup and recovery tests |
+| Keep stdlib `sqlite3` and load a VFS extension | Smallest migration on builds with extension loading | Not sufficient as the sole strategy: current macOS CI build lacks the extension-loading API |
+
+Do not register a VFS with a separately loaded system SQLite and assume it
+affects Python's stdlib connection. Do not use a wrapper VFS whose `xOpen`
+delegates the untrusted path to the default VFS after validation.
+
+The decision must include the encrypted SQLite memory path: the selected
+binding must preserve the existing encryption-at-rest guarantees and must not
+silently create an unencrypted fallback database. The control-plane audit store
+and general storage backend must use one reviewed connection factory.
+
+No option is selected by this document. The next implementation task is a
+minimal native proof-of-concept that opens a temporary database, confirms the
+custom VFS is the one selected by the same SQLite instance executing SQL, and
+exercises create/read/write/lock/WAL/checkpoint/close. Only after that proof
+should either production backend be migrated.

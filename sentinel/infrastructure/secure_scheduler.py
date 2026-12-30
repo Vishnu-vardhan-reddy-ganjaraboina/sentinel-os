@@ -100,7 +100,7 @@ class SecureSchedulerRuntimeService(Service):
             # Never retry an occurrence whose side effect may have started.
             connection.execute(
                 "UPDATE scheduled_occurrences SET status='uncertain' "
-                "WHERE status IN ('running', 'cancel_requested')"
+                "WHERE status='running'"
             )
             connection.execute(
                 "UPDATE scheduled_occurrences SET status='denied' "

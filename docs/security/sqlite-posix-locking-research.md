@@ -348,3 +348,26 @@ open descriptor, protect against inode reuse, coordinate across processes,
 or implement SQLite's Unix VFS locking protocol. In particular, a production
 registry must tie identity lifetime to retained descriptors and account for
 fork, close, and process teardown before relying on `(st_dev, st_ino)`.
+
+## Descriptor-retaining inode registry experiment
+
+The experimental inode registry now has an opt-in `attach_descriptor()`
+operation. It obtains identity with `fstat()`, duplicates the caller's
+descriptor, verifies the duplicate's identity, and retains one duplicate per
+inode entry. Additional logical connections sharing that identity reuse the
+entry. The retained duplicate is closed when the final logical connection
+detaches.
+
+Tests cover caller descriptor closure, unlink while retained, final-detach
+closure, duplicate connection rejection, non-regular descriptors, and invalid
+connection identities. This demonstrates inode pinning for the registry
+entry's lifetime, not secure path opening or a production lock protocol.
+
+Critical limitation: the retained duplicate shares the same open file
+description as the caller's descriptor. It prevents the inode from being
+reclaimed while attached, but does not prevent unrelated descriptors from
+being opened and closed for the inode. Therefore it does not cure the
+traditional POSIX close-any-descriptor lock-release behavior. The registry
+also has no cross-process state and must not be inherited as a valid
+multi-process coordinator after `fork()`. Production use would require
+explicit fork invalidation/reinitialization and native locking integration.

@@ -1154,7 +1154,8 @@ class SecureWorkflowRuntimeService(Service):
                         recorder.record_in_transaction(connection, event)
                         connection.execute(
                             "INSERT INTO workflow_history "
-                            "(run_id, owner_id, operation, resource, fingerprint, created_at) "
+                            "(run_id, owner_id, operation, resource, "
+                            "fingerprint, created_at) "
                             "VALUES (?, ?, ?, ?, ?, ?)",
                             (
                                 run_id,
@@ -1166,7 +1167,8 @@ class SecureWorkflowRuntimeService(Service):
                             ),
                         )
                         connection.execute(
-                            "INSERT INTO workflow_runs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                            "INSERT INTO workflow_runs "
+                            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) "
                             "ON CONFLICT(run_id) DO UPDATE SET status=excluded.status, "
                             "completed_steps=excluded.completed_steps, "
                             "updated_at=excluded.updated_at, task_id=excluded.task_id",
@@ -1191,7 +1193,8 @@ class SecureWorkflowRuntimeService(Service):
                 with closing(self._connect()) as connection, connection:
                     connection.execute(
                         "INSERT INTO workflow_history "
-                        "(run_id, owner_id, operation, resource, fingerprint, created_at) "
+                        "(run_id, owner_id, operation, resource, "
+                        "fingerprint, created_at) "
                         "VALUES (?, ?, ?, ?, ?, ?)",
                         (
                             run_id,
@@ -1240,7 +1243,8 @@ class SecureWorkflowRuntimeService(Service):
                     recorder.record_in_transaction(connection, event)
                     connection.execute(
                         "INSERT INTO workflow_history "
-                        "(run_id, owner_id, operation, resource, fingerprint, created_at) "
+                        "(run_id, owner_id, operation, resource, "
+                        "fingerprint, created_at) "
                         "VALUES (?, ?, ?, ?, ?, ?)",
                         (run_id, identity.id, operation, resource, fingerprint, _now()),
                     )
@@ -1254,7 +1258,8 @@ class SecureWorkflowRuntimeService(Service):
                 with closing(self._connect()) as connection, connection:
                     connection.execute(
                         "INSERT INTO workflow_history "
-                        "(run_id, owner_id, operation, resource, fingerprint, created_at) "
+                        "(run_id, owner_id, operation, resource, "
+                        "fingerprint, created_at) "
                         "VALUES (?, ?, ?, ?, ?, ?)",
                         (run_id, identity.id, operation, resource, fingerprint, _now()),
                     )

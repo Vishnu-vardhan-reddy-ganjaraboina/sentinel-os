@@ -479,3 +479,31 @@ def test_registry_rejects_use_after_fork_and_closes_child_duplicate(tmp_path) ->
             os.close(write_fd)
         registry.detach(identity, "parent-connection")
         os.close(descriptor)
+
+
+def test_detach_close_failure_preserves_registry_ownership(tmp_path, monkeypatch) -> None:
+    path = tmp_path / "close-failure.sqlite"
+    path.write_bytes(b"db")
+    descriptor = os.open(path, os.O_RDONLY)
+    registry = InodeLockRegistry()
+    identity = registry.attach_descriptor(descriptor, "connection")
+    retained = registry._entries[identity].retained_descriptor
+    assert retained is not None
+    real_close = os.close
+
+    def fail_retained_close(fd: int) -> None:
+        if fd == retained:
+            raise OSError("simulated close failure")
+        real_close(fd)
+
+    monkeypatch.setattr(os, "close", fail_retained_close)
+    try:
+        with pytest.raises(OSError, match="simulated close failure"):
+            registry.detach(identity, "connection")
+        assert registry.snapshot(identity) == {}
+        assert registry._entries[identity].connections == {"connection"}
+        assert registry._entries[identity].retained_descriptor == retained
+    finally:
+        monkeypatch.setattr(os, "close", real_close)
+        registry.detach(identity, "connection")
+        os.close(descriptor)

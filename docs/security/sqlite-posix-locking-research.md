@@ -38,6 +38,38 @@ exact constants and algorithms against the SQLite source version shipped by
 the selected binding, and account for compile-time and platform-specific
 locking variants.
 
+## Source-level algorithm details verified
+
+A review of SQLite's Unix VFS `unixLock()`, `unixUnlock()`,
+`unixCheckReservedLock()`, and `unixFileLock()` in the cited
+`src/os_unix.c` source adds important detail to the summary above:
+
+- To acquire `SHARED`, the implementation first obtains a read lock on the
+  pending byte. It then read-locks one randomly selected byte in the shared
+  byte range and releases the pending-byte lock. It does not simply hold a
+  read lock across the entire 510-byte range for each reader.
+- To acquire `RESERVED`, it takes a write lock on the reserved byte.
+- Before an exclusive upgrade, it takes a write lock on the pending byte.
+  That blocks new shared-lock attempts while existing readers may continue.
+  It then requests a write lock over the complete shared byte range.
+- SQLite's in-process inode bookkeeping tracks aggregate lock state and the
+  number of shared users. It rejects an exclusive upgrade while another
+  connection in the same process still has a shared lock.
+- The unlock path only releases the process-level shared lock when the
+  in-process shared-user count reaches zero. It also defers closing some file
+  descriptors while locks remain, because closing an arbitrary descriptor for
+  the inode can drop process-associated POSIX record locks.
+- `unixCheckReservedLock()` first checks SQLite's in-process inode lock state.
+  If no local reserved-or-higher lock is known and process-lock optimization
+  does not apply, it uses `fcntl(F_GETLK)` against the reserved byte to detect
+  a conflicting lock held by another process.
+
+This confirms that a correct implementation is more than a per-connection
+state enum plus `lockf`: it requires inode-wide process bookkeeping, careful
+descriptor lifecycle management, and OS-level lock probing. The exact
+implementation also contains platform and compile-time variants, so these
+observations must not be generalized to every Unix-like VFS.
+
 ## POSIX record-lock ownership hazard
 
 The current probe uses `fcntl.lockf` (POSIX record locks). These locks are

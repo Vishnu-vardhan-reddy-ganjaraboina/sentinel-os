@@ -277,7 +277,9 @@ def test_workflow_state_and_audit_roll_back_together_on_audit_failure(
     def fail_audit(*args: object, **kwargs: object) -> None:
         raise OSError("injected audit transaction failure")
 
-    monkeypatch.setattr(secure_runtime.audit, "record_in_transaction", fail_audit)
+    monkeypatch.setattr(
+        secure_runtime.audit, "record_in_transaction", fail_audit
+    )
 
     with pytest.raises(OSError, match="injected audit transaction failure"):
         service._update_run(

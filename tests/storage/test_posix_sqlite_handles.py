@@ -161,3 +161,25 @@ def test_open_regular_at_create_is_exclusive(tmp_path: Path) -> None:
     finally:
         os.close(directory_fd)
 
+@pytest.mark.skipif(os.name != "posix", reason="POSIX positional descriptor I/O")
+def test_write_all_at_fails_closed_on_zero_progress(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    descriptor = os.open(tmp_path / "zero-write", os.O_CREAT | os.O_RDWR, 0o600)
+    monkeypatch.setattr(os, "pwrite", lambda _fd, _data, _offset: 0)
+    try:
+        with pytest.raises(OSError, match="Short write"):
+            write_all_at(descriptor, b"must-not-succeed")
+    finally:
+        os.close(descriptor)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX positional descriptor I/O")
+def test_read_exact_at_fails_closed_on_unexpected_eof(tmp_path: Path) -> None:
+    descriptor = os.open(tmp_path / "empty-read", os.O_CREAT | os.O_RDONLY, 0o600)
+    try:
+        with pytest.raises(OSError, match="Unexpected EOF"):
+            read_exact_at(descriptor, 1)
+    finally:
+        os.close(descriptor)
+

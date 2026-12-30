@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import ctypes
 import errno
-import fcntl
 import os
 import platform
 
@@ -40,6 +39,10 @@ def try_ofd_lock(
     descriptor: int, start: int, length: int, *, exclusive: bool
 ) -> bool:
     """Attempt a non-blocking OFD byte-range lock."""
+    import fcntl
+
+    import fcntl
+
     setlk, _ = _commands()
     if start < 0 or length < 0:
         raise ValueError("Lock range start and length must be non-negative")

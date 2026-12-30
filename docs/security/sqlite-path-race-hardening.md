@@ -100,3 +100,30 @@ notably, some macOS SQLite builds omit it. Therefore:
 
 This constraint must be resolved in CI for Windows, macOS, and Linux before
 selecting runtime-loadable VFS as the production integration.
+
+## VFS correctness and review references
+
+The SQLite VFS is not merely an alternate pathname validator. Its `xOpen`
+method creates an `sqlite3_file` object, and the associated
+`sqlite3_io_methods` implement reads, writes, truncation, synchronization,
+locking, shared-memory access, and close behavior. A wrapper that validates a
+path and then delegates the open to the default VFS retains the original race
+and does not meet the required property.
+
+The implementation review must use the SQLite API documentation for:
+
+- [VFS interface](https://www.sqlite.org/c3ref/vfs.html)
+- [VFS architecture and implementation](https://www.sqlite.org/vfs.html)
+- [File I/O methods](https://www.sqlite.org/c3ref/io_methods.html)
+- [Database file corresponding to a journal](https://www.sqlite.org/c3ref/database_file_object.html)
+
+The Python runtime integration must be checked against the
+[Python sqlite3 extension-loading documentation](https://docs.python.org/3/library/sqlite3.html#sqlite3.Connection.enable_load_extension).
+That documentation explicitly warns that loadable-extension support is not
+available in every build, including some platform SQLite builds.
+
+For Windows, the VFS review must reason about directory-component replacement
+as well as the final file component. Opening a final path with a reparse-point
+flag does not by itself establish that all parent components were traversed
+without redirection. The implementation must use a defensible handle-relative
+or ACL-protected traversal strategy and demonstrate it in native race tests.

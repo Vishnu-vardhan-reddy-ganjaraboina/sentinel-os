@@ -72,6 +72,19 @@ class InodeLockRegistry:
         self._entries: dict[FileIdentity, _InodeEntry] = {}
         self._mutex = RLock()
         self._owner_pid = os.getpid()
+        if hasattr(os, "register_at_fork"):
+            os.register_at_fork(after_in_child=self._close_inherited_descriptors)
+
+    def _close_inherited_descriptors(self) -> None:
+        """Close registry-owned duplicates in a fork child without locking."""
+        for entry in self._entries.values():
+            descriptor = entry.retained_descriptor
+            if descriptor is not None:
+                try:
+                    os.close(descriptor)
+                except OSError:
+                    pass
+                entry.retained_descriptor = None
 
     def attach(self, identity: FileIdentity, connection: str) -> None:
         """Register a connection against one verified file identity."""

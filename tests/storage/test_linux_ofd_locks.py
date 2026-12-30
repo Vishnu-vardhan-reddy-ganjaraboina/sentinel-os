@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import fcntl
 import os
 import subprocess
 import sys
@@ -86,6 +85,8 @@ def test_last_duplicate_close_releases_ofd_lock(tmp_path: Path) -> None:
 
 
 def test_ofd_locks_conflict_with_traditional_record_locks(tmp_path: Path) -> None:
+    import fcntl
+
     path = tmp_path / "ofd-posix-interaction"
     descriptor = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
     try:

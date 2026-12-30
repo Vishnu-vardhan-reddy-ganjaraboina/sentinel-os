@@ -220,3 +220,48 @@ extension or use a maintained native binding that provides those guarantees.
 References:
 - APSW VFS interface: https://rogerbinns.github.io/apsw/vfs.html
 - APSW VFS example: https://rogerbinns.github.io/apsw/example.html
+
+## APSW implementation feasibility review (2026-12-30)
+
+The APSW API review confirms that a Python subclass can return a custom file
+object from `VFS.xOpen()`; the returned object can override the file operations
+rather than inheriting the default VFS file implementation. APSW documents the
+relevant `VFSFile` operations, including read, write, truncate, sync, size,
+locking, unlock, reserved-lock checks, and close. The inherited default
+implementation also supplies WAL shared-memory support, but a fully custom
+file object must explicitly account for the shared-memory contract rather than
+assuming that it is inherited.
+
+This makes a Python-level implementation technically possible as an
+experimental prototype. It does not establish that Python's standard file
+APIs can provide the required cross-platform security property. In particular,
+the implementation still needs to demonstrate:
+
+- Race-resistant traversal of every parent directory component on Windows,
+  including replacement/reparse-point attacks, with handles retained for the
+  complete file lifetime.
+- Equivalent secure creation and opening for WAL, SHM, journal, temporary, and
+  delete-on-close files.
+- Correct cross-process SQLite locking and WAL shared-memory behavior when
+  file operations are backed by retained OS handles.
+- Full-write/full-read, durability, crash-recovery, and error semantics for
+  every custom file operation.
+- A fail-closed behavior when any required handle-relative primitive or
+  identity check is unavailable.
+
+No native C/C++ extension or native build/package infrastructure currently
+exists in the repository tree. Therefore, do not introduce a partial native
+extension or a Python wrapper that delegates any untrusted open to the default
+VFS. The next safe implementation step is a narrowly scoped APSW file-object
+prototype that uses retained OS handles and is tested independently of the
+production backends. It must begin with POSIX directory-descriptor-relative
+open semantics and a Windows handle-relative design review; it must not be
+promoted to production until the Windows parent-component threat is solved and
+the complete SQLite file contract passes adversarial tests.
+
+The API review used the APSW VFS and example documentation:
+- https://rogerbinns.github.io/apsw/vfs.html
+- https://rogerbinns.github.io/apsw/example.html
+
+These documents establish the extension points, not the security of any
+implementation built on them.

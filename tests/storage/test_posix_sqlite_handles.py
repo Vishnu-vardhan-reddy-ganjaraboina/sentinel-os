@@ -45,7 +45,7 @@ def test_open_regular_at_rejects_symlink(tmp_path: Path) -> None:
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX descriptor-relative probe")
-@pytest.mark.parametrize("name", ["", ".", "..", "../escape", "subdir/file", r"a\\b"])
+@pytest.mark.parametrize("name", ["", ".", "..", "../escape", "subdir/file", r"a\b"])
 def test_open_regular_at_rejects_non_leaf_names(tmp_path: Path, name: str) -> None:
     directory_fd = os.open(tmp_path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
     try:

@@ -1344,6 +1344,7 @@ def test_cancelled_schedule_can_rebind_only_to_finish_pending_cancellation(
         )
         assert cancelled_schedule is not None
         assert cancelled_schedule.status == "cancelled"
+        assert schedule.schedule_id not in scheduler._tokens  # noqa: SLF001
     finally:
         scheduler.shutdown()
 

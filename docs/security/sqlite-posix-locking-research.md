@@ -432,3 +432,22 @@ retrying close after an ambiguous EINTR can risk closing a descriptor that has
 already been released and reused. The production native layer must define
 close-error handling per platform and must not assume this Python test fully
 models kernel close semantics.
+
+## Inode registry fork and close-failure behavior
+
+The registry now records its creating PID and rejects operations from a
+different PID. On POSIX runtimes supporting `register_at_fork`, the child
+callback closes registry-owned duplicated descriptors and clears those
+descriptor fields without acquiring the inherited registry mutex. The child
+must construct a fresh registry; inherited logical lock state is not reused.
+
+Final detach now closes the retained descriptor before removing the final
+connection or inode entry. If close raises, the connection and entry remain
+registered so cleanup can be diagnosed or retried. Tests cover child-side
+use rejection, child duplicate closure, parent descriptor survival, and
+simulated close failure.
+
+This is defensive lifecycle handling for the research model, not a complete
+fork-safe VFS. The callback cannot make arbitrary application-level SQLite
+connections safe after fork, and descriptor close behavior still needs
+platform-specific validation. No OS lock is acquired by this registry.

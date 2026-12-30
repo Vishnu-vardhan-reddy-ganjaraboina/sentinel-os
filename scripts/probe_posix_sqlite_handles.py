@@ -87,6 +87,48 @@ def sync_descriptor(descriptor: int) -> None:
     os.fsync(descriptor)
 
 
+
+def try_lock_region(
+    descriptor: int, start: int, length: int, *, exclusive: bool
+) -> bool:
+    """Try a non-blocking POSIX byte-range lock on a retained descriptor.
+
+    This is a primitive probe only. It does not implement SQLite's complete
+    locking protocol or its platform-specific lock ownership semantics.
+    """
+    if os.name != "posix":
+        raise RuntimeError("POSIX byte-range locks are required")
+    if start < 0 or length < 0:
+        raise ValueError("Lock range start and length must be non-negative")
+
+    import fcntl
+
+    operation = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
+    try:
+        fcntl.lockf(
+            descriptor,
+            operation | fcntl.LOCK_NB,
+            length,
+            start,
+            os.SEEK_SET,
+        )
+    except BlockingIOError:
+        return False
+    return True
+
+
+def unlock_region(descriptor: int, start: int, length: int) -> None:
+    """Release a POSIX byte-range lock held through a retained descriptor."""
+    if os.name != "posix":
+        raise RuntimeError("POSIX byte-range locks are required")
+    if start < 0 or length < 0:
+        raise ValueError("Lock range start and length must be non-negative")
+
+    import fcntl
+
+    fcntl.lockf(descriptor, fcntl.LOCK_UN, length, start, os.SEEK_SET)
+
+
 def exercise_retained_descriptor(directory: str | Path) -> dict[str, object]:
     """Demonstrate descriptor identity surviving a leaf-name replacement."""
     if os.name != "posix" or not hasattr(os, "O_NOFOLLOW"):

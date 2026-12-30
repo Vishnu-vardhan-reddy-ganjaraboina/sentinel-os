@@ -823,10 +823,18 @@ class SecureSchedulerRuntimeService(Service):
             return allowed
 
     def _dispatch_occurrence(self, session_token: str, run_id: str) -> str:
-        """Resolve a rejected dispatch from the workflow's durable lifecycle."""
-        if self._workflows.dispatch(session_token, run_id):
-            return "running"
-        status = self._workflows.lifecycle_status(run_id)
+        """Resolve dispatch errors from the workflow's durable lifecycle."""
+        try:
+            if self._workflows.dispatch(session_token, run_id):
+                return "running"
+        except Exception:
+            # Dispatch may fail after the worker has already been admitted.
+            # Never convert that ambiguous outcome into a pre-execution denial.
+            pass
+        try:
+            status = self._workflows.lifecycle_status(run_id)
+        except Exception:
+            return "uncertain"
         if status is None:
             return "uncertain"
         value = status.value
@@ -839,8 +847,8 @@ class SecureSchedulerRuntimeService(Service):
             "waiting_for_approval",
         }:
             return value
-        # A rejected dispatch with a non-terminal state (for example, queued)
-        # has no reliable proof that execution did or did not start.
+        # A rejected or errored dispatch with a non-terminal state (for
+        # example, queued) cannot prove that execution did or did not start.
         return "uncertain"
 
     def _reconcile_running(self) -> None:

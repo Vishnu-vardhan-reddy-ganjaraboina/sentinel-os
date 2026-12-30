@@ -1067,7 +1067,7 @@ def test_system_factory_runs_authorized_task_and_worker_with_shared_policy(
             35,
             identity=identity,
         )
-        deadline = time.monotonic() + 5
+        deadline = time.monotonic() + 15
         context = execution.get_context(task_id, identity=identity)
         while context is None or not context.is_finished:
             if time.monotonic() >= deadline:

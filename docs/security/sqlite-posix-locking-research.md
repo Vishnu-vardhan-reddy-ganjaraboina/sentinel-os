@@ -1,0 +1,120 @@
+# SQLite POSIX Locking Research
+
+## Status
+
+Research only. The repository's POSIX byte-range lock helpers are diagnostic
+primitives, not an implementation of SQLite's Unix VFS locking protocol.
+They must not be wired into a production SQLite connection.
+
+## SQLite lock protocol facts
+
+SQLite's Unix VFS uses five logical database lock levels:
+
+- `NONE` / `UNLOCKED`
+- `SHARED`
+- `RESERVED`
+- `PENDING`
+- `EXCLUSIVE`
+
+The normal upward transitions are:
+
+- `UNLOCKED -> SHARED`
+- `SHARED -> RESERVED`
+- `SHARED -> PENDING -> EXCLUSIVE`
+- `RESERVED -> PENDING -> EXCLUSIVE`
+- `PENDING -> EXCLUSIVE`
+
+The Unix implementation uses byte-range locks at the conventional offsets:
+`PENDING_BYTE = 0x40000000`, `RESERVED_BYTE = PENDING_BYTE + 1`,
+`SHARED_FIRST = PENDING_BYTE + 2`, and a 510-byte shared range. A shared
+lock is coordinated through the pending byte and a read lock in the shared
+range. A reserved lock takes an exclusive lock on the reserved byte. A pending
+lock prevents new shared-lock acquisition while existing readers drain.
+Exclusive locking requires the shared range to become exclusively lockable.
+
+These are implementation details of SQLite's Unix locking method, not a
+portable cross-platform locking ABI. Before implementing a VFS, verify the
+exact constants and algorithms against the SQLite source version shipped by
+the selected binding, and account for compile-time and platform-specific
+locking variants.
+
+## POSIX record-lock ownership hazard
+
+The current probe uses `fcntl.lockf` (POSIX record locks). These locks are
+process-associated, not independent per file descriptor. In particular,
+closing *any* descriptor for a file can release process-associated record
+locks held by that process on that file. Consequently:
+
+- Two SQLite connections in one process cannot be modeled as independent
+  lock owners by issuing unrelated `lockf` calls on their descriptors.
+- A naïve descriptor-per-connection implementation can release another
+  connection's locks when one descriptor closes.
+- Cross-process contention tests alone do not establish correct
+  same-process multi-connection behavior.
+- A correct Unix implementation needs per-file/inode bookkeeping and
+  coordinated lock transitions, not merely a wrapper around `lockf`.
+
+The repository test
+`tests/storage/test_posix_sqlite_handles.py::test_record_locks_are_not_per_descriptor_within_one_process`
+captures this behavior: a second descriptor opened by the same process can
+change the process's lock state, and closing that descriptor releases the
+process-associated lock. This is a deliberate guard against treating the
+primitive as a per-connection lock.
+
+## Required coordinator responsibilities
+
+Any future Unix VFS lock layer must prove all of the following before
+integration:
+
+1. Identify the underlying file consistently across connections, including
+   hard-link and path-replacement cases covered by the threat model.
+2. Maintain per-file shared state for every open SQLite connection in the
+   process, with explicit connection membership and held lock level.
+3. Coordinate the process's aggregate POSIX locks so that closing or
+   downgrading one connection cannot release another connection's protection.
+4. Serialize local lock-state transitions and correctly handle cross-process
+   non-blocking lock conflicts.
+5. Implement SQLite's upgrade, pending, exclusive retry, downgrade, and
+   reserved-lock-check behavior with correct SQLite result-code mapping.
+6. Clean up connection and inode state on close, failed opens, fork/process
+   lifecycle changes, and exceptional paths.
+7. Test multiple connections in one process as well as multiple processes;
+   include descriptor close ordering and lock-upgrade races.
+
+A process-local coordinator is necessary but not sufficient: it must be
+combined with the exact cross-process locking algorithm used by the selected
+SQLite platform VFS. The POSIX probe's random-access file helpers do not
+provide this coordinator.
+
+## WAL boundary
+
+Rollback-journal locking is only part of the VFS contract. WAL additionally
+requires correct shared-memory mapping and locking semantics. Do not claim
+WAL support based on main-database byte-range lock tests. Validate the
+selected SQLite version's shared-memory contract and cross-process behavior
+separately.
+
+## Current repository evidence
+
+The research probe and tests establish only these facts:
+
+- The platform accepts the tested POSIX byte-range lock operations.
+- An exclusive lock in one process blocks an incompatible lock in another.
+- Unlocking allows the competing process to proceed.
+- POSIX record locks are process-associated and descriptor close behavior can
+  affect locks held by the same process.
+
+They do **not** establish a complete SQLite `xLock`, `xUnlock`, or
+`xCheckReservedLock` implementation; WAL shared-memory support; Windows
+locking; macOS-specific locking variants; or production path-race protection.
+
+## References
+
+- SQLite Unix VFS source, `src/os_unix.c`: [Chromium source mirror](https://chromium.googlesource.com/external/github.com/sqlite/sqlite/+/refs/heads/master-journal-temp-files/src/os_unix.c)
+- SQLite lock-byte definitions in `src/os.h`: [Chromium source mirror](https://chromium.googlesource.com/external/github.com/sqlite/sqlite/+/refs/heads/changegroup-add-change/src/os.h)
+- SQLite VFS interface: https://www.sqlite.org/c3ref/vfs.html
+- SQLite file I/O methods: https://www.sqlite.org/c3ref/io_methods.html
+
+The source mirrors above are explanatory references, not a substitute for
+reviewing the exact SQLite source revision embedded by the selected APSW or
+other native binding build.

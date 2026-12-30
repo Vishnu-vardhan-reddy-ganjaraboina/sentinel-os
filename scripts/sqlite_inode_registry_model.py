@@ -152,14 +152,14 @@ class InodeLockRegistry:
         self._ensure_process_owner()
         with self._mutex:
             entry = self._entry(identity, connection)
+            if len(entry.connections) == 1 and entry.retained_descriptor is not None:
+                # Preserve the final connection and entry if close fails, so
+                # callers can diagnose or retry cleanup without losing ownership.
+                os.close(entry.retained_descriptor)
+                entry.retained_descriptor = None
             entry.locks.close(connection)
             entry.connections.remove(connection)
             if not entry.connections:
-                # Close before removing the entry so a close failure remains
-                # visible and the retained descriptor can be retried at shutdown.
-                if entry.retained_descriptor is not None:
-                    os.close(entry.retained_descriptor)
-                    entry.retained_descriptor = None
                 del self._entries[identity]
 
     def snapshot(self, identity: FileIdentity) -> dict[str, LockLevel]:

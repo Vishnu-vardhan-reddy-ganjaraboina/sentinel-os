@@ -262,6 +262,45 @@ def test_workflow_definition_binding_is_atomic_across_runtime_instances(
     assert key not in services[loser_index]._specs
 
 
+def test_workflow_state_and_audit_roll_back_together_on_audit_failure(
+    secure_runtime: SecureRuntimeFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = secure_runtime.application.workflows
+    spec = _spec()
+    service.register(secure_runtime.session.token, spec)
+    prepared = service.prepare(
+        secure_runtime.session.token, spec.workflow_id, spec.version
+    )
+    before_events = len(secure_runtime.audit.events)
+
+    def fail_audit(*args: object, **kwargs: object) -> None:
+        raise OSError("injected audit transaction failure")
+
+    monkeypatch.setattr(secure_runtime.audit, "record_in_transaction", fail_audit)
+
+    with pytest.raises(OSError, match="injected audit transaction failure"):
+        service._update_run(
+            prepared.run_id, WorkflowRunStatus.RUNNING, None
+        )
+
+    current = service.get_run(secure_runtime.session.token, prepared.run_id)
+    assert current == prepared
+    assert len(secure_runtime.audit.events) == before_events
+    with closing(sqlite3.connect(secure_runtime.database)) as connection:
+        row = connection.execute(
+            "SELECT status FROM workflow_runs WHERE run_id=?",
+            (prepared.run_id,),
+        ).fetchone()
+        history_count = connection.execute(
+            "SELECT COUNT(*) FROM workflow_history WHERE run_id=? "
+            "AND operation='workflow.run.running'",
+            (prepared.run_id,),
+        ).fetchone()[0]
+    assert row == (WorkflowRunStatus.QUEUED.value,)
+    assert history_count == 0
+
+
 def test_secure_workflow_rejects_callback_payloads_and_scopes_state(
     secure_runtime: SecureRuntimeFixture,
 ) -> None:

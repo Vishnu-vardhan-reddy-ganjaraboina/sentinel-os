@@ -72,6 +72,7 @@ class InodeLockRegistry:
         self._entries: dict[FileIdentity, _InodeEntry] = {}
         self._mutex = RLock()
         self._owner_pid = os.getpid()
+        self._shutdown_started = False
         if hasattr(os, "register_at_fork"):
             os.register_at_fork(after_in_child=self._close_inherited_descriptors)
 
@@ -92,7 +93,7 @@ class InodeLockRegistry:
             raise TypeError("identity must be a FileIdentity")
         if not isinstance(connection, str) or not connection:
             raise ValueError("Connection identity must be a non-empty string")
-        self._ensure_process_owner()
+        self._ensure_active()
         with self._mutex:
             entry = self._entries.get(identity)
             if entry is not None and connection in entry.connections:
@@ -114,7 +115,7 @@ class InodeLockRegistry:
         """
         if not isinstance(connection, str) or not connection:
             raise ValueError("Connection identity must be a non-empty string")
-        self._ensure_process_owner()
+        self._ensure_active()
         identity = FileIdentity.from_descriptor(descriptor)
         retained = os.dup(descriptor)
         try:
@@ -147,7 +148,7 @@ class InodeLockRegistry:
         self, identity: FileIdentity, connection: str, target: LockLevel
     ) -> bool:
         """Apply a logical transition for an attached connection."""
-        self._ensure_process_owner()
+        self._ensure_active()
         with self._mutex:
             entry = self._entry(identity, connection)
             return entry.locks.acquire(connection, target)
@@ -156,13 +157,13 @@ class InodeLockRegistry:
         self, identity: FileIdentity, connection: str, target: LockLevel
     ) -> None:
         """Downgrade or release one attached connection."""
-        self._ensure_process_owner()
+        self._ensure_active()
         with self._mutex:
             self._entry(identity, connection).locks.unlock(connection, target)
 
     def detach(self, identity: FileIdentity, connection: str) -> None:
         """Release a connection's logical state and remove empty inode entry."""
-        self._ensure_process_owner()
+        self._ensure_active()
         with self._mutex:
             entry = self._entry(identity, connection)
             if len(entry.connections) == 1 and entry.retained_descriptor is not None:
@@ -177,10 +178,35 @@ class InodeLockRegistry:
 
     def snapshot(self, identity: FileIdentity) -> dict[str, LockLevel]:
         """Return the current logical lock snapshot for one inode."""
-        self._ensure_process_owner()
+        self._ensure_active()
         with self._mutex:
             entry = self._entries.get(identity)
             return {} if entry is None else entry.locks.snapshot()
+
+    def close(self) -> None:
+        """Close retained descriptors and permanently shut down the registry."""
+        self._ensure_process_owner()
+        with self._mutex:
+            self._shutdown_started = True
+            errors: list[OSError] = []
+            for entry in self._entries.values():
+                descriptor = entry.retained_descriptor
+                if descriptor is None:
+                    continue
+                try:
+                    os.close(descriptor)
+                except OSError as error:
+                    errors.append(error)
+                else:
+                    entry.retained_descriptor = None
+            if errors:
+                raise errors[0]
+            self._entries.clear()
+
+    def _ensure_active(self) -> None:
+        self._ensure_process_owner()
+        if self._shutdown_started:
+            raise RuntimeError("InodeLockRegistry is shutting down or closed")
 
     def _ensure_process_owner(self) -> None:
         """Reject use after fork; child processes must create a fresh registry."""

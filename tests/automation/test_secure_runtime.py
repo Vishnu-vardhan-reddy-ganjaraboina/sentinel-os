@@ -940,3 +940,107 @@ def test_scheduler_claim_is_atomic_across_runtime_instances(
     assert len(occurrences) == 1
     assert occurrences[0].status == WorkflowRunStatus.COMPLETED.value
     assert secure_runtime.calls == ["effect"]
+
+
+def test_scheduler_approval_occurrence_resumes_only_once_concurrently(
+    secure_runtime: SecureRuntimeFixture,
+) -> None:
+    base_policy = secure_runtime.application.action_policy
+    resolver = secure_runtime.application.identity_resolver
+    assert base_policy is not None
+    assert resolver is not None
+    rules = tuple(
+        ActionRule(
+            rule.action_type,
+            rule.operation,
+            risk=(
+                ActionRisk.HIGH
+                if rule.operation == "schedule:trigger@1"
+                else rule.risk
+            ),
+            resource=rule.resource,
+            resource_prefix=rule.resource_prefix,
+            argument_schema=rule.argument_schema,
+            permission=rule.permission,
+        )
+        for rule in base_policy.rules
+    )
+    policy = ActionPolicy(
+        secure_runtime.security.security_manager,
+        rules,
+        audit_recorder=secure_runtime.audit,
+        approval_verifier=secure_runtime.approvals,
+    )
+    scheduler = SecureSchedulerRuntimeService(
+        secure_runtime.application.workflows,
+        secure_runtime.security,
+        policy,
+        secure_runtime.database,
+    )
+    spec = _spec()
+    secure_runtime.application.workflows.register(
+        secure_runtime.session.token, spec
+    )
+    schedule = scheduler.create(
+        secure_runtime.session.token,
+        spec.workflow_id,
+        spec.version,
+        1,
+    )
+    with closing(sqlite3.connect(secure_runtime.database)) as connection, connection:
+        connection.execute(
+            "UPDATE secure_schedules SET next_run_at=? WHERE schedule_id=?",
+            (
+                (datetime.now(UTC) - timedelta(milliseconds=500)).isoformat(),
+                schedule.schedule_id,
+            ),
+        )
+
+    assert scheduler.run_due_once() == 1
+    waiting = scheduler.list_occurrences(
+        secure_runtime.session.token, schedule.schedule_id
+    )
+    assert len(waiting) == 1
+    assert waiting[0].status == "waiting_for_approval"
+    action = scheduler.occurrence_action(
+        secure_runtime.session.token, waiting[0].occurrence_id
+    )
+    approval = policy.request_approval(secure_runtime.owner, action)
+    request = secure_runtime.approvals.pending_requests(secure_runtime.approver)[0]
+    secure_runtime.approvals.decide(
+        request.approval_id,
+        secure_runtime.approver,
+        approved=True,
+    )
+
+    barrier = Barrier(2)
+
+    def resume_once() -> bool:
+        barrier.wait(timeout=5)
+        try:
+            result = scheduler.resume_occurrence(
+                secure_runtime.session.token,
+                waiting[0].occurrence_id,
+                approval,
+            )
+        except ValueError:
+            return False
+        return result.status == "running"
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = tuple(pool.map(lambda _: resume_once(), range(2)))
+
+    assert sum(results) == 1
+    deadline = time.monotonic() + 3
+    occurrences = scheduler.list_occurrences(
+        secure_runtime.session.token, schedule.schedule_id
+    )
+    while occurrences[0].status == "running":
+        if time.monotonic() >= deadline:
+            raise AssertionError("approved occurrence did not finish")
+        time.sleep(0.01)
+        occurrences = scheduler.list_occurrences(
+            secure_runtime.session.token, schedule.schedule_id
+        )
+    assert occurrences[0].status == WorkflowRunStatus.COMPLETED.value
+    assert secure_runtime.calls == ["effect"]

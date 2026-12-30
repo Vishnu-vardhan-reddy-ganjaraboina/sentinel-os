@@ -511,7 +511,9 @@ def test_detach_close_failure_preserves_registry_ownership(
         os.close(descriptor)
 
 
-def test_registry_close_releases_descriptors_and_rejects_new_operations(tmp_path) -> None:
+def test_registry_close_releases_descriptors_and_rejects_new_operations(
+    tmp_path,
+) -> None:
     path = tmp_path / "registry-shutdown.sqlite"
     path.write_bytes(b"db")
     descriptor = os.open(path, os.O_RDONLY)

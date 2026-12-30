@@ -54,6 +54,7 @@ class FileIdentity:
 class _InodeEntry:
     locks: ProcessLockModel = field(default_factory=ProcessLockModel)
     connections: set[str] = field(default_factory=set)
+    retained_descriptor: int | None = None
 
 
 class InodeLockRegistry:
@@ -87,6 +88,42 @@ class InodeLockRegistry:
                 self._entries[identity] = entry
             entry.connections.add(connection)
 
+    def attach_descriptor(self, descriptor: int, connection: str) -> FileIdentity:
+        """Attach a connection and retain one duplicate descriptor per inode.
+
+        The duplicate pins the inode while any registry connection remains
+        attached. It does not prevent other code from opening and closing the
+        same inode, and therefore does not protect traditional POSIX locks
+        from their process-associated close semantics.
+        """
+        identity = FileIdentity.from_descriptor(descriptor)
+        retained = os.dup(descriptor)
+        try:
+            # Verify the duplicate still names the same inode before storing it.
+            if FileIdentity.from_descriptor(retained) != identity:
+                raise OSError("Descriptor identity changed while duplicating")
+            with self._mutex:
+                entry = self._entries.get(identity)
+                if entry is not None and connection in entry.connections:
+                    raise ValueError("Connection is already attached to this file")
+                if any(
+                    connection in other.connections
+                    for other in self._entries.values()
+                ):
+                    raise ValueError("Connection is already attached to another file")
+                if entry is None:
+                    entry = _InodeEntry(retained_descriptor=retained)
+                    self._entries[identity] = entry
+                    retained = -1
+                elif entry.retained_descriptor is None:
+                    entry.retained_descriptor = retained
+                    retained = -1
+                entry.connections.add(connection)
+            return identity
+        finally:
+            if retained >= 0:
+                os.close(retained)
+
     def acquire(
         self, identity: FileIdentity, connection: str, target: LockLevel
     ) -> bool:
@@ -110,6 +147,9 @@ class InodeLockRegistry:
             entry.connections.remove(connection)
             if not entry.connections:
                 del self._entries[identity]
+                if entry.retained_descriptor is not None:
+                    os.close(entry.retained_descriptor)
+                    entry.retained_descriptor = None
 
     def snapshot(self, identity: FileIdentity) -> dict[str, LockLevel]:
         """Return the current logical lock snapshot for one inode."""

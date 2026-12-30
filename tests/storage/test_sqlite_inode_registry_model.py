@@ -362,12 +362,20 @@ def test_descriptor_attachment_rejects_empty_connection_before_duplication(
 
 
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="requires POSIX fork")
-def test_registry_rejects_reuse_in_child_after_fork() -> None:
+def test_registry_rejects_reuse_in_child_even_if_mutex_was_locked_at_fork() -> None:
     registry = InodeLockRegistry()
     identity = FileIdentity(10, 900)
     registry.attach(identity, "parent-connection")
     read_fd, write_fd = os.pipe()
-    child = os.fork()
+
+    # Simulate fork while another thread owns the registry mutex. The child
+    # inherits a permanently locked mutex, so PID validation must happen first.
+    registry._mutex.acquire()
+    try:
+        child = os.fork()
+    finally:
+        registry._mutex.release()
+
     if child == 0:
         try:
             os.close(read_fd)

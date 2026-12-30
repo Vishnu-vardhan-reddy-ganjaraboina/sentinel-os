@@ -7,8 +7,9 @@ commands without inheriting isolated-worker resource limits.
 
 from __future__ import annotations
 
+import ctypes
 import os
-from typing import Any
+from typing import Any, cast
 
 
 class WindowsProcessTreeJob:
@@ -17,11 +18,10 @@ class WindowsProcessTreeJob:
     def __init__(self, pid: int) -> None:
         if os.name != "nt":
             raise OSError("Windows Job Objects are only available on Windows.")
-        import ctypes
         from ctypes import wintypes
 
         self._ctypes = ctypes
-        self._kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        self._kernel32 = cast(Any, ctypes).WinDLL("kernel32", use_last_error=True)
         kernel32 = self._kernel32
         kernel32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
         kernel32.CreateJobObjectW.restype = wintypes.HANDLE
@@ -98,10 +98,10 @@ class WindowsProcessTreeJob:
             raise
 
     def _error(self, message: str) -> OSError:
-        return OSError(self._ctypes.get_last_error(), message)
+        return OSError(cast(Any, self._ctypes).get_last_error(), message)
 
     def _resume_primary_thread(self, pid: int) -> None:
-        ctypes = self._ctypes
+        ctypes_api = cast(Any, self._ctypes)
         from ctypes import wintypes
 
         kernel32 = self._kernel32

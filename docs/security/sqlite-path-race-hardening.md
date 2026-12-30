@@ -127,3 +127,16 @@ as well as the final file component. Opening a final path with a reparse-point
 flag does not by itself establish that all parent components were traversed
 without redirection. The implementation must use a defensible handle-relative
 or ACL-protected traversal strategy and demonstrate it in native race tests.
+
+## Runtime probe execution
+
+CI invokes `python -m scripts.probe_sqlite_vfs_runtime` on each native
+operating-system runner before the platform-specific test steps. The probe
+prints the Python/SQLite runtime versions, SQLite compile options, and whether
+the Python connection can enable extension loading. It explicitly reports that
+no secure VFS is registered or verified.
+
+The probe is diagnostic only. A successful extension-loading capability result
+is not an acceptance criterion for the VFS itself; the native extension still
+needs to be built, loaded from a trusted package location, selected by the
+connection, and validated under adversarial tests.

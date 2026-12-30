@@ -504,7 +504,7 @@ def test_scheduler_claims_one_occurrence_under_concurrent_workers(
         secure_runtime.session.token,
         spec.workflow_id,
         spec.version,
-        1,
+        60,
     )
     with closing(sqlite3.connect(secure_runtime.database)) as connection, connection:
         connection.execute(

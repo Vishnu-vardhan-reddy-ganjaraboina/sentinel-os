@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import errno
 import os
 import platform
 import shutil
@@ -86,9 +87,9 @@ def test_native_bridge_rejects_negative_ranges(
     descriptor = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
     try:
         assert native_probe.sentinel_ofd_try_lock(descriptor, -1, 1, 1) == -1
-        assert ctypes.get_errno() != 0
+        assert ctypes.get_errno() == errno.EINVAL
         assert native_probe.sentinel_ofd_unlock(descriptor, 0, -1) == -1
-        assert ctypes.get_errno() != 0
+        assert ctypes.get_errno() == errno.EINVAL
     finally:
         os.close(descriptor)
 
@@ -149,6 +150,18 @@ def test_native_bridge_duplicated_descriptor_lifetime(
             os.close(descriptor)
         if duplicate >= 0:
             os.close(duplicate)
+
+
+def test_native_bridge_rejects_invalid_lock_mode(
+    native_probe: ctypes.CDLL, tmp_path: Path
+) -> None:
+    path = tmp_path / "native-ofd-invalid-mode"
+    descriptor = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        assert native_probe.sentinel_ofd_try_lock(descriptor, 0, 1, 2) == -1
+        assert ctypes.get_errno() == errno.EINVAL
+    finally:
+        os.close(descriptor)
 
 
 def test_native_bridge_rejects_invalid_descriptor(

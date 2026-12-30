@@ -50,6 +50,12 @@ jobs:
           python -B -m pytest tests/execution/test_bubblewrap_profile.py::test_bubblewrap_generated_profile_executes_worker_from_readonly_snapshot -q -p no:cacheprovider -p no:cov --junitxml=/tmp/sentinel-bubblewrap.xml
           python -c "import xml.etree.ElementTree as ET; root = ET.parse('/tmp/sentinel-bubblewrap.xml').getroot(); assert not root.findall('.//skipped'), 'Bubblewrap integration was skipped'"
 
+      - name: Require native Linux OFD lock bridge evidence
+        if: runner.os == 'Linux'
+        run: |
+          python -B -m pytest tests/storage/test_native_ofd_lock_probe.py -q -p no:cacheprovider -p no:cov --junitxml=/tmp/sentinel-ofd-native.xml
+          python -c "import xml.etree.ElementTree as ET; root = ET.parse('/tmp/sentinel-ofd-native.xml').getroot(); assert not root.findall('.//skipped'), 'Native OFD bridge tests must not be skipped on Linux'"
+
       - name: Run Ruff
         if: runner.os == 'Linux'
         run: ruff check sentinel tests scripts

@@ -870,7 +870,9 @@ class IsolatedWorker:
                 raise ProcessError("Worker returned an invalid protocol response.")
             if not response["ok"]:
                 raise ProcessError("Worker execution failed.")
-            result = response.get("result")
+            if "result" not in response:
+                raise ProcessError("Worker returned an invalid protocol response.")
+            result = response["result"]
         except ExecutionTimeoutError:
             policy.record_outcome(
                 identity, action, succeeded=False, detail="timeout", approval=approval

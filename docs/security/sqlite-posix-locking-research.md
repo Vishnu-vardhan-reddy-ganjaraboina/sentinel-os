@@ -276,3 +276,23 @@ This assessment does not authorize changing SQLite's production locking
 backend. First validate the selected SQLite build's VFS assumptions and
 whether a custom VFS can safely use OFD locks without violating its same-
 process inode bookkeeping contract.
+
+## Linux OFD probe and fork test status
+
+The isolated `scripts/probe_linux_ofd_locks.py` research probe currently
+issues `F_OFD_SETLK` through libc using a ctypes representation of the
+64-bit Linux `struct flock` ABI. The implementation is intentionally
+restricted to 64-bit Linux and is not a portable binding. Its companion
+tests cover independently opened descriptions, duplicated descriptors,
+last-close release, conflict with traditional record locks, and
+cross-process contention. A fork test additionally checks that the inherited
+descriptor refers to the same open file description while a separately
+opened descriptor remains conflicting.
+
+These tests validate only the tested Linux kernel/filesystem/ABI combination.
+They do not establish behavior on every architecture, filesystem, container
+runtime, or kernel version. The ctypes structure and numeric command constants
+must be replaced or independently verified against native headers for each
+supported ABI before production use. A production implementation should
+prefer a compiled binding using the platform headers and explicit compile-time
+checks, not infer ABI compatibility from pointer width alone.

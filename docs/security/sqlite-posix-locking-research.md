@@ -184,3 +184,20 @@ according to the platform's locking rules. The model does not handle inode
 reuse after the last descriptor closes, hard-link security policy, fork,
 cross-process coordination, or actual lock syscalls. It must not be used as a
 replacement for SQLite's Unix inode bookkeeping or connected to VFS callbacks.
+
+## Descriptor-derived file identity experiment
+
+`FileIdentity.from_descriptor()` now derives the registry key from
+`os.fstat()` on an already-open descriptor and rejects descriptors that do
+not identify regular files. Tests verify that two hard links to the same
+regular file produce the same identity and therefore share one logical
+registry entry.
+
+This is intentionally narrow evidence. The method does not retain or duplicate
+the descriptor, prevent the file from being unlinked, prevent inode reuse
+after all references are closed, or secure the path used to obtain the
+descriptor. The caller must still open the file through a separately reviewed
+race-resistant path procedure and retain the descriptor for the lifetime
+required by the eventual locking design. The hard-link test establishes
+identity grouping on the test filesystem only; it does not define whether
+hard links should be allowed by the production threat model.

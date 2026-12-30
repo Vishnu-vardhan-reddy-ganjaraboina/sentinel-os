@@ -57,6 +57,10 @@ def exercise_vfs() -> dict[str, object]:
                 rows = list(connection.execute("SELECT value FROM probe"))
                 if rows != [("vfs-routing-ok",)]:
                     raise RuntimeError("SQLite VFS probe read-back mismatch")
+                wal_file_opened = any(
+                    filename.endswith("-wal")
+                    for filename in opened_files
+                )
                 connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
             finally:
                 connection.close()
@@ -68,6 +72,7 @@ def exercise_vfs() -> dict[str, object]:
             "connection_open_vfs": connection_vfs,
             "xopen_calls": len(opened_files),
             "opened_file_names": opened_files,
+            "wal_file_opened_through_vfs": wal_file_opened,
             "wal_checkpoint_exercised": True,
             "secure_path_protection": False,
             "warning": (

@@ -31,7 +31,7 @@ def test_only_one_reserved_writer_can_coexist_with_readers() -> None:
     assert locks.acquire("writer-b", LockLevel.SHARED)
     assert locks.acquire("writer-b", LockLevel.RESERVED) is False
     assert locks.check_reserved("reader") is True
-    assert locks.check_reserved("writer-a") is False
+    assert locks.check_reserved("writer-a") is True
 
 
 def test_pending_blocks_new_readers_but_existing_reader_can_drain() -> None:

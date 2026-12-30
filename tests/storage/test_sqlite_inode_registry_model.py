@@ -13,12 +13,17 @@ def test_connections_with_same_inode_share_lock_compatibility() -> None:
     identity = FileIdentity(10, 100)
     registry.attach(identity, "writer")
     registry.attach(identity, "reader")
+    registry.attach(identity, "new-reader")
 
     assert registry.acquire(identity, "writer", LockLevel.SHARED)
     assert registry.acquire(identity, "writer", LockLevel.RESERVED)
     assert registry.acquire(identity, "reader", LockLevel.SHARED)
     assert registry.acquire(identity, "writer", LockLevel.PENDING)
-    assert registry.acquire(identity, "new-reader", LockLevel.SHARED) is False if False else True
+    assert registry.acquire(identity, "new-reader", LockLevel.SHARED) is False
+    assert registry.snapshot(identity) == {
+        "writer": LockLevel.PENDING,
+        "reader": LockLevel.SHARED,
+    }
 
 
 def test_distinct_inode_identities_do_not_interfere() -> None:

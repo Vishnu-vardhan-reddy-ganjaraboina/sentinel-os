@@ -416,3 +416,19 @@ This does not make arbitrary Python objects or native descriptors fork-safe;
 it only prevents this model from entering its inherited lock state in the
 child. The production design still needs an explicit at-fork and descriptor
 ownership policy.
+
+## Retained descriptor close failure semantics
+
+The registry's final detach now attempts to close its retained descriptor
+before removing the final logical connection or deleting the inode entry. If
+the close operation raises, the connection and descriptor ownership remain
+recorded so cleanup can be retried and the failure is observable. A regression
+test injects a one-time close failure and verifies that a second detach closes
+the descriptor and removes the entry.
+
+This is a model-level exception-safety guarantee. Python's `os.close()`
+behavior after an interrupted system call can be platform-sensitive; blindly
+retrying close after an ambiguous EINTR can risk closing a descriptor that has
+already been released and reused. The production native layer must define
+close-error handling per platform and must not assume this Python test fully
+models kernel close semantics.

@@ -472,3 +472,19 @@ This is an experimental Python lifecycle model. It does not guarantee
 async-signal-safe fork cleanup or native OS lock correctness, and production
 shutdown must coordinate outstanding SQLite connections before closing
 handles.
+
+## Fork-child registry cleanup
+
+The registry's `register_at_fork(after_in_child=...)` callback now closes
+its inherited retained descriptors without taking the inherited mutex, clears
+the child's copied registry entries, and marks the child copy shut down.
+This avoids retaining registry-owned duplicate descriptors in a child that
+must not reuse the parent's logical state. The callback intentionally does
+not alter the parent's descriptors: descriptor-table changes after fork are
+process-local, and the parent continues to own its original entries.
+
+A regression test verifies the child sees its retained descriptor closed and
+cannot call registry shutdown, while the parent's retained descriptor remains
+valid and can still be detached normally. This callback is Python-level
+best-effort cleanup, not an async-signal-safe native at-fork primitive; it
+does not close application-owned SQLite descriptors or reconcile kernel locks.

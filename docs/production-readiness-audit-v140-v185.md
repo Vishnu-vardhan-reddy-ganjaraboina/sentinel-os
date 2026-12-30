@@ -110,8 +110,9 @@ threat model, production-storage guide, or workflow definitions:
    tests remain open.
 4. **macOS resource containment:** no verified enforceable worker physical
    memory limit is documented.
-5. **Legacy operational database migration:** a verified workflow/scheduler
-   migration utility is required.
+5. **Legacy operational database migration:** a migration utility and regression
+   tests exist. A backed-up rehearsal against representative real legacy data,
+   operator sign-off, and recovery verification remain before rollout.
 6. **Identity:** MFA/passkeys and device-bound session lifecycle remain open.
 7. **Key lifecycle:** rotation, revocation, backup and recovery workflows
    remain open.
@@ -142,7 +143,7 @@ The recommended dependency order is:
 4. Complete identity, key lifecycle, owner-scoped memory recovery and audit
    anchoring.
 5. Complete plugin trust/revocation UX, endpoint registry integrity and
-   operational migration.
+   operational migration rehearsal.
 6. Complete AI/voice and desktop/accessibility acceptance against real devices
    and providers.
 7. Add SBOM, secret scanning, signed provenance, release gates, installer,

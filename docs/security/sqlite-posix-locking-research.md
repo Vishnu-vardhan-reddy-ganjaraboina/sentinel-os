@@ -213,3 +213,20 @@ cross-process contention. In particular, detaching the final logical
 connection and reclaiming its entry is only safe for this model; a production
 coordinator must tie registry reclamation to the actual OS lock and descriptor
 lifetime, not merely to a connection count.
+
+## POSIX unrelated-descriptor close regression test
+
+A focused subprocess test now demonstrates the traditional POSIX record-lock
+hazard directly: the parent process acquires an exclusive byte-range lock
+through one descriptor; a child process cannot acquire the same range; then
+the parent closes a second, otherwise unrelated descriptor for the same inode.
+The child can then acquire the range even though the original locking
+descriptor remains open.
+
+This confirms that retaining only the descriptor that performed the lock is
+not sufficient when any other code in the process may open and close the same
+file. A production design must centralize descriptor ownership and prevent
+uncoordinated opens/closes for the locked inode, or use a different locking
+primitive with semantics appropriate to the platform. This test is specific
+to traditional POSIX process-associated record locks and must not be
+generalized to OFD locks, flock, Windows byte-range locks, or every filesystem.

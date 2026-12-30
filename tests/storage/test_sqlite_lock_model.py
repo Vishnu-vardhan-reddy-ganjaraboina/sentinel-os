@@ -115,3 +115,48 @@ def test_concurrent_shared_acquisitions_are_serialized() -> None:
     assert len(results) == 8
     assert all(results)
     assert len(locks.snapshot()) == 8
+
+
+def test_second_writer_cannot_enter_pending_while_first_is_reserved() -> None:
+    locks = ProcessLockModel()
+    assert locks.acquire("writer-a", LockLevel.SHARED)
+    assert locks.acquire("writer-a", LockLevel.RESERVED)
+    assert locks.acquire("writer-b", LockLevel.SHARED)
+    assert locks.acquire("writer-b", LockLevel.PENDING) is False
+
+
+def test_reserved_check_reports_any_connection_holding_reserved_or_higher() -> None:
+    locks = ProcessLockModel()
+    assert locks.acquire("writer", LockLevel.SHARED)
+    assert locks.acquire("writer", LockLevel.RESERVED)
+    assert locks.check_reserved() is True
+    assert locks.check_reserved("writer") is True
+
+
+def test_exclusive_cannot_be_acquired_without_pending() -> None:
+    locks = ProcessLockModel()
+    assert locks.acquire("writer", LockLevel.SHARED)
+    assert locks.acquire("writer", LockLevel.RESERVED)
+    with pytest.raises(LockTransitionError, match="PENDING"):
+        locks.acquire("writer", LockLevel.EXCLUSIVE)
+
+
+def test_pending_connection_cannot_be_downgraded_to_shared_then_reenter() -> None:
+    locks = ProcessLockModel()
+    assert locks.acquire("writer", LockLevel.SHARED)
+    assert locks.acquire("writer", LockLevel.RESERVED)
+    assert locks.acquire("writer", LockLevel.PENDING)
+    locks.unlock("writer", LockLevel.SHARED)
+    assert locks.level("writer") == LockLevel.SHARED
+    assert locks.acquire("reader", LockLevel.SHARED)
+    assert locks.check_reserved() is False
+
+
+def test_connection_close_releases_pending_state_and_admits_reader() -> None:
+    locks = ProcessLockModel()
+    assert locks.acquire("writer", LockLevel.SHARED)
+    assert locks.acquire("writer", LockLevel.RESERVED)
+    assert locks.acquire("writer", LockLevel.PENDING)
+    assert locks.acquire("reader", LockLevel.SHARED) is False
+    locks.close("writer")
+    assert locks.acquire("reader", LockLevel.SHARED)

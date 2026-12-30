@@ -792,7 +792,9 @@ def test_fork_child_cleanup_handles_multiple_retained_descriptors(tmp_path) -> N
             os.close(descriptor)
 
 
-def test_registry_close_retries_multiple_descriptor_failures(tmp_path, monkeypatch) -> None:
+def test_registry_close_retries_multiple_descriptor_failures(
+    tmp_path, monkeypatch
+) -> None:
     registry = InodeLockRegistry()
     caller_descriptors: list[int] = []
     retained_descriptors: list[int] = []

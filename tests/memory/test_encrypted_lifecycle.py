@@ -181,3 +181,41 @@ def test_schema_v2_migration_is_idempotent(tmp_path):
     assert lifecycle.migrate() == 2
     assert backend.get("sentinel:memory:schema_version") == "2"
     backend.close()
+
+def test_key_rotation_rolls_back_all_writes_when_backend_write_fails(tmp_path, monkeypatch):
+    backend = SQLiteBackend(tmp_path / "rotation-rollback.db")
+    old_key = EncryptedStorageBackend.generate_key()
+    new_key = EncryptedStorageBackend.generate_key()
+    encrypted = EncryptedStorageBackend(backend, old_key)
+    encrypted.set("a", "alpha")
+    encrypted.set("b", "beta")
+    original_set = backend.set
+    writes = 0
+
+    def fail_on_second_rotation_write(key, value):
+        nonlocal writes
+        writes += 1
+        if writes == 2:
+            raise RuntimeError("simulated rotation write failure")
+        original_set(key, value)
+
+    monkeypatch.setattr(backend, "set", fail_on_second_rotation_write)
+    with pytest.raises(RuntimeError, match="simulated rotation write failure"):
+        encrypted.rotate_key(new_key)
+
+    monkeypatch.setattr(backend, "set", original_set)
+    assert encrypted.get("a") == "alpha"
+    assert encrypted.get("b") == "beta"
+    with pytest.raises(ValueError, match="failed authentication"):
+        EncryptedStorageBackend(backend, new_key).get("a")
+    backend.close()
+
+
+def test_key_rotation_rejects_non_ascii_key_consistently(tmp_path):
+    backend = SQLiteBackend(tmp_path / "rotation-invalid-key.db")
+    encrypted = EncryptedStorageBackend(
+        backend, EncryptedStorageBackend.generate_key()
+    )
+    with pytest.raises(ValueError, match="valid URL-safe Fernet key"):
+        encrypted.rotate_key("clé-non-ascii")
+    backend.close()

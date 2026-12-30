@@ -206,8 +206,23 @@ class SecureSchedulerRuntimeService(Service):
         record = self.get(session_token, schedule_id)
         if record is None or record.owner_id != identity.id:
             raise PermissionError("schedule is unavailable to this principal.")
-        if record.status != "needs_rebind":
-            raise ValueError("only a schedule requiring rebind can be rebound.")
+        pending_cancellation = False
+        if record.status == "cancelled":
+            with closing(self._connect()) as connection, connection:
+                pending_cancellation = (
+                    connection.execute(
+                        "SELECT 1 FROM scheduled_occurrences "
+                        "WHERE schedule_id=? AND status='cancel_requested' LIMIT 1",
+                        (schedule_id,),
+                    ).fetchone()
+                    is not None
+                )
+        if record.status != "needs_rebind" and not (
+            record.status == "cancelled" and pending_cancellation
+        ):
+            raise ValueError(
+                "only a schedule requiring rebind or pending cancellation can be rebound."
+            )
         fingerprint = self._workflows.workflow_fingerprint(
             session_token, record.workflow_id, record.workflow_version
         )
@@ -219,7 +234,13 @@ class SecureSchedulerRuntimeService(Service):
 
         def bind() -> ScheduleRecord:
             self._record(identity, action, "schedule_rebound")
-            updated_record = self._replace_record(record, status="active")
+            # A cancelled schedule may be rebound solely to finish durable
+            # cancellation requests; it must never become active again.
+            updated_record = (
+                record
+                if record.status == "cancelled"
+                else self._replace_record(record, status="active")
+            )
             self._tokens[schedule_id] = session_token
             return updated_record
 

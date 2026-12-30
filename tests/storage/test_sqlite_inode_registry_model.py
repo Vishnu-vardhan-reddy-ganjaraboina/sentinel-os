@@ -147,3 +147,48 @@ def test_file_identity_from_descriptor_rejects_invalid_fd() -> None:
 def test_file_identity_from_descriptor_rejects_non_integer_fd() -> None:
     with pytest.raises(TypeError, match="integer"):
         FileIdentity.from_descriptor("not-a-file-descriptor")  # type: ignore[arg-type]
+
+
+def test_same_inode_aliases_share_registry_lock_state(tmp_path) -> None:
+    import os
+
+    original = tmp_path / "database.sqlite"
+    alias = tmp_path / "database-hardlink.sqlite"
+    original.write_bytes(b"db")
+    try:
+        os.link(original, alias)
+    except (OSError, NotImplementedError) as error:
+        pytest.skip(f"Hard links unavailable: {error}")
+
+    first_fd = os.open(original, os.O_RDONLY)
+    second_fd = os.open(alias, os.O_RDONLY)
+    try:
+        first_identity = FileIdentity.from_descriptor(first_fd)
+        alias_identity = FileIdentity.from_descriptor(second_fd)
+        registry = InodeLockRegistry()
+        registry.attach(first_identity, "writer")
+        registry.attach(alias_identity, "reader")
+
+        assert registry.acquire(first_identity, "writer", LockLevel.SHARED)
+        assert registry.acquire(first_identity, "writer", LockLevel.RESERVED)
+        assert registry.acquire(alias_identity, "reader", LockLevel.SHARED)
+        assert registry.acquire(first_identity, "writer", LockLevel.PENDING)
+        assert registry.snapshot(alias_identity) == {
+            "writer": LockLevel.PENDING,
+            "reader": LockLevel.SHARED,
+        }
+    finally:
+        os.close(second_fd)
+        os.close(first_fd)
+
+
+def test_descriptor_close_does_not_change_captured_identity(tmp_path) -> None:
+    import os
+
+    path = tmp_path / "database.sqlite"
+    path.write_bytes(b"db")
+    descriptor = os.open(path, os.O_RDONLY)
+    identity = FileIdentity.from_descriptor(descriptor)
+    os.close(descriptor)
+
+    assert identity == FileIdentity.from_descriptor(os.open(path, os.O_RDONLY))

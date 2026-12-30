@@ -41,8 +41,6 @@ def try_ofd_lock(
     """Attempt a non-blocking OFD byte-range lock."""
     import fcntl
 
-    import fcntl
-
     setlk, _ = _commands()
     if start < 0 or length < 0:
         raise ValueError("Lock range start and length must be non-negative")
@@ -65,6 +63,8 @@ def try_ofd_lock(
 
 def unlock_ofd_region(descriptor: int, start: int, length: int) -> None:
     """Release an OFD byte-range lock."""
+    import fcntl
+
     setlk, _ = _commands()
     if start < 0 or length < 0:
         raise ValueError("Lock range start and length must be non-negative")

@@ -451,3 +451,24 @@ This is defensive lifecycle handling for the research model, not a complete
 fork-safe VFS. The callback cannot make arbitrary application-level SQLite
 connections safe after fork, and descriptor close behavior still needs
 platform-specific validation. No OS lock is acquired by this registry.
+
+## Registry shutdown lifecycle
+
+The experimental inode registry exposes an explicit `close()` operation.
+Shutdown marks the registry unavailable before attempting descriptor cleanup,
+continues closing remaining descriptors after an individual close error, and
+retains failed descriptor ownership so a later `close()` call can retry.
+Successful shutdown clears registry entries and repeated shutdown is
+idempotent.
+
+All ordinary operations check process ownership before acquiring the mutex,
+then recheck shutdown state while holding it. The second check prevents an
+operation that raced with shutdown from passing an earlier active check and
+mutating the registry after shutdown has started. The child-after-fork PID
+check remains outside the mutex to avoid deadlock on an inherited locked
+mutex.
+
+This is an experimental Python lifecycle model. It does not guarantee
+async-signal-safe fork cleanup or native OS lock correctness, and production
+shutdown must coordinate outstanding SQLite connections before closing
+handles.

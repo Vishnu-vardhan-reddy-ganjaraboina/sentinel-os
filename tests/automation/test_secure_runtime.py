@@ -1265,3 +1265,80 @@ def test_uncertain_dispatch_does_not_overwrite_cancel_requested(
     assert occurrences[0].status == "cancel_requested"
     assert occurrences[0].run_id is not None
     assert secure_runtime.calls == []
+
+
+def test_cancelled_schedule_can_rebind_only_to_finish_pending_cancellation(
+    secure_runtime: SecureRuntimeFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = secure_runtime.application.workflows
+    spec = _spec()
+    service.register(secure_runtime.session.token, spec)
+    scheduler = secure_runtime.application.scheduler
+    schedule = scheduler.create(
+        secure_runtime.session.token,
+        spec.workflow_id,
+        spec.version,
+        60,
+    )
+    with closing(sqlite3.connect(secure_runtime.database)) as connection, connection:
+        connection.execute(
+            "INSERT INTO scheduled_occurrences "
+            "(occurrence_id, schedule_id, due_at, status, run_id) "
+            "VALUES (?, ?, ?, 'running', ?)",
+            (
+                "pending-cancel-after-restart",
+                schedule.schedule_id,
+                datetime.now(UTC).isoformat(),
+                "unresolved-run-after-cancel",
+            ),
+        )
+
+    calls: list[str] = []
+
+    def fail_first_cancel(_token: str, run_id: str) -> None:
+        calls.append(run_id)
+        raise RuntimeError("temporary workflow cancellation failure")
+
+    monkeypatch.setattr(service, "cancel", fail_first_cancel)
+    assert scheduler.cancel(secure_runtime.session.token, schedule.schedule_id)
+    assert calls == ["unresolved-run-after-cancel"]
+    assert scheduler.get(secure_runtime.session.token, schedule.schedule_id).status == "cancelled"
+    assert scheduler.list_occurrences(
+        secure_runtime.session.token, schedule.schedule_id
+    )[0].status == "cancel_requested"
+
+    # Simulate process restart: bearer tokens are not retained.
+    scheduler.shutdown()
+    scheduler.initialize()
+    try:
+        rebound = scheduler.rebind(
+            secure_runtime.session.token, schedule.schedule_id
+        )
+        assert rebound.status == "cancelled"
+
+        def finish_cancel(_token: str, run_id: str) -> None:
+            calls.append(run_id)
+
+        monkeypatch.setattr(service, "cancel", finish_cancel)
+        monkeypatch.setattr(
+            service,
+            "lifecycle_status",
+            lambda _run_id: WorkflowRunStatus.CANCELLED,
+        )
+        scheduler._reconcile_running()  # noqa: SLF001
+
+        assert calls == [
+            "unresolved-run-after-cancel",
+            "unresolved-run-after-cancel",
+        ]
+        assert scheduler.list_occurrences(
+            secure_runtime.session.token, schedule.schedule_id
+        )[0].status == "cancelled"
+        assert scheduler.get(
+            secure_runtime.session.token, schedule.schedule_id
+        ).status == "cancelled"
+    finally:
+        scheduler.shutdown()
+
+

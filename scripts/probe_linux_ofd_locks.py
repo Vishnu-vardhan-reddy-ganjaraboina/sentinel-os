@@ -25,8 +25,22 @@ class _Flock(ctypes.Structure):
 
 
 def _commands() -> tuple[int, int]:
-    if sys_platform() != "Linux" or ctypes.sizeof(ctypes.c_void_p) != 8:
-        raise RuntimeError("OFD probe requires a supported 64-bit Linux ABI")
+    machine = platform.machine().lower()
+    if sys_platform() != "Linux" or machine not in {
+        "x86_64",
+        "amd64",
+        "aarch64",
+        "arm64",
+    }:
+        raise RuntimeError("OFD probe requires Linux x86_64 or aarch64")
+    if (
+        ctypes.sizeof(ctypes.c_void_p) != 8
+        or ctypes.sizeof(_Flock) != 32
+        or _Flock.l_start.offset != 8
+        or _Flock.l_len.offset != 16
+        or _Flock.l_pid.offset != 24
+    ):
+        raise RuntimeError("Unsupported Linux struct flock ABI layout")
     # Linux UAPI values from fcntl.h: F_OFD_SETLK and F_OFD_GETLK.
     return 37, 36
 

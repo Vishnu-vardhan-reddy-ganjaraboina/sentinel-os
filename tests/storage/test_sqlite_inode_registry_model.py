@@ -359,3 +359,34 @@ def test_descriptor_attachment_rejects_empty_connection_before_duplication(
         assert registry._entries == {}
     finally:
         os.close(descriptor)
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="requires POSIX fork")
+def test_registry_rejects_reuse_in_child_after_fork() -> None:
+    registry = InodeLockRegistry()
+    identity = FileIdentity(10, 900)
+    registry.attach(identity, "parent-connection")
+    read_fd, write_fd = os.pipe()
+    child = os.fork()
+    if child == 0:
+        try:
+            os.close(read_fd)
+            try:
+                registry.snapshot(identity)
+            except RuntimeError as error:
+                os.write(write_fd, str(error).encode("utf-8"))
+            else:
+                os.write(write_fd, b"registry unexpectedly usable")
+        finally:
+            os.close(write_fd)
+            os._exit(0)
+    os.close(write_fd)
+    try:
+        message = os.read(read_fd, 4096).decode("utf-8")
+        _, status = os.waitpid(child, 0)
+        assert os.waitstatus_to_exitcode(status) == 0
+        assert "cannot be reused after fork" in message
+        assert registry.snapshot(identity) == {}
+    finally:
+        os.close(read_fd)
+        registry.detach(identity, "parent-connection")

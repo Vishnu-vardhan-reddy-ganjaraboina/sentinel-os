@@ -96,6 +96,8 @@ class InodeLockRegistry:
         same inode, and therefore does not protect traditional POSIX locks
         from their process-associated close semantics.
         """
+        if not isinstance(connection, str) or not connection:
+            raise ValueError("Connection identity must be a non-empty string")
         identity = FileIdentity.from_descriptor(descriptor)
         retained = os.dup(descriptor)
         try:

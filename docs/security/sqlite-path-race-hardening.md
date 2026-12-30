@@ -189,3 +189,34 @@ minimal native proof-of-concept that opens a temporary database, confirms the
 custom VFS is the one selected by the same SQLite instance executing SQL, and
 exercises create/read/write/lock/WAL/checkpoint/close. Only after that proof
 should either production backend be migrated.
+
+## APSW prototype findings
+
+APSW is a viable cross-platform VFS integration candidate because it bundles
+SQLite and exposes VFS registration through the same SQLite instance used by
+its connections. Its documented extension points include overriding
+`VFS.xOpen()` and returning a custom `VFSFile`; a VFS can also inherit from
+the platform default implementation.
+
+The current `scripts/probe_apsw_vfs.py` is deliberately only a routing probe:
+it returns `apsw.VFSFile("", name, flags)`, which delegates actual file access
+to the default OS VFS. It proves registration and routing, not secure opening.
+
+A secure APSW implementation must replace that delegation with a file object
+whose OS handles and all SQLite I/O methods implement the required security
+properties. In particular, it must not override only `xOpen` to validate the
+path and then instantiate the default `VFSFile`; that would reopen the path
+through the vulnerable default VFS.
+
+The implementation must preserve the full VFS file contract, including
+locking, shared-memory methods used by WAL, sync, truncation, delete, access,
+temporary files, and crash recovery. A Python-level VFS may be suitable for a
+prototype, but OS handle lifecycle, race-free directory traversal, and Windows
+reparse-point behavior require a reviewed implementation with native tests.
+If APSW's Python extension points cannot expose the required handle-relative
+semantics safely, implement the secure VFS in a native APSW-compatible C/C++
+extension or use a maintained native binding that provides those guarantees.
+
+References:
+- APSW VFS interface: https://rogerbinns.github.io/apsw/vfs.html
+- APSW VFS example: https://rogerbinns.github.io/apsw/example.html

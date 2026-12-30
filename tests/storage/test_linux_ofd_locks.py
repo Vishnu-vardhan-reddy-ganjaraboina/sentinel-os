@@ -158,3 +158,32 @@ def test_fork_inherits_ofd_lock_but_new_open_description_conflicts(
         if write_fd >= 0:
             os.close(write_fd)
         os.close(descriptor)
+
+
+def test_shared_ofd_locks_coexist_and_exclusive_waits(tmp_path: Path) -> None:
+    path = tmp_path / "ofd-shared"
+    first = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+    second = os.open(path, os.O_RDWR)
+    try:
+        assert try_ofd_lock(first, 12288, 1, exclusive=False)
+        assert try_ofd_lock(second, 12288, 1, exclusive=False)
+        assert try_ofd_lock(second, 12288, 1, exclusive=True) is False
+        unlock_ofd_region(first, 12288, 1)
+        assert try_ofd_lock(second, 12288, 1, exclusive=True)
+    finally:
+        os.close(second)
+        os.close(first)
+
+
+def test_invalid_lock_ranges_are_rejected(tmp_path: Path) -> None:
+    path = tmp_path / "ofd-invalid-range"
+    descriptor = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        with pytest.raises(ValueError, match="non-negative"):
+            try_ofd_lock(descriptor, -1, 1, exclusive=True)
+        with pytest.raises(ValueError, match="non-negative"):
+            try_ofd_lock(descriptor, 0, -1, exclusive=True)
+        with pytest.raises(ValueError, match="non-negative"):
+            unlock_ofd_region(descriptor, -1, 1)
+    finally:
+        os.close(descriptor)

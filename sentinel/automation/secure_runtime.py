@@ -1148,7 +1148,9 @@ class SecureWorkflowRuntimeService(Service):
                     try:
                         connection.execute("BEGIN IMMEDIATE")
                         if not recorder.verify_in_transaction(connection):
-                            raise RuntimeError("workflow audit chain verification failed.")
+                            raise RuntimeError(
+                                "workflow audit chain verification failed."
+                            )
                         recorder.record_in_transaction(connection, event)
                         connection.execute(
                             "INSERT INTO workflow_history "

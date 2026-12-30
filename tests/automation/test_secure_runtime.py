@@ -1164,3 +1164,63 @@ def test_scheduler_approval_resume_rejected_dispatch_is_uncertain(
     assert resumed.status == "uncertain"
     assert resumed.run_id is not None
     assert secure_runtime.calls == []
+
+
+def test_uncertain_dispatch_does_not_overwrite_cancel_requested(
+    secure_runtime: SecureRuntimeFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = secure_runtime.application.workflows
+    spec = _spec()
+    service.register(secure_runtime.session.token, spec)
+    scheduler = secure_runtime.application.scheduler
+    schedule = scheduler.create(
+        secure_runtime.session.token,
+        spec.workflow_id,
+        spec.version,
+        1,
+    )
+    with closing(sqlite3.connect(secure_runtime.database)) as connection, connection:
+        connection.execute(
+            "UPDATE secure_schedules SET next_run_at=? WHERE schedule_id=?",
+            (
+                (datetime.now(UTC) - timedelta(milliseconds=500)).isoformat(),
+                schedule.schedule_id,
+            ),
+        )
+
+    dispatch_entered = Event()
+    release_dispatch = Event()
+
+    def rejected_dispatch(_token: str, _run_id: str) -> bool:
+        dispatch_entered.set()
+        assert release_dispatch.wait(3)
+        return False
+
+    monkeypatch.setattr(service, "dispatch", rejected_dispatch)
+    monkeypatch.setattr(
+        service,
+        "lifecycle_status",
+        lambda _run_id: WorkflowRunStatus.QUEUED,
+    )
+    try:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(scheduler.run_due_once)
+            assert dispatch_entered.wait(3)
+            assert scheduler.cancel(
+                secure_runtime.session.token,
+                schedule.schedule_id,
+            )
+            release_dispatch.set()
+            assert future.result(timeout=3) == 1
+    finally:
+        release_dispatch.set()
+
+    occurrences = scheduler.list_occurrences(
+        secure_runtime.session.token,
+        schedule.schedule_id,
+    )
+    assert len(occurrences) == 1
+    assert occurrences[0].status == "cancel_requested"
+    assert occurrences[0].run_id is not None
+    assert secure_runtime.calls == []

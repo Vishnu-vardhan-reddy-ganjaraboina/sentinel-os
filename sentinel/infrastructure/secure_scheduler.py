@@ -221,7 +221,8 @@ class SecureSchedulerRuntimeService(Service):
             record.status == "cancelled" and pending_cancellation
         ):
             raise ValueError(
-                "only a schedule requiring rebind or pending cancellation can be rebound."
+                "only a schedule requiring rebind or pending cancellation "
+                "can be rebound."
             )
         fingerprint = self._workflows.workflow_fingerprint(
             session_token, record.workflow_id, record.workflow_version

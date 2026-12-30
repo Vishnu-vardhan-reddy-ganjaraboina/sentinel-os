@@ -508,7 +508,11 @@ class SecureSchedulerRuntimeService(Service):
                     self._workflows.cancel(token, run.run_id)
                     self._finish_occurrence(occurrence_id, "cancelled", run.run_id)
                     continue
-                self._workflows.dispatch(token, run.run_id)
+                self._finish_occurrence(
+                    occurrence_id,
+                    self._dispatch_occurrence(token, run.run_id),
+                    run.run_id,
+                )
             except ActionPolicyError as exc:
                 if run_id is not None:
                     try:

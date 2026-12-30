@@ -43,9 +43,9 @@ class ProcessLockModel:
 
     def acquire(self, connection: str, target: LockLevel) -> bool:
         """Attempt a legal upward lock transition; return False on conflict."""
-        if not connection:
-            raise ValueError("Connection identity must not be empty")
-        if target not in {
+        if not isinstance(connection, str) or not connection:
+            raise ValueError("Connection identity must be a non-empty string")
+        if not isinstance(target, LockLevel) or target not in {
             LockLevel.SHARED,
             LockLevel.RESERVED,
             LockLevel.PENDING,
@@ -107,7 +107,12 @@ class ProcessLockModel:
 
     def unlock(self, connection: str, target: LockLevel) -> None:
         """Downgrade to SHARED or release to NONE, matching xUnlock shape."""
-        if target not in {LockLevel.NONE, LockLevel.SHARED}:
+        if not isinstance(connection, str) or not connection:
+            raise ValueError("Connection identity must be a non-empty string")
+        if not isinstance(target, LockLevel) or target not in {
+            LockLevel.NONE,
+            LockLevel.SHARED,
+        }:
             raise LockTransitionError("Unlock target must be NONE or SHARED")
         with self._mutex:
             current = self._levels.get(connection, LockLevel.NONE)

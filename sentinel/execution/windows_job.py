@@ -101,7 +101,6 @@ class WindowsProcessTreeJob:
         return OSError(cast(Any, self._ctypes).get_last_error(), message)
 
     def _resume_primary_thread(self, pid: int) -> None:
-        ctypes_api = cast(Any, self._ctypes)
         from ctypes import wintypes
 
         kernel32 = self._kernel32

@@ -140,3 +140,25 @@ The probe is diagnostic only. A successful extension-loading capability result
 is not an acceptance criterion for the VFS itself; the native extension still
 needs to be built, loaded from a trusted package location, selected by the
 connection, and validated under adversarial tests.
+
+## CI runtime probe results (2026-12-30)
+
+The cross-platform CI run for commit `3c5589c0d9a954feef469ccc21ecec8effcb3bac`
+completed successfully on Ubuntu, Windows, and macOS. The captured runtime
+reports showed:
+
+| Runner | Python | SQLite | Extension loading |
+|---|---:|---:|---|
+| Ubuntu | 3.13.18 | 3.46.1 | Available |
+| Windows | 3.13.17 | 3.50.4 | Available |
+| macOS arm64 | 3.13.17 | 3.50.4 | Unavailable |
+
+The macOS result is concrete evidence that a runtime-loadable extension cannot
+be the only supported integration strategy for the current CI Python build.
+The implementation must either package a supported native binding that owns
+the SQLite instance and its VFS on macOS, or provide a separately validated
+Python/SQLite distribution with extension support. Do not assume the system
+SQLite library can register a VFS for the SQLite instance embedded in Python.
+
+All three reports correctly state that no secure VFS is registered or verified.
+The probe results are capability data, not proof of TOCTOU protection.

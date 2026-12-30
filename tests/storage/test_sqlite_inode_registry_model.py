@@ -66,3 +66,41 @@ def test_detach_releases_connection_and_reclaims_empty_entry() -> None:
 def test_file_identity_rejects_invalid_values(device: object, inode: object) -> None:
     with pytest.raises(ValueError):
         FileIdentity(device, inode)  # type: ignore[arg-type]
+
+
+def test_failed_attach_does_not_leave_empty_inode_entry() -> None:
+    registry = InodeLockRegistry()
+    first = FileIdentity(10, 100)
+    second = FileIdentity(10, 101)
+    registry.attach(first, "connection")
+
+    with pytest.raises(ValueError, match="another file"):
+        registry.attach(second, "connection")
+
+    assert registry.snapshot(second) == {}
+    registry.attach(second, "different-connection")
+    assert registry.snapshot(second) == {}
+
+
+def test_detaching_one_connection_preserves_other_connection_lock() -> None:
+    registry = InodeLockRegistry()
+    identity = FileIdentity(10, 100)
+    registry.attach(identity, "writer")
+    registry.attach(identity, "reader")
+    assert registry.acquire(identity, "writer", LockLevel.SHARED)
+    assert registry.acquire(identity, "writer", LockLevel.RESERVED)
+    assert registry.acquire(identity, "reader", LockLevel.SHARED)
+
+    registry.detach(identity, "reader")
+
+    assert registry.snapshot(identity) == {"writer": LockLevel.RESERVED}
+    with pytest.raises(ValueError, match="not attached"):
+        registry.detach(identity, "reader")
+
+
+def test_attach_rejects_empty_connection_identity_without_mutation() -> None:
+    registry = InodeLockRegistry()
+    identity = FileIdentity(10, 100)
+    with pytest.raises(ValueError, match="non-empty string"):
+        registry.attach(identity, "")
+    assert registry.snapshot(identity) == {}

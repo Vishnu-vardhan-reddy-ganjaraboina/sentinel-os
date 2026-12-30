@@ -20,6 +20,7 @@ from sentinel.execution.constants import (
 )
 from sentinel.execution.exceptions import ProcessError
 from sentinel.execution.invocation import normalize_invocation
+from sentinel.execution.windows_job import WindowsProcessTreeJob
 from sentinel.security.action_policy import (
     ActionApproval,
     ActionPolicy,
@@ -64,6 +65,7 @@ class ProcessManager:
             None if environment_allowlist is None else frozenset(environment_allowlist)
         )
         self._process: subprocess.Popen[str] | None = None
+        self._windows_job: WindowsProcessTreeJob | None = None
         self._lock = RLock()
         self._termination_lock = threading.Lock()
         self._shutdown = False
@@ -138,6 +140,9 @@ class ProcessManager:
                     raise ProcessError("A process is already running.")
                 self._close_streams(self._process)
                 self._process = None
+                if self._windows_job is not None:
+                    self._windows_job.close()
+                    self._windows_job = None
 
             try:
                 receipt = policy.authorize_and_issue_receipt(
@@ -166,6 +171,7 @@ class ProcessManager:
                     executable=invocation.executable_path,
                     shell=False,
                     start_new_session=(os.name == "posix"),
+                    creationflags=(0x00000004 if os.name == "nt" else 0),
                 )
             except ActionPolicyError:
                 raise
@@ -178,6 +184,27 @@ class ProcessManager:
                     approval=approval,
                 )
                 raise ProcessError("Process could not be started.") from exc
+
+            if os.name == "nt":
+                try:
+                    self._windows_job = WindowsProcessTreeJob(process.pid)
+                except BaseException as exc:
+                    try:
+                        if process.poll() is None:
+                            process.kill()
+                        process.wait()
+                    finally:
+                        self._close_streams(process)
+                    policy.record_outcome(
+                        identity,
+                        action,
+                        succeeded=False,
+                        detail="containment_setup_error",
+                        approval=approval,
+                    )
+                    raise ProcessError(
+                        "Windows process containment could not be established."
+                    ) from exc
 
             self._process = process
             self._stdout = bytearray()
@@ -211,6 +238,9 @@ class ProcessManager:
                     if reader.is_alive():
                         reader.join(timeout=2.0)
                 self._process = None
+                if self._windows_job is not None:
+                    self._windows_job.close()
+                    self._windows_job = None
                 self._identity = None
                 self._approval = None
                 self._action = None
@@ -269,8 +299,15 @@ class ProcessManager:
                 if self._process is not process:
                     return
             try:
-                self._terminate_process_tree(process)
+                if os.name == "nt" and self._windows_job is not None:
+                    self._windows_job.terminate()
+                    process.wait()
+                else:
+                    self._terminate_process_tree(process)
             finally:
+                if self._windows_job is not None:
+                    self._windows_job.close()
+                    self._windows_job = None
                 with self._lock:
                     if self._process is process:
                         self._close_streams(process)
@@ -306,6 +343,9 @@ class ProcessManager:
                     if self._process is process:
                         self._close_streams(process)
                         self._process = None
+                        if self._windows_job is not None:
+                            self._windows_job.close()
+                            self._windows_job = None
 
     def shutdown(self) -> None:
         """Prevent future starts and clean up any managed process."""
@@ -333,6 +373,9 @@ class ProcessManager:
                     with self._lock:
                         if self._process is process:
                             self._process = None
+                        if self._windows_job is not None:
+                            self._windows_job.close()
+                            self._windows_job = None
             raise
 
     @staticmethod

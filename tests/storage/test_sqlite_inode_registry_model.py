@@ -335,3 +335,18 @@ def test_descriptor_attachment_pins_inode_after_unlink_until_detach(tmp_path) ->
         registry.detach(identity, "connection")
         with pytest.raises(OSError):
             os.fstat(retained)
+
+
+def test_descriptor_attachment_rejects_empty_connection_before_duplication(
+    tmp_path,
+) -> None:
+    path = tmp_path / "empty-connection.sqlite"
+    path.write_bytes(b"db")
+    descriptor = os.open(path, os.O_RDONLY)
+    registry = InodeLockRegistry()
+    try:
+        with pytest.raises(ValueError, match="non-empty string"):
+            registry.attach_descriptor(descriptor, "")
+        assert registry._entries == {}
+    finally:
+        os.close(descriptor)

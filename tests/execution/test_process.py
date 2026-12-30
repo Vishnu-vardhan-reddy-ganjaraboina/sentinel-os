@@ -406,3 +406,39 @@ def test_terminate_kills_descendant_after_parent_exits(tmp_path) -> None:
             pytest.fail("Managed descendant remained alive after termination.")
     finally:
         manager.shutdown()
+
+
+
+@pytest.mark.skipif(
+    sys.platform != "win32", reason="Windows Job Object integration test"
+)
+def test_windows_job_terminates_descendant_after_parent_exits(tmp_path) -> None:
+    import ctypes
+    import time
+
+    pid_file = tmp_path / "child.pid"
+    command = [
+        sys.executable,
+        "-c",
+        "import pathlib,subprocess,sys; "
+        "child=subprocess.Popen([sys.executable,'-c','import time;time.sleep(60)']); "
+        f"pathlib.Path({str(pid_file)!r}).write_text(str(child.pid))",
+    ]
+    manager = ProcessManager(action_policy=policy_for(*host_rules(command)))
+    try:
+        manager.start(command, identity=identity)
+        assert manager.wait(identity=identity) == 0
+        child_pid = int(pid_file.read_text(encoding="ascii"))
+        manager.terminate(identity=identity)
+
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            handle = ctypes.windll.kernel32.OpenProcess(0x1000, False, child_pid)
+            if not handle:
+                break
+            ctypes.windll.kernel32.CloseHandle(handle)
+            time.sleep(0.05)
+        else:
+            pytest.fail("Managed Windows descendant remained alive after termination.")
+    finally:
+        manager.shutdown()

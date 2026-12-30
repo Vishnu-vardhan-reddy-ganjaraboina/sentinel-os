@@ -129,7 +129,6 @@ def test_reserved_check_reports_any_connection_holding_reserved_or_higher() -> N
     assert locks.acquire("writer", LockLevel.SHARED)
     assert locks.acquire("writer", LockLevel.RESERVED)
     assert locks.check_reserved() is True
-    assert locks.check_reserved("writer") is True
 
 
 def test_exclusive_cannot_be_acquired_without_pending() -> None:

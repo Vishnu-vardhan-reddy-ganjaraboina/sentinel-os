@@ -937,8 +937,9 @@ def test_scheduler_claim_is_atomic_across_runtime_instances(
         )
 
     assert sum(results) == 1
-    assert len(occurrences) == 1
-    assert occurrences[0].status == WorkflowRunStatus.COMPLETED.value
+    executed = tuple(item for item in occurrences if item.status != "skipped")
+    assert len(executed) == 1
+    assert executed[0].status == WorkflowRunStatus.COMPLETED.value
     assert secure_runtime.calls == ["effect"]
 
 

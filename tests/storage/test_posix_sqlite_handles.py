@@ -10,7 +10,10 @@ import pytest
 from scripts.probe_posix_sqlite_handles import (
     exercise_retained_descriptor,
     open_regular_at,
+    descriptor_size,
     read_exact_at,
+    sync_descriptor,
+    truncate_descriptor,
     write_all_at,
 )
 
@@ -180,6 +183,42 @@ def test_read_exact_at_fails_closed_on_unexpected_eof(tmp_path: Path) -> None:
     try:
         with pytest.raises(OSError, match="Unexpected EOF"):
             read_exact_at(descriptor, 1)
+    finally:
+        os.close(descriptor)
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX descriptor-relative probe")
+def test_retained_descriptor_size_truncate_and_sync(tmp_path: Path) -> None:
+    path = tmp_path / "metadata-probe"
+    directory_fd = os.open(tmp_path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    descriptor = -1
+    try:
+        descriptor = open_regular_at(directory_fd, path.name, create=True)
+        write_all_at(descriptor, b"abcdefgh", 0)
+        assert descriptor_size(descriptor) == 8
+
+        truncate_descriptor(descriptor, 3)
+        assert descriptor_size(descriptor) == 3
+        assert read_exact_at(descriptor, 3) == b"abc"
+
+        write_all_at(descriptor, b"defgh", 3)
+        sync_descriptor(descriptor)
+        assert descriptor_size(descriptor) == 8
+        assert path.read_bytes() == b"abcdefgh"
+    finally:
+        if descriptor >= 0:
+            os.close(descriptor)
+        os.close(directory_fd)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX descriptor-relative probe")
+@pytest.mark.parametrize("size", [-1, -10])
+def test_truncate_descriptor_rejects_negative_size(
+    tmp_path: Path, size: int
+) -> None:
+    descriptor = os.open(tmp_path / "negative-size", os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        with pytest.raises(ValueError, match="File size cannot be negative"):
+            truncate_descriptor(descriptor, size)
     finally:
         os.close(descriptor)
 

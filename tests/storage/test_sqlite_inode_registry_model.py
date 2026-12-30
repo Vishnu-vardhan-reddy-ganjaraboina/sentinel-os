@@ -809,11 +809,12 @@ def test_registry_close_retries_multiple_descriptor_failures(tmp_path, monkeypat
         retained_descriptors.append(retained)
 
     real_close = os.close
-    failed: set[int] = set(retained_descriptors[:2])
+    failed_descriptors = set(retained_descriptors[:2])
+    pending_failures = set(failed_descriptors)
 
     def fail_first_attempts(fd: int) -> None:
-        if fd in failed:
-            failed.remove(fd)
+        if fd in pending_failures:
+            pending_failures.remove(fd)
             raise OSError(f"simulated close failure for {fd}")
         real_close(fd)
 
@@ -827,10 +828,10 @@ def test_registry_close_retries_multiple_descriptor_failures(tmp_path, monkeypat
             identities, retained_descriptors, strict=True
         ):
             entry = registry._entries[identity]
-            if retained in failed:
-                assert entry.retained_descriptor is None
-            else:
+            if retained in failed_descriptors:
                 assert entry.retained_descriptor == retained
+            else:
+                assert entry.retained_descriptor is None
 
         registry.close()
         assert registry._entries == {}

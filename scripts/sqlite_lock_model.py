@@ -120,10 +120,9 @@ class ProcessLockModel:
             else:
                 self._levels[connection] = LockLevel.SHARED
 
-    def check_reserved(self, connection: str | None = None) -> bool:
-        """Report a RESERVED-or-higher lock held by another connection."""
+    def check_reserved(self) -> bool:
+        """Report whether any connection holds a RESERVED-or-higher lock."""
         with self._mutex:
-            del connection  # The SQLite check includes this connection too.
             return any(level >= LockLevel.RESERVED for level in self._levels.values())
 
     def close(self, connection: str) -> None:

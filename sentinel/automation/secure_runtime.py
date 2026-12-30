@@ -1243,14 +1243,15 @@ class SecureWorkflowRuntimeService(Service):
             )
             self._save_run(run)
             return
+        sqlite_recorder = cast(SQLiteActionAuditRecorder, recorder)
         with closing(self._connect()) as connection:
             try:
                 connection.execute("BEGIN IMMEDIATE")
-                if not recorder.verify_in_transaction(connection):
+                if not sqlite_recorder.verify_in_transaction(connection):
                     raise RuntimeError(
                         "workflow audit chain verification failed."
                     )
-                recorder.record_in_transaction(connection, event)
+                sqlite_recorder.record_in_transaction(connection, event)
                 connection.execute(
                     "INSERT INTO workflow_history "
                     "(run_id, owner_id, operation, resource, fingerprint, created_at) "

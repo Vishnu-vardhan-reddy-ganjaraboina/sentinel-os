@@ -724,6 +724,14 @@ class SecureSchedulerRuntimeService(Service):
                     "WHERE occurrence_id=? AND status IN ('claimed', 'running')",
                     (status, run_id, occurrence_id),
                 )
+            elif status == "uncertain":
+                # Do not overwrite a concurrent cancellation request when a
+                # rejected dispatch cannot establish the workflow outcome.
+                connection.execute(
+                    "UPDATE scheduled_occurrences SET status=?, run_id=? "
+                    "WHERE occurrence_id=? AND status IN ('claimed', 'running')",
+                    (status, run_id, occurrence_id),
+                )
             else:
                 connection.execute(
                     "UPDATE scheduled_occurrences SET status=?, run_id=? "

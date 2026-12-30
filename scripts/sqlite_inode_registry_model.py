@@ -1,0 +1,100 @@
+"""Process-local registry for experimental SQLite inode lock models.
+
+This module is a design/test aid only. It does not inspect filesystem identity,
+retain descriptors, perform OS locking, or implement a SQLite VFS.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+from scripts.sqlite_lock_model import LockLevel, ProcessLockModel
+
+
+@dataclass(frozen=True, slots=True)
+class FileIdentity:
+    """Stable identity tuple obtained from an already-open regular file."""
+
+    device: int
+    inode: int
+
+    def __post_init__(self) -> None:
+        if (
+            not isinstance(self.device, int)
+            or isinstance(self.device, bool)
+            or self.device < 0
+        ):
+            raise ValueError("Device identity must be a non-negative integer")
+        if (
+            not isinstance(self.inode, int)
+            or isinstance(self.inode, bool)
+            or self.inode <= 0
+        ):
+            raise ValueError("Inode identity must be a positive integer")
+
+
+@dataclass(slots=True)
+class _InodeEntry:
+    locks: ProcessLockModel = field(default_factory=ProcessLockModel)
+    connections: set[str] = field(default_factory=set)
+
+
+class InodeLockRegistry:
+    """Group logical connection locks by an externally verified file identity.
+
+    Callers must derive FileIdentity from fstat() on a safely opened file.
+    This registry does not make pathname resolution safe and is not an OS lock
+    coordinator. It exists to test the essential grouping rule: connections
+    that refer to the same inode share one logical lock model, while distinct
+    inodes do not interfere.
+    """
+
+    def __init__(self) -> None:
+        self._entries: dict[FileIdentity, _InodeEntry] = {}
+
+    def attach(self, identity: FileIdentity, connection: str) -> None:
+        """Register a connection against one verified file identity."""
+        if not isinstance(identity, FileIdentity):
+            raise TypeError("identity must be a FileIdentity")
+        if not isinstance(connection, str) or not connection:
+            raise ValueError("Connection identity must be a non-empty string")
+        entry = self._entries.setdefault(identity, _InodeEntry())
+        if connection in entry.connections:
+            raise ValueError("Connection is already attached to this file")
+        if any(connection in other.connections for key, other in self._entries.items() if key != identity):
+            raise ValueError("Connection is already attached to another file")
+        entry.connections.add(connection)
+
+    def acquire(
+        self, identity: FileIdentity, connection: str, target: LockLevel
+    ) -> bool:
+        """Apply a logical transition for an attached connection."""
+        entry = self._entry(identity, connection)
+        return entry.locks.acquire(connection, target)
+
+    def unlock(
+        self, identity: FileIdentity, connection: str, target: LockLevel
+    ) -> None:
+        """Downgrade or release one attached connection."""
+        self._entry(identity, connection).locks.unlock(connection, target)
+
+    def detach(self, identity: FileIdentity, connection: str) -> None:
+        """Release a connection's logical state and remove empty inode entry."""
+        entry = self._entry(identity, connection)
+        entry.locks.close(connection)
+        entry.connections.remove(connection)
+        if not entry.connections:
+            del self._entries[identity]
+
+    def snapshot(self, identity: FileIdentity) -> dict[str, LockLevel]:
+        """Return the current logical lock snapshot for one inode."""
+        entry = self._entries.get(identity)
+        return {} if entry is None else entry.locks.snapshot()
+
+    def _entry(self, identity: FileIdentity, connection: str) -> _InodeEntry:
+        if not isinstance(identity, FileIdentity):
+            raise TypeError("identity must be a FileIdentity")
+        entry = self._entries.get(identity)
+        if entry is None or connection not in entry.connections:
+            raise ValueError("Connection is not attached to this file identity")
+        return entry

@@ -435,3 +435,47 @@ def test_final_detach_close_failure_preserves_connection_for_retry(
     finally:
         monkeypatch.setattr(os, "close", real_close)
         real_close(descriptor)
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="requires POSIX fork")
+def test_registry_rejects_use_after_fork_and_closes_child_duplicate(tmp_path) -> None:
+    path = tmp_path / "fork-registry.sqlite"
+    path.write_bytes(b"db")
+    descriptor = os.open(path, os.O_RDONLY)
+    registry = InodeLockRegistry()
+    identity = registry.attach_descriptor(descriptor, "parent-connection")
+    retained = registry._entries[identity].retained_descriptor
+    assert retained is not None
+    read_fd, write_fd = os.pipe()
+    try:
+        child = os.fork()
+        if child == 0:
+            try:
+                os.close(read_fd)
+                rejected = False
+                try:
+                    registry.snapshot(identity)
+                except RuntimeError:
+                    rejected = True
+                closed = False
+                try:
+                    os.fstat(retained)
+                except OSError:
+                    closed = True
+                os.write(write_fd, b"1" if rejected and closed else b"0")
+            finally:
+                os.close(write_fd)
+                os._exit(0)
+        os.close(write_fd)
+        write_fd = -1
+        result = os.read(read_fd, 1)
+        _, status = os.waitpid(child, 0)
+        assert os.waitstatus_to_exitcode(status) == 0
+        assert result == b"1"
+        assert FileIdentity.from_descriptor(retained) == identity
+    finally:
+        os.close(read_fd)
+        if write_fd >= 0:
+            os.close(write_fd)
+        registry.detach(identity, "parent-connection")
+        os.close(descriptor)

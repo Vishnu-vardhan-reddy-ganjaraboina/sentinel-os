@@ -191,4 +191,8 @@ def test_descriptor_close_does_not_change_captured_identity(tmp_path) -> None:
     identity = FileIdentity.from_descriptor(descriptor)
     os.close(descriptor)
 
-    assert identity == FileIdentity.from_descriptor(os.open(path, os.O_RDONLY))
+    reopened = os.open(path, os.O_RDONLY)
+    try:
+        assert identity == FileIdentity.from_descriptor(reopened)
+    finally:
+        os.close(reopened)

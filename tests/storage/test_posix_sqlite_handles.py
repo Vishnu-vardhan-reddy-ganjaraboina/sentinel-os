@@ -54,6 +54,7 @@ def test_open_regular_at_rejects_non_leaf_names(tmp_path: Path, name: str) -> No
     finally:
         os.close(directory_fd)
 
+
 @pytest.mark.skipif(os.name != "posix", reason="POSIX descriptor-relative probe")
 def test_retained_directory_descriptor_survives_parent_path_replacement(
     tmp_path: Path,

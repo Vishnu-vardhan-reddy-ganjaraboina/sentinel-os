@@ -1,0 +1,54 @@
+"""Tests for the POSIX retained-descriptor SQLite research probe."""
+
+from __future__ import annotations
+
+import os
+
+import pytest
+
+from scripts.probe_posix_sqlite_handles import (
+    exercise_retained_descriptor,
+    open_regular_at,
+)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX descriptor-relative probe")
+def test_retained_descriptor_is_not_redirected_by_leaf_replacement(
+    tmp_path,
+) -> None:
+    report = exercise_retained_descriptor(tmp_path)
+
+    assert report["directory_descriptor_retained"] is True
+    assert report["file_descriptor_retained"] is True
+    assert report["opened_file_contents_after_rename"] == "original-held"
+    assert report["replacement_file_contents"] == "replacement"
+    assert report["replacement_untouched"] is True
+    assert report["sqlite_vfs_implemented"] is False
+    assert report["sqlite_locking_implemented"] is False
+    assert report["wal_shared_memory_implemented"] is False
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX descriptor-relative probe")
+def test_open_regular_at_rejects_symlink(tmp_path) -> None:
+    if not hasattr(os, "O_NOFOLLOW"):
+        pytest.skip("O_NOFOLLOW is unavailable")
+
+    (tmp_path / "target").write_bytes(b"target")
+    (tmp_path / "link").symlink_to(tmp_path / "target")
+    directory_fd = os.open(tmp_path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        with pytest.raises(OSError):
+            open_regular_at(directory_fd, "link")
+    finally:
+        os.close(directory_fd)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX descriptor-relative probe")
+@pytest.mark.parametrize("name", ["", ".", "..", "../escape", "subdir/file", "a\\\\b"])
+def test_open_regular_at_rejects_non_leaf_names(tmp_path, name: str) -> None:
+    directory_fd = os.open(tmp_path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        with pytest.raises(ValueError):
+            open_regular_at(directory_fd, name)
+    finally:
+        os.close(directory_fd)

@@ -36,7 +36,9 @@ def sys_platform() -> str:
     return platform.system()
 
 
-def try_ofd_lock(descriptor: int, start: int, length: int, *, exclusive: bool) -> bool:
+def try_ofd_lock(
+    descriptor: int, start: int, length: int, *, exclusive: bool
+) -> bool:
     """Attempt a non-blocking OFD byte-range lock."""
     setlk, _ = _commands()
     if start < 0 or length < 0:

@@ -19,7 +19,7 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
 from threading import Event, RLock, Thread
-from typing import Any
+from typing import Any, cast
 from uuid import uuid4
 
 from sentinel.execution.constants import TaskStatus
@@ -1143,14 +1143,15 @@ class SecureWorkflowRuntimeService(Service):
                 and recorder.database == self._database
             )
             if shared_sqlite:
+                sqlite_recorder = cast(SQLiteActionAuditRecorder, recorder)
                 with closing(self._connect()) as connection:
                     try:
                         connection.execute("BEGIN IMMEDIATE")
-                        if not recorder.verify_in_transaction(connection):
+                        if not sqlite_recorder.verify_in_transaction(connection):
                             raise RuntimeError(
                                 "workflow audit chain verification failed."
                             )
-                        recorder.record_in_transaction(connection, event)
+                        sqlite_recorder.record_in_transaction(connection, event)
                         connection.execute(
                             "INSERT INTO workflow_history "
                             "(run_id, owner_id, operation, resource, "
@@ -1311,6 +1312,7 @@ class SecureWorkflowRuntimeService(Service):
             and recorder.database == self._database
         )
         if shared_sqlite:
+            sqlite_recorder = cast(SQLiteActionAuditRecorder, recorder)
             with closing(self._connect()) as connection:
                 try:
                     connection.execute("BEGIN IMMEDIATE")

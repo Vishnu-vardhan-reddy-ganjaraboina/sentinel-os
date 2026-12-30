@@ -296,3 +296,16 @@ must be replaced or independently verified against native headers for each
 supported ABI before production use. A production implementation should
 prefer a compiled binding using the platform headers and explicit compile-time
 checks, not infer ABI compatibility from pointer width alone.
+
+## OFD ABI validation hardening
+
+The ctypes probe now restricts execution to Linux `x86_64` and `aarch64`
+and checks the expected 64-bit `struct flock` size and field offsets before
+calling libc. This is a fail-closed guard against accidentally applying the
+current layout to an unreviewed ABI. It is not a substitute for compiling
+against the target system headers; the probe remains research-only.
+
+Additional tests cover compatible shared OFD locks, refusal of an exclusive
+lock while another open description holds a shared lock, successful exclusive
+upgrade after the shared lock is released, and rejection of negative byte
+ranges. These are protocol-level probe tests, not SQLite VFS conformance tests.

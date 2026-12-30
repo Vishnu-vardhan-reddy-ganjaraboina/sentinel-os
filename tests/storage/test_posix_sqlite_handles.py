@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import os
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -13,6 +15,8 @@ from scripts.probe_posix_sqlite_handles import (
     open_regular_at,
     read_exact_at,
     sync_descriptor,
+    try_lock_region,
+    unlock_region,
     truncate_descriptor,
     write_all_at,
 )
@@ -222,3 +226,39 @@ def test_truncate_descriptor_rejects_negative_size(
     finally:
         os.close(descriptor)
 
+
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX byte-range lock probe")
+def test_byte_range_lock_contention_across_processes(tmp_path: Path) -> None:
+    path = tmp_path / "lock-probe"
+    descriptor = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+    child_code = (
+        "import os, sys; "
+        "from scripts.probe_posix_sqlite_handles import try_lock_region; "
+        "fd=os.open(sys.argv[1], os.O_RDWR); "
+        "print(try_lock_region(fd, 4096, 1, exclusive=sys.argv[2]=='exclusive')); "
+        "os.close(fd)"
+    )
+
+    def child_attempt(mode: str) -> bool:
+        result = subprocess.run(
+            [sys.executable, "-c", child_code, str(path), mode],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        return result.stdout.strip() == "True"
+
+    try:
+        assert try_lock_region(descriptor, 4096, 1, exclusive=True)
+        assert child_attempt("shared") is False
+        unlock_region(descriptor, 4096, 1)
+        assert child_attempt("shared") is True
+
+        assert try_lock_region(descriptor, 4096, 1, exclusive=False)
+        assert child_attempt("exclusive") is False
+        unlock_region(descriptor, 4096, 1)
+        assert child_attempt("exclusive") is True
+    finally:
+        os.close(descriptor)

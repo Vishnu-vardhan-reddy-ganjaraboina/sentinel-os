@@ -77,7 +77,9 @@ def exercise_retained_descriptor(directory: str | Path) -> dict[str, object]:
     directory_fd = os.open(root, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
     descriptor = -1
     try:
-        descriptor = open_regular_at(directory_fd, "sentinel-handle-probe.db", create=True)
+        descriptor = open_regular_at(
+            directory_fd, "sentinel-handle-probe.db", create=True
+        )
         write_all_at(descriptor, b"original", 0)
         os.rename(
             "sentinel-handle-probe.db",

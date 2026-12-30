@@ -78,8 +78,8 @@ class InodeLockRegistry:
             raise TypeError("identity must be a FileIdentity")
         if not isinstance(connection, str) or not connection:
             raise ValueError("Connection identity must be a non-empty string")
+        self._ensure_process_owner()
         with self._mutex:
-            self._ensure_process_owner()
             entry = self._entries.get(identity)
             if entry is not None and connection in entry.connections:
                 raise ValueError("Connection is already attached to this file")
@@ -133,8 +133,8 @@ class InodeLockRegistry:
         self, identity: FileIdentity, connection: str, target: LockLevel
     ) -> bool:
         """Apply a logical transition for an attached connection."""
+        self._ensure_process_owner()
         with self._mutex:
-            self._ensure_process_owner()
             entry = self._entry(identity, connection)
             return entry.locks.acquire(connection, target)
 
@@ -142,8 +142,8 @@ class InodeLockRegistry:
         self, identity: FileIdentity, connection: str, target: LockLevel
     ) -> None:
         """Downgrade or release one attached connection."""
+        self._ensure_process_owner()
         with self._mutex:
-            self._ensure_process_owner()
             self._entry(identity, connection).locks.unlock(connection, target)
 
     def detach(self, identity: FileIdentity, connection: str) -> None:
@@ -161,8 +161,8 @@ class InodeLockRegistry:
 
     def snapshot(self, identity: FileIdentity) -> dict[str, LockLevel]:
         """Return the current logical lock snapshot for one inode."""
+        self._ensure_process_owner()
         with self._mutex:
-            self._ensure_process_owner()
             entry = self._entries.get(identity)
             return {} if entry is None else entry.locks.snapshot()
 

@@ -305,16 +305,22 @@ class ProcessManager:
                 else:
                     self._terminate_process_tree(process)
             finally:
-                if self._windows_job is not None:
-                    self._windows_job.close()
-                    self._windows_job = None
-                with self._lock:
-                    if self._process is process:
-                        self._close_streams(process)
-                        self._process = None
-                for reader in self._readers:
-                    reader.join(timeout=2.0)
-                self._record_outcome(succeeded=False, detail="terminated")
+                # A handle-close failure must not skip manager-state cleanup or
+                # outcome recording. Detach the job first so later cleanup
+                # cannot accidentally reuse a partially closed handle.
+                job = self._windows_job
+                self._windows_job = None
+                try:
+                    if job is not None:
+                        job.close()
+                finally:
+                    with self._lock:
+                        if self._process is process:
+                            self._close_streams(process)
+                            self._process = None
+                    for reader in self._readers:
+                        reader.join(timeout=2.0)
+                    self._record_outcome(succeeded=False, detail="terminated")
 
     def read_output(
         self,

@@ -182,7 +182,9 @@ def test_schema_v2_migration_is_idempotent(tmp_path):
     assert backend.get("sentinel:memory:schema_version") == "2"
     backend.close()
 
-def test_key_rotation_rolls_back_all_writes_when_backend_write_fails(tmp_path, monkeypatch):
+def test_key_rotation_rolls_back_all_writes_when_backend_write_fails(
+    tmp_path, monkeypatch
+):
     backend = SQLiteBackend(tmp_path / "rotation-rollback.db")
     old_key = EncryptedStorageBackend.generate_key()
     new_key = EncryptedStorageBackend.generate_key()

@@ -15,9 +15,9 @@ from scripts.probe_posix_sqlite_handles import (
     open_regular_at,
     read_exact_at,
     sync_descriptor,
+    truncate_descriptor,
     try_lock_region,
     unlock_region,
-    truncate_descriptor,
     write_all_at,
 )
 

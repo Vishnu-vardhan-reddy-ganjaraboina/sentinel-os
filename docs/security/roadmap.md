@@ -14,7 +14,7 @@ require platform integration or production verification.
 - [x] Pre-create SQLite files atomically and compare file identity across connection setup.
 - [ ] Complete Windows reparse-point and SQLite path-race integration tests; the general `ProcessManager` now uses a kill-on-close Job Object and has a Windows descendant-termination integration test.
 - [ ] Add and verify enforceable macOS worker physical-memory containment; `RLIMIT_AS` is intentionally skipped on Darwin, and monitoring alone must not be described as a hard limit.
-- [ ] Implement a verified migration utility for legacy workflow/scheduler tables.
+- [x] Implement a verified migration utility for legacy workflow/scheduler tables; code and regression tests exist, but operators still need to rehearse the migration against a backed-up real legacy database before production rollout.
 
 ## Phase 2 — Identity, audit, and trust
 

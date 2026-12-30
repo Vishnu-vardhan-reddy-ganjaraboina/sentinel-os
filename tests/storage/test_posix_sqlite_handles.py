@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from pathlib import Path
 
 import pytest
 
@@ -14,7 +15,7 @@ from scripts.probe_posix_sqlite_handles import (
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX descriptor-relative probe")
 def test_retained_descriptor_is_not_redirected_by_leaf_replacement(
-    tmp_path,
+    tmp_path: Path,
 ) -> None:
     report = exercise_retained_descriptor(tmp_path)
 
@@ -29,7 +30,7 @@ def test_retained_descriptor_is_not_redirected_by_leaf_replacement(
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX descriptor-relative probe")
-def test_open_regular_at_rejects_symlink(tmp_path) -> None:
+def test_open_regular_at_rejects_symlink(tmp_path: Path) -> None:
     if not hasattr(os, "O_NOFOLLOW"):
         pytest.skip("O_NOFOLLOW is unavailable")
 
@@ -44,8 +45,8 @@ def test_open_regular_at_rejects_symlink(tmp_path) -> None:
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX descriptor-relative probe")
-@pytest.mark.parametrize("name", ["", ".", "..", "../escape", "subdir/file", "a\\\\b"])
-def test_open_regular_at_rejects_non_leaf_names(tmp_path, name: str) -> None:
+@pytest.mark.parametrize("name", ["", ".", "..", "../escape", "subdir/file", r"a\\b"])
+def test_open_regular_at_rejects_non_leaf_names(tmp_path: Path, name: str) -> None:
     directory_fd = os.open(tmp_path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
     try:
         with pytest.raises(ValueError):
@@ -78,7 +79,7 @@ def test_retained_directory_descriptor_survives_parent_path_replacement(
         os.lseek(descriptor, 0, os.SEEK_END)
         os.write(descriptor, b"-held")
 
-        assert (moved_directory / "sentinel.db").read_bytes() == "original-held".encode()
+        assert (moved_directory / "sentinel.db").read_bytes() == b"original-held"
         assert replacement.read_bytes() == b"replacement"
     finally:
         if descriptor >= 0:

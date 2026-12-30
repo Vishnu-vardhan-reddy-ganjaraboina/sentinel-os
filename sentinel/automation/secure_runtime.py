@@ -32,7 +32,6 @@ from sentinel.execution.runtime import ExecutionRuntimeService
 from sentinel.execution.task import TaskInput
 from sentinel.kernel.service import Service
 from sentinel.plugins.secure_runtime import SecurePluginRuntimeService
-from sentinel.security.audit import SQLiteActionAuditRecorder
 from sentinel.security.action_policy import (
     ActionApproval,
     ActionAuditEvent,
@@ -42,6 +41,7 @@ from sentinel.security.action_policy import (
     ActionType,
     ProposedAction,
 )
+from sentinel.security.audit import SQLiteActionAuditRecorder
 from sentinel.security.identity import SecurityIdentity
 from sentinel.security.service import SecurityService
 

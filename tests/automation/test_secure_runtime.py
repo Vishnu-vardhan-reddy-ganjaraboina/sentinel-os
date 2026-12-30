@@ -284,8 +284,8 @@ def test_workflow_state_and_audit_roll_back_together_on_audit_failure(
             prepared.run_id, WorkflowRunStatus.RUNNING, None
         )
 
-    current = service.get_run(secure_runtime.session.token, prepared.run_id)
-    assert current == prepared
+    assert service.lifecycle_status(prepared.run_id) is WorkflowRunStatus.QUEUED
+    assert service._runs[prepared.run_id] == prepared
     assert len(secure_runtime.audit.events) == before_events
     with closing(sqlite3.connect(secure_runtime.database)) as connection:
         row = connection.execute(
@@ -833,18 +833,14 @@ def test_workflow_registration_recovers_after_audit_failure(
     spec = _spec()
     key = (spec.workflow_id, spec.version)
 
-    original_record = secure_runtime.audit.record
+    original_record = secure_runtime.audit.record_in_transaction
 
-    def fail_lifecycle_audit(event: object) -> None:
+    def fail_lifecycle_audit(
+        connection: sqlite3.Connection, event: object
+    ) -> None:
         if getattr(event, "operation", None) == "workflow.registered":
             raise RuntimeError("simulated lifecycle audit failure")
-        original_record(event)
-
-    monkeypatch.setattr(
-        secure_runtime.audit,
-        "record",
-        fail_lifecycle_audit,
-    )
+        original_record(connection, event)
 
     with pytest.raises(RuntimeError, match="simulated lifecycle audit failure"):
         service.register(secure_runtime.session.token, spec)
@@ -870,7 +866,9 @@ def test_workflow_registration_recovers_after_audit_failure(
     assert persisted == (secure_runtime.owner.id, spec.fingerprint)
     assert history_count == 0
 
-    monkeypatch.setattr(secure_runtime.audit, "record", original_record)
+    monkeypatch.setattr(
+        secure_runtime.audit, "record_in_transaction", original_record
+    )
 
     assert service.register(secure_runtime.session.token, spec) == spec.fingerprint
     assert service._specs[key] == (secure_runtime.owner.id, spec)

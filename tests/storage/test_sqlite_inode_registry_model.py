@@ -481,7 +481,9 @@ def test_registry_rejects_use_after_fork_and_closes_child_duplicate(tmp_path) ->
         os.close(descriptor)
 
 
-def test_detach_close_failure_preserves_registry_ownership(tmp_path, monkeypatch) -> None:
+def test_detach_close_failure_preserves_registry_ownership(
+    tmp_path, monkeypatch
+) -> None:
     path = tmp_path / "close-failure.sqlite"
     path.write_bytes(b"db")
     descriptor = os.open(path, os.O_RDONLY)

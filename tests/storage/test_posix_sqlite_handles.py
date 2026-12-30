@@ -303,3 +303,40 @@ def test_record_locks_are_not_per_descriptor_within_one_process(
         if second >= 0:
             os.close(second)
         os.close(first)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX process-associated record locks")
+def test_closing_unrelated_descriptor_releases_process_lock(tmp_path: Path) -> None:
+    path = tmp_path / "close-any-fd-lock"
+    lock_descriptor = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+    unrelated_descriptor = os.open(path, os.O_RDWR)
+    child_code = (
+        "import os, sys; "
+        "from scripts.probe_posix_sqlite_handles import try_lock_region; "
+        "fd=os.open(sys.argv[1], os.O_RDWR); "
+        "print(try_lock_region(fd, 8192, 1, exclusive=True)); "
+        "os.close(fd)"
+    )
+
+    def child_can_lock() -> bool:
+        result = subprocess.run(
+            [sys.executable, "-c", child_code, str(path)],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        return result.stdout.strip() == "True"
+
+    try:
+        assert try_lock_region(lock_descriptor, 8192, 1, exclusive=True)
+        assert child_can_lock() is False
+
+        # POSIX traditional record locks are process-associated: closing any
+        # descriptor for this inode releases all record locks held by process.
+        os.close(unrelated_descriptor)
+        unrelated_descriptor = -1
+        assert child_can_lock() is True
+    finally:
+        if unrelated_descriptor >= 0:
+            os.close(unrelated_descriptor)
+        os.close(lock_descriptor)

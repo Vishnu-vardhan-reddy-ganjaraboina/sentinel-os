@@ -901,6 +901,7 @@ class MemoryMaintenanceService:
             raise ValueError("Unsupported owner memory export format.")
         if (
             isinstance(envelope["version"], bool)
+            or not isinstance(envelope["version"], int)
             or envelope["version"] != cls._OWNER_EXPORT_VERSION
         ):
             raise ValueError("Unsupported owner memory export version.")

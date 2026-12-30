@@ -650,6 +650,47 @@ def test_restart_requires_rebinding_schedule_to_fresh_session(
         app.shutdown()
 
 
+def test_restart_preserves_cancel_requested_occurrence(
+    secure_runtime: SecureRuntimeFixture,
+) -> None:
+    app = secure_runtime.application
+    spec = _spec()
+    app.workflows.register(secure_runtime.session.token, spec)
+    schedule = app.scheduler.create(
+        secure_runtime.session.token,
+        spec.workflow_id,
+        spec.version,
+        3600,
+    )
+    occurrence_id = "restart-cancel-requested"
+    with closing(sqlite3.connect(secure_runtime.database)) as connection, connection:
+        connection.execute(
+            "INSERT INTO scheduled_occurrences "
+            "(occurrence_id, schedule_id, due_at, status, run_id) "
+            "VALUES (?, ?, ?, 'cancel_requested', ?)",
+            (
+                occurrence_id,
+                schedule.schedule_id,
+                datetime.now(UTC).isoformat(),
+                "unresolved-workflow-run",
+            ),
+        )
+
+    app.start()
+    app.shutdown()
+    app.start()
+    try:
+        with closing(sqlite3.connect(secure_runtime.database)) as connection:
+            row = connection.execute(
+                "SELECT status, run_id FROM scheduled_occurrences "
+                "WHERE occurrence_id=?",
+                (occurrence_id,),
+            ).fetchone()
+        assert row == ("cancel_requested", "unresolved-workflow-run")
+    finally:
+        app.shutdown()
+
+
 def test_scheduler_waits_for_current_occurrence_approval(
     secure_runtime: SecureRuntimeFixture,
 ) -> None:

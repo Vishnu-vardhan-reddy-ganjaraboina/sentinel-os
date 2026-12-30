@@ -7,6 +7,7 @@ retain descriptors, perform OS locking, or implement a SQLite VFS.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from threading import RLock
 
 from scripts.sqlite_lock_model import LockLevel, ProcessLockModel
 
@@ -51,6 +52,7 @@ class InodeLockRegistry:
 
     def __init__(self) -> None:
         self._entries: dict[FileIdentity, _InodeEntry] = {}
+        self._mutex = RLock()
 
     def attach(self, identity: FileIdentity, connection: str) -> None:
         """Register a connection against one verified file identity."""
@@ -58,38 +60,47 @@ class InodeLockRegistry:
             raise TypeError("identity must be a FileIdentity")
         if not isinstance(connection, str) or not connection:
             raise ValueError("Connection identity must be a non-empty string")
-        entry = self._entries.setdefault(identity, _InodeEntry())
-        if connection in entry.connections:
-            raise ValueError("Connection is already attached to this file")
-        if any(connection in other.connections for key, other in self._entries.items() if key != identity):
-            raise ValueError("Connection is already attached to another file")
-        entry.connections.add(connection)
+        with self._mutex:
+            entry = self._entries.setdefault(identity, _InodeEntry())
+            if connection in entry.connections:
+                raise ValueError("Connection is already attached to this file")
+            if any(
+                connection in other.connections
+                for key, other in self._entries.items()
+                if key != identity
+            ):
+                raise ValueError("Connection is already attached to another file")
+            entry.connections.add(connection)
 
     def acquire(
         self, identity: FileIdentity, connection: str, target: LockLevel
     ) -> bool:
         """Apply a logical transition for an attached connection."""
-        entry = self._entry(identity, connection)
-        return entry.locks.acquire(connection, target)
+        with self._mutex:
+            entry = self._entry(identity, connection)
+            return entry.locks.acquire(connection, target)
 
     def unlock(
         self, identity: FileIdentity, connection: str, target: LockLevel
     ) -> None:
         """Downgrade or release one attached connection."""
-        self._entry(identity, connection).locks.unlock(connection, target)
+        with self._mutex:
+            self._entry(identity, connection).locks.unlock(connection, target)
 
     def detach(self, identity: FileIdentity, connection: str) -> None:
         """Release a connection's logical state and remove empty inode entry."""
-        entry = self._entry(identity, connection)
-        entry.locks.close(connection)
-        entry.connections.remove(connection)
-        if not entry.connections:
-            del self._entries[identity]
+        with self._mutex:
+            entry = self._entry(identity, connection)
+            entry.locks.close(connection)
+            entry.connections.remove(connection)
+            if not entry.connections:
+                del self._entries[identity]
 
     def snapshot(self, identity: FileIdentity) -> dict[str, LockLevel]:
         """Return the current logical lock snapshot for one inode."""
-        entry = self._entries.get(identity)
-        return {} if entry is None else entry.locks.snapshot()
+        with self._mutex:
+            entry = self._entries.get(identity)
+            return {} if entry is None else entry.locks.snapshot()
 
     def _entry(self, identity: FileIdentity, connection: str) -> _InodeEntry:
         if not isinstance(identity, FileIdentity):

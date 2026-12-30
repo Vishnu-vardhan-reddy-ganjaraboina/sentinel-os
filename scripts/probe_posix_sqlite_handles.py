@@ -66,6 +66,27 @@ def read_exact_at(descriptor: int, amount: int, offset: int = 0) -> bytes:
     return b"".join(chunks)
 
 
+
+def truncate_descriptor(descriptor: int, size: int) -> None:
+    """Set a retained regular file descriptor to an exact byte length."""
+    if size < 0:
+        raise ValueError("File size cannot be negative")
+    os.ftruncate(descriptor, size)
+
+
+def descriptor_size(descriptor: int) -> int:
+    """Return the current size of the opened file, not a pathname target."""
+    metadata = os.fstat(descriptor)
+    if not stat.S_ISREG(metadata.st_mode):
+        raise OSError("Opened target is not a regular file")
+    return metadata.st_size
+
+
+def sync_descriptor(descriptor: int) -> None:
+    """Synchronize file data and metadata through the retained descriptor."""
+    os.fsync(descriptor)
+
+
 def exercise_retained_descriptor(directory: str | Path) -> dict[str, object]:
     """Demonstrate descriptor identity surviving a leaf-name replacement."""
     if os.name != "posix" or not hasattr(os, "O_NOFOLLOW"):

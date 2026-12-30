@@ -128,15 +128,16 @@ def test_file_identity_from_descriptor_groups_hard_links(tmp_path) -> None:
         os.close(first_fd)
 
 
-def test_file_identity_from_descriptor_rejects_non_regular_file(tmp_path) -> None:
+def test_file_identity_from_descriptor_rejects_non_regular_file() -> None:
     import os
 
-    directory_fd = os.open(tmp_path, os.O_RDONLY)
+    read_fd, write_fd = os.pipe()
     try:
         with pytest.raises(ValueError, match="regular file"):
-            FileIdentity.from_descriptor(directory_fd)
+            FileIdentity.from_descriptor(read_fd)
     finally:
-        os.close(directory_fd)
+        os.close(write_fd)
+        os.close(read_fd)
 
 
 def test_file_identity_from_descriptor_rejects_invalid_fd() -> None:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import threading
 
 import pytest
 
@@ -578,3 +579,65 @@ def test_registry_close_continues_after_error_and_can_be_retried(
         monkeypatch.setattr(os, "close", real_close)
         os.close(first_fd)
         os.close(second_fd)
+
+
+def test_concurrent_registry_close_is_idempotent(tmp_path) -> None:
+    registry = InodeLockRegistry()
+    descriptors: list[int] = []
+    for index in range(8):
+        path = tmp_path / f"concurrent-close-{index}.sqlite"
+        path.write_bytes(b"db")
+        descriptor = os.open(path, os.O_RDONLY)
+        descriptors.append(descriptor)
+        registry.attach_descriptor(descriptor, f"connection-{index}")
+
+    barrier = threading.Barrier(9)
+    errors: list[BaseException] = []
+
+    def close_registry() -> None:
+        try:
+            barrier.wait()
+            registry.close()
+        except BaseException as error:
+            errors.append(error)
+
+    workers = [threading.Thread(target=close_registry) for _ in range(8)]
+    try:
+        for worker in workers:
+            worker.start()
+        barrier.wait()
+        for worker in workers:
+            worker.join(timeout=5)
+        assert all(not worker.is_alive() for worker in workers)
+        assert errors == []
+        assert registry._entries == {}
+        registry.close()
+    finally:
+        for descriptor in descriptors:
+            os.close(descriptor)
+
+
+def test_attach_racing_with_close_never_leaves_live_registry_entry() -> None:
+    registry = InodeLockRegistry()
+    barrier = threading.Barrier(2)
+    outcomes: list[str] = []
+
+    def attach() -> None:
+        barrier.wait()
+        try:
+            registry.attach(FileIdentity(10, 777), "racing-connection")
+        except RuntimeError as error:
+            outcomes.append(str(error))
+        else:
+            outcomes.append("attached")
+
+    worker = threading.Thread(target=attach)
+    worker.start()
+    barrier.wait()
+    registry.close()
+    worker.join(timeout=5)
+
+    assert not worker.is_alive()
+    assert len(outcomes) == 1
+    assert outcomes[0] == "attached" or "shutting down or closed" in outcomes[0]
+    assert registry._entries == {}

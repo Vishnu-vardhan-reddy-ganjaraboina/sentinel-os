@@ -93,7 +93,7 @@ class ProcessLockModel:
                 )
             elif target == LockLevel.PENDING:
                 conflict = any(
-                    level >= LockLevel.PENDING for level in others.values()
+                    level >= LockLevel.RESERVED for level in others.values()
                 )
             else:
                 conflict = any(

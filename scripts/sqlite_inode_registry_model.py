@@ -78,14 +78,20 @@ class InodeLockRegistry:
 
     def _close_inherited_descriptors(self) -> None:
         """Close registry-owned duplicates in a fork child without locking."""
+        # This callback runs in the child before ordinary Python code resumes.
+        # Do not acquire the inherited mutex: another parent thread may have
+        # held it at fork, leaving it permanently locked in the child.
         for entry in self._entries.values():
             descriptor = entry.retained_descriptor
             if descriptor is not None:
                 try:
                     os.close(descriptor)
                 except OSError:
+                    # The child is abandoning this inherited registry anyway.
                     pass
                 entry.retained_descriptor = None
+        self._entries.clear()
+        self._shutdown_started = True
 
     def attach(self, identity: FileIdentity, connection: str) -> None:
         """Register a connection against one verified file identity."""

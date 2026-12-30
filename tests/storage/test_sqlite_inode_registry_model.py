@@ -694,3 +694,47 @@ def test_detach_racing_with_close_preserves_descriptor_ownership(tmp_path) -> No
             os.fstat(retained)
     finally:
         os.close(descriptor)
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="requires POSIX fork")
+def test_fork_child_shutdown_does_not_close_parent_descriptor(tmp_path) -> None:
+    path = tmp_path / "fork-child-close.sqlite"
+    path.write_bytes(b"db")
+    descriptor = os.open(path, os.O_RDONLY)
+    registry = InodeLockRegistry()
+    identity = registry.attach_descriptor(descriptor, "parent-connection")
+    retained = registry._entries[identity].retained_descriptor
+    assert retained is not None
+    read_fd, write_fd = os.pipe()
+    try:
+        child = os.fork()
+        if child == 0:
+            try:
+                os.close(read_fd)
+                child_closed = False
+                try:
+                    os.fstat(retained)
+                except OSError:
+                    child_closed = True
+                rejected = False
+                try:
+                    registry.close()
+                except RuntimeError:
+                    rejected = True
+                os.write(write_fd, b"1" if child_closed and rejected else b"0")
+            finally:
+                os.close(write_fd)
+                os._exit(0)
+        os.close(write_fd)
+        write_fd = -1
+        result = os.read(read_fd, 1)
+        _, status = os.waitpid(child, 0)
+        assert os.waitstatus_to_exitcode(status) == 0
+        assert result == b"1"
+        assert FileIdentity.from_descriptor(retained) == identity
+        registry.detach(identity, "parent-connection")
+    finally:
+        os.close(read_fd)
+        if write_fd >= 0:
+            os.close(write_fd)
+        os.close(descriptor)

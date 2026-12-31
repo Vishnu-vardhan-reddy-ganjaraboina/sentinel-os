@@ -770,13 +770,35 @@ def test_output_reader_failure_records_failed_execution(
     command = [sys.executable, "-c", "print('partial')"]
     recorder = InMemoryActionAuditRecorder()
     policy = policy_for(*host_rules(command), audit_recorder=recorder)
-    original_thread = Thread
+    monkeypatch.setattr(
+        "sentinel.execution.command.threading.Thread",
+        Thread,
+    )
+    original_popen = subprocess.Popen
 
-    class FailingReaderThread(original_thread):
-        def run(self) -> None:
+    class FailingStream:
+        def __init__(self, stream: Any) -> None:
+            self._stream = stream
+
+        def read(self, _size: int = -1) -> bytes:
             raise OSError("controlled output read failure")
 
-    monkeypatch.setattr("sentinel.execution.command.threading.Thread", FailingReaderThread)
+        def close(self) -> None:
+            self._stream.close()
+
+    class WrappedProcess:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            self._process = original_popen(*args, **kwargs)
+            self.stdout = FailingStream(self._process.stdout)
+            self.stderr = FailingStream(self._process.stderr)
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._process, name)
+
+    monkeypatch.setattr(
+        "sentinel.execution.command.subprocess.Popen",
+        WrappedProcess,
+    )
     with pytest.raises(CommandError, match="output reader failed"):
         CommandExecutor(action_policy=policy).run(command, identity=identity)
 

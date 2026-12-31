@@ -177,6 +177,26 @@ class SentinelUIManager(UIManager):
         self._navigation_history.clear()
         self._history_index = -1
 
+    def navigation_state(self) -> dict[str, Any]:
+        """Return a JSON-serializable snapshot of current navigation state."""
+        active_name = next(
+            (
+                name
+                for name, view in self._views.items()
+                if view.state.value == "active"
+            ),
+            None,
+        )
+        return {
+            "active_view": active_name,
+            "history": [
+                name
+                for name in self._navigation_history
+                if name in self._views
+            ],
+            "history_index": self._history_index,
+        }
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "window": (
@@ -188,6 +208,7 @@ class SentinelUIManager(UIManager):
                 view.to_dict()
                 for view in self._views.values()
             ],
+            "navigation": self.navigation_state(),
         }
 
     def __len__(self) -> int:

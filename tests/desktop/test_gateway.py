@@ -9,7 +9,6 @@ from sentinel.ui.service import UIService
 from sentinel.ui.view import UIView
 
 
-
 def make_gateway(*, grant_read: bool = True, grant_write: bool = True):
     security = SecurityManager()
     identity = SecurityIdentity("desktop-owner", "Desktop Owner", {Role.USER})

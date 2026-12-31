@@ -1,7 +1,7 @@
-"""Bounded framing primitives for the future local desktop IPC transport.
+"""Bounded framing and versioned message validation for desktop IPC.
 
-This module only encodes and decodes frames. It does not create sockets,
-authenticate peers, or provide confidentiality.
+This module does not create sockets, authenticate peers, or provide
+confidentiality. Those properties belong to the platform transport.
 """
 
 from __future__ import annotations
@@ -12,11 +12,15 @@ from collections.abc import Mapping
 from typing import Any
 
 _HEADER = struct.Struct("!I")
+PROTOCOL_VERSION = 1
 MAX_FRAME_BYTES = 1_048_576
+MAX_REQUEST_ID_LENGTH = 128
+_MESSAGE_TYPES = frozenset({"request", "response", "event"})
+_ENVELOPE_KEYS = frozenset({"version", "request_id", "type", "payload"})
 
 
 class IPCFrameError(ValueError):
-    """Raised when an IPC frame is malformed or exceeds configured limits."""
+    """Raised when an IPC frame or message envelope is malformed."""
 
 
 def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -32,13 +36,44 @@ def _reject_non_finite(value: str) -> None:
     raise IPCFrameError(f"JSON frame contains invalid numeric constant: {value}.")
 
 
-def encode_frame(message: Mapping[str, Any]) -> bytes:
-    """Encode one JSON object as a four-byte-length-prefixed UTF-8 frame."""
+def validate_message(message: Mapping[str, Any]) -> dict[str, Any]:
+    """Validate and copy one protocol-v1 envelope with an object payload."""
     if not isinstance(message, Mapping):
-        raise TypeError("message must be a mapping.")
+        raise IPCFrameError("IPC message must be an object.")
+    if set(message) != _ENVELOPE_KEYS:
+        raise IPCFrameError("IPC message has missing or unknown envelope fields.")
+    version = message["version"]
+    if type(version) is not int or version != PROTOCOL_VERSION:
+        raise IPCFrameError("Unsupported IPC protocol version.")
+    request_id = message["request_id"]
+    if (
+        not isinstance(request_id, str)
+        or not request_id
+        or len(request_id) > MAX_REQUEST_ID_LENGTH
+        or not request_id.isascii()
+        or any(ord(char) < 33 or ord(char) > 126 for char in request_id)
+    ):
+        raise IPCFrameError("IPC request_id is invalid.")
+    message_type = message["type"]
+    if not isinstance(message_type, str) or message_type not in _MESSAGE_TYPES:
+        raise IPCFrameError("IPC message type is unsupported.")
+    payload = message["payload"]
+    if not isinstance(payload, dict):
+        raise IPCFrameError("IPC message payload must be an object.")
+    return {
+        "version": PROTOCOL_VERSION,
+        "request_id": request_id,
+        "type": message_type,
+        "payload": payload.copy(),
+    }
+
+
+def encode_frame(message: Mapping[str, Any]) -> bytes:
+    """Validate and encode one length-prefixed UTF-8 JSON envelope."""
+    envelope = validate_message(message)
     try:
         payload = json.dumps(
-            dict(message),
+            envelope,
             ensure_ascii=False,
             allow_nan=False,
             separators=(",", ":"),
@@ -51,7 +86,7 @@ def encode_frame(message: Mapping[str, Any]) -> bytes:
 
 
 def decode_frame(frame: bytes) -> dict[str, Any]:
-    """Decode exactly one complete frame; reject truncation and trailing bytes."""
+    """Decode exactly one complete frame and validate its protocol envelope."""
     if not isinstance(frame, bytes):
         raise TypeError("frame must be bytes.")
     if len(frame) < _HEADER.size:
@@ -67,8 +102,8 @@ def decode_frame(frame: bytes) -> dict[str, Any]:
             object_pairs_hook=_reject_duplicate_keys,
             parse_constant=_reject_non_finite,
         )
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
         raise IPCFrameError("IPC frame does not contain valid UTF-8 JSON.") from exc
     if not isinstance(decoded, dict):
         raise IPCFrameError("IPC frame payload must be a JSON object.")
-    return decoded
+    return validate_message(decoded)

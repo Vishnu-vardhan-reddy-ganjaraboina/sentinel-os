@@ -61,13 +61,19 @@ class DesktopAPIGateway:
         if permission is None:
             return self._error(HTTPStatus.METHOD_NOT_ALLOWED, "Method not allowed.")
 
-        if not self._security.is_active_session(session):
-            return self._error(HTTPStatus.UNAUTHORIZED, "Authentication required.")
+        # authorize_session checks session identity, token digest, expiry,
+        # registration, and permission together under SecurityManager's lock.
+        # Do not split this into is_active_session() plus authorize_session():
+        # that creates an avoidable revocation window between the two checks.
         if not self._security.authorize_session(session, permission):
+            if not self._security.is_active_session(session):
+                return self._error(
+                    HTTPStatus.UNAUTHORIZED,
+                    "Authentication required.",
+                )
             return self._error(HTTPStatus.FORBIDDEN, "Permission denied.")
 
-        # Dispatch outside SecurityManager's lock. Session and permission
-        # validity are checked together immediately before dispatch.
+        # Application handlers execute after the security lock is released.
         return self._api.handle(request)
 
     def _session_for(self, request: Request):

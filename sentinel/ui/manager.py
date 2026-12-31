@@ -187,14 +187,19 @@ class SentinelUIManager(UIManager):
             ),
             None,
         )
+        history = [
+            name
+            for name in self._navigation_history
+            if name in self._views
+        ]
         return {
             "active_view": active_name,
-            "history": [
-                name
-                for name in self._navigation_history
-                if name in self._views
-            ],
-            "history_index": self._history_index,
+            "history": history,
+            "history_index": (
+                history.index(active_name)
+                if active_name in history
+                else -1
+            ),
         }
 
     def to_dict(self) -> dict[str, Any]:

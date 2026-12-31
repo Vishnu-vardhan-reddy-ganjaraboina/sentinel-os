@@ -868,7 +868,7 @@ def test_worker_reports_pipe_close_failure_after_success(monkeypatch) -> None:
     assert sum(
         "successful-path pipe close failure" in note
         for note in caught.value.__notes__
-    ) == 2
+    ) == 1
 
 
 def test_worker_preserves_startup_error_when_pipe_close_fails(monkeypatch) -> None:

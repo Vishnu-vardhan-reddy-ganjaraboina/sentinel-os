@@ -170,6 +170,7 @@ class CommandExecutor:
         readers: list[threading.Thread] = []
         execution_started = False
         outcome_recorded = False
+        terminal_outcome: tuple[bool, str] | None = None
         try:
             try:
                 policy.consume_receipt(
@@ -227,6 +228,7 @@ class CommandExecutor:
                 _terminate_process_tree(process)
                 for reader in readers:
                     reader.join(timeout=2.0)
+                terminal_outcome = (False, "timeout")
                 policy.record_outcome(
                     identity,
                     action,
@@ -260,6 +262,7 @@ class CommandExecutor:
                 stdout += "\n[Sentinel: output truncated]"
             if truncated["stderr"]:
                 stderr += "\n[Sentinel: output truncated]"
+            terminal_outcome = (returncode == 0, f"exit_code:{returncode}")
             policy.record_outcome(
                 identity,
                 action,
@@ -272,8 +275,6 @@ class CommandExecutor:
             raise ExecutionTimeoutError(
                 f"Command timed out after {timeout} seconds."
             ) from None
-        except ActionPolicyError:
-            raise
         except OSError as exc:
             cleanup_error: BaseException | None = None
             if process is not None:
@@ -316,11 +317,15 @@ class CommandExecutor:
                         cleanup_error = exc
             if execution_started and not outcome_recorded:
                 try:
+                    succeeded, detail = terminal_outcome or (
+                        False,
+                        "execution_failed",
+                    )
                     policy.record_outcome(
                         identity,
                         action,
-                        succeeded=False,
-                        detail="execution_failed",
+                        succeeded=succeeded,
+                        detail=detail,
                         approval=approval,
                     )
                     outcome_recorded = True

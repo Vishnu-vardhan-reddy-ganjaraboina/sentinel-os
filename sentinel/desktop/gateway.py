@@ -61,12 +61,13 @@ class DesktopAPIGateway:
         if permission is None:
             return self._error(HTTPStatus.METHOD_NOT_ALLOWED, "Method not allowed.")
 
-        if not self._security.authorize(session.identity, permission):
+        if not self._security.authorize_session(session, permission):
+            if not self._security.is_registered_identity(session.identity):
+                return self._error(HTTPStatus.UNAUTHORIZED, "Authentication required.")
             return self._error(HTTPStatus.FORBIDDEN, "Permission denied.")
 
-        # Dispatch outside SecurityManager's lock. Route handlers are trusted
-        # application code and must not execute while the global security lock
-        # is held; the resolved session is revalidated immediately above.
+        # Dispatch outside SecurityManager's lock. Session and permission
+        # validity are checked together immediately before dispatch.
         return self._api.handle(request)
 
     def _session_for(self, request: Request):

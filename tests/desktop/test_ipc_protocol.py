@@ -9,6 +9,8 @@ from sentinel.desktop.ipc_protocol import (
     PROTOCOL_VERSION,
     decode_frame,
     encode_frame,
+    receive_frame,
+    send_frame,
     validate_message,
 )
 
@@ -109,3 +111,40 @@ def test_decode_rejects_invalid_utf8_json_and_non_finite_numbers():
     for payload in (bytes((255,)), b"{", b'{"x":NaN}'):
         with pytest.raises(IPCFrameError):
             decode_frame(raw_frame(payload))
+
+
+class FragmentedStream:
+    def __init__(self, data: bytes, fragment_size: int = 2):
+        self.data = data
+        self.fragment_size = fragment_size
+        self.sent = b""
+
+    def recv(self, size: int) -> bytes:
+        take = min(size, self.fragment_size, len(self.data))
+        chunk, self.data = self.data[:take], self.data[take:]
+        return chunk
+
+    def sendall(self, data: bytes) -> None:
+        self.sent += data
+
+
+def test_receive_frame_handles_fragmented_stream_reads():
+    message = envelope({"action": "navigate"})
+    stream = FragmentedStream(encode_frame(message), fragment_size=1)
+
+    assert receive_frame(stream) == message
+
+
+def test_receive_frame_rejects_early_stream_close():
+    stream = FragmentedStream(struct.pack("!I", 10) + b"{}", fragment_size=2)
+    with pytest.raises(IPCFrameError):
+        receive_frame(stream)
+
+
+def test_send_frame_writes_one_complete_frame():
+    stream = FragmentedStream(b"")
+    message = envelope({"action": "navigate"})
+
+    send_frame(stream, message)
+
+    assert decode_frame(stream.sent) == message

@@ -623,7 +623,7 @@ class IsolatedWorker:
                 except OSError as cleanup_error:
                     exc.add_note(
                         f"Bubblewrap temporary directory cleanup failed; "
-                        f"retained at {root}: {cleanup_detail!r}"
+                        f"retained at {root}: {cleanup_error!r}"
                     )
             raise
 
@@ -1035,7 +1035,7 @@ class IsolatedWorker:
                     raise
                 active_error.add_note(
                     f"Worker termination during I/O cleanup also failed: "
-                    f"{cleanup_detail!r}"
+                    f"{cleanup_error!r}"
                 )
             finally:
                 io_cleanup_errors: list[Exception] = []
@@ -1394,7 +1394,7 @@ class _WindowsJob:
                     )
             except OSError as cleanup_error:
                 error.add_note(
-                    f"Closing the process handle also failed: {cleanup_detail!r}"
+                    f"Closing the process handle also failed: {cleanup_error!r}"
                 )
             self._close_preserving_error(error)
             raise
@@ -1417,7 +1417,7 @@ class _WindowsJob:
         except OSError as cleanup_error:
             error.add_note(
                 f"Closing the partially initialized Job Object failed: "
-                f"{cleanup_detail!r}"
+                f"{cleanup_error!r}"
             )
 
     def _last_error(self) -> int:

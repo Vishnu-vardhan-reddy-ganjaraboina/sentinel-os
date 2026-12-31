@@ -117,6 +117,21 @@ def test_worker_terminates_descendant_after_leader_exits(tmp_path) -> None:
             )
             if "Z" in state:
                 return
+        elif os.name == "nt":
+            import ctypes
+            from ctypes import wintypes
+
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.OpenProcess.argtypes = [
+                wintypes.DWORD, wintypes.BOOL, wintypes.DWORD
+            ]
+            kernel32.OpenProcess.restype = wintypes.HANDLE
+            kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+            handle = kernel32.OpenProcess(0x1000, False, child_pid)
+            if handle:
+                kernel32.CloseHandle(handle)
+            elif ctypes.get_last_error() == 87:
+                return
         else:
             try:
                 os.kill(child_pid, 0)

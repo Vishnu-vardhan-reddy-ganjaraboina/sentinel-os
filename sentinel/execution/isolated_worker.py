@@ -623,7 +623,7 @@ class IsolatedWorker:
                 except OSError as cleanup_error:
                     exc.add_note(
                         f"Bubblewrap temporary directory cleanup failed; "
-                        f"retained at {root}: {cleanup_error!r}"
+                        f"retained at {root}: {cleanup_detail!r}"
                     )
             raise
 
@@ -925,7 +925,7 @@ class IsolatedWorker:
                         _mark_workspace_retention(active_error)
                     for cleanup_error in cleanup_errors:
                         active_error.add_note(
-                            f"Worker cleanup also failed: {cleanup_error!r}"
+                            f"Worker cleanup also failed: {cleanup_detail!r}"
                         )
                 else:
                     cleanup_failure = ProcessError(
@@ -934,7 +934,7 @@ class IsolatedWorker:
                     if termination_failed:
                         _mark_workspace_retention(cleanup_failure)
                     for cleanup_error in cleanup_errors:
-                        cleanup_failure.add_note(repr(cleanup_error))
+                        cleanup_failure.add_note(repr(cleanup_detail))
                     raise cleanup_failure from cleanup_errors[0]
         policy.record_outcome(
             identity, action, succeeded=True, detail="completed", approval=approval
@@ -1035,7 +1035,7 @@ class IsolatedWorker:
                     raise
                 active_error.add_note(
                     f"Worker termination during I/O cleanup also failed: "
-                    f"{cleanup_error!r}"
+                    f"{cleanup_detail!r}"
                 )
             finally:
                 io_cleanup_errors: list[Exception] = []
@@ -1068,16 +1068,16 @@ class IsolatedWorker:
                         io_cleanup_errors.append(exc)
                 if io_cleanup_errors:
                     if active_error is not None:
-                        for cleanup_error in io_cleanup_errors:
+                        for cleanup_detail in io_cleanup_errors:
                             active_error.add_note(
-                                f"Worker pipe cleanup also failed: {cleanup_error!r}"
+                                f"Worker pipe cleanup also failed: {cleanup_detail!r}"
                             )
                     else:
                         cleanup_failure = ProcessError(
                             "Worker I/O cleanup failed."
                         )
-                        for cleanup_error in io_cleanup_errors:
-                            cleanup_failure.add_note(repr(cleanup_error))
+                        for cleanup_detail in io_cleanup_errors:
+                            cleanup_failure.add_note(repr(cleanup_detail))
                         raise cleanup_failure from io_cleanup_errors[0]
         if (reader_started and reader.is_alive()) or (
             writer_started and writer.is_alive()
@@ -1394,7 +1394,7 @@ class _WindowsJob:
                     )
             except OSError as cleanup_error:
                 error.add_note(
-                    f"Closing the process handle also failed: {cleanup_error!r}"
+                    f"Closing the process handle also failed: {cleanup_detail!r}"
                 )
             self._close_preserving_error(error)
             raise
@@ -1417,7 +1417,7 @@ class _WindowsJob:
         except OSError as cleanup_error:
             error.add_note(
                 f"Closing the partially initialized Job Object failed: "
-                f"{cleanup_error!r}"
+                f"{cleanup_detail!r}"
             )
 
     def _last_error(self) -> int:

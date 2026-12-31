@@ -11,24 +11,44 @@ from sentinel.ui.interfaces import View
 
 
 class UIView(View):
-    """
-    Default implementation of a UI view.
-    """
+    """Default implementation of a UI view with accessible metadata."""
 
     def __init__(
         self,
         name: str,
+        *,
+        accessible_name: str | None = None,
+        description: str | None = None,
     ) -> None:
-
-        if not name:
+        if not isinstance(name, str) or not name.strip():
             raise ValueError("name cannot be empty")
+        if accessible_name is not None and (
+            not isinstance(accessible_name, str) or not accessible_name.strip()
+        ):
+            raise ValueError("accessible_name must be a non-empty string")
+        if description is not None and (
+            not isinstance(description, str) or not description.strip()
+        ):
+            raise ValueError("description must be a non-empty string")
 
         self._name = name
+        self._accessible_name = accessible_name or name
+        self._description = description
         self._state = ViewState.CREATED
 
     @property
     def name(self) -> str:
         return self._name
+
+    @property
+    def accessible_name(self) -> str:
+        """Human-readable name suitable for assistive technologies."""
+        return self._accessible_name
+
+    @property
+    def description(self) -> str | None:
+        """Optional explanatory text for assistive technologies."""
+        return self._description
 
     @property
     def state(self) -> ViewState:
@@ -43,6 +63,9 @@ class UIView(View):
     def to_dict(self) -> dict[str, Any]:
         return {
             "name": self.name,
+            "accessible_name": self.accessible_name,
+            "description": self.description,
+            "role": "region",
             "state": self.state.value,
         }
 
@@ -56,7 +79,6 @@ class UIView(View):
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, UIView):
             return False
-
         return self.name == other.name
 
     def __hash__(self) -> int:

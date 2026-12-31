@@ -275,18 +275,32 @@ class CommandExecutor:
         except ActionPolicyError:
             raise
         except OSError as exc:
+            cleanup_error: BaseException | None = None
             if process is not None:
-                _terminate_process_tree(process)
+                try:
+                    _terminate_process_tree(process)
+                except BaseException as cleanup_exc:
+                    cleanup_error = cleanup_exc
             if execution_started and not outcome_recorded:
-                policy.record_outcome(
-                    identity,
-                    action,
-                    succeeded=False,
-                    detail="launch_error",
-                    approval=approval,
+                try:
+                    policy.record_outcome(
+                        identity,
+                        action,
+                        succeeded=False,
+                        detail="execution_failed" if process is not None else "launch_error",
+                        approval=approval,
+                    )
+                    outcome_recorded = True
+                except BaseException as audit_exc:
+                    if cleanup_error is None:
+                        cleanup_error = audit_exc
+            command_error = CommandError("Command could not be started.")
+            if cleanup_error is not None and hasattr(command_error, "add_note"):
+                command_error.add_note(
+                    f"Command cleanup or failure audit also failed: "
+                    f"{cleanup_error!r}"
                 )
-                outcome_recorded = True
-            raise CommandError("Command could not be started.") from exc
+            raise command_error from exc
         except BaseException as primary_exc:
             cleanup_error: BaseException | None = None
             if process is not None:

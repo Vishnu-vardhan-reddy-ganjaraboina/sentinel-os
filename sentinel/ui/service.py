@@ -49,6 +49,10 @@ class UIService:
         """Activate a view and hide the other registered views."""
         return self._manager.activate_view(name)
 
+    def clear_focus(self) -> None:
+        """Clear logical keyboard focus from all registered views."""
+        self._manager.clear_focus()
+
     def views(self) -> list[View]:
         return self._manager.views()
 

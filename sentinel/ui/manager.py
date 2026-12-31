@@ -72,7 +72,9 @@ class SentinelUIManager(UIManager):
             self._history_index < 0
             or self._navigation_history[self._history_index] != name
         ):
-            self._navigation_history = self._navigation_history[: self._history_index + 1]
+            self._navigation_history = self._navigation_history[
+                : self._history_index + 1
+            ]
             self._navigation_history.append(name)
             self._history_index = len(self._navigation_history) - 1
         for view_name, view in self._views.items():

@@ -779,6 +779,10 @@ def test_output_reader_failure_records_failed_execution(
         def read(self, _size: int = -1) -> bytes:
             raise OSError("controlled output read failure")
 
+        @property
+        def closed(self) -> bool:
+            return self._stream.closed
+
         def close(self) -> None:
             self._stream.close()
 

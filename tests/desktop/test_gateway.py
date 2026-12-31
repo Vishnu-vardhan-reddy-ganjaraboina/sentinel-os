@@ -1,5 +1,6 @@
 from sentinel.api.constants import HTTPMethod
 from sentinel.api.request import APIRequest
+from sentinel.desktop.gateway import DesktopAPIGateway
 from sentinel.security.constants import Permission, Role
 from sentinel.security.credentials import SecurityCredentials
 from sentinel.security.identity import SecurityIdentity
@@ -7,7 +8,6 @@ from sentinel.security.manager import SecurityManager
 from sentinel.ui.service import UIService
 from sentinel.ui.view import UIView
 
-from sentinel.desktop.gateway import DesktopAPIGateway
 
 
 def make_gateway(*, grant_read: bool = True, grant_write: bool = True):

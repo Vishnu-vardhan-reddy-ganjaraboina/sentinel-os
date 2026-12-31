@@ -65,6 +65,10 @@ class UIService:
         """Dispatch a supported keyboard navigation shortcut."""
         return self._manager.handle_key(key)
 
+    def drain_accessibility_events(self) -> list[dict[str, Any]]:
+        """Return queued accessibility events for a platform adapter."""
+        return self._manager.drain_accessibility_events()
+
     def clear_focus(self) -> None:
         """Clear logical keyboard focus from all registered views."""
         self._manager.clear_focus()

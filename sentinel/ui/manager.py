@@ -28,6 +28,8 @@ class SentinelUIManager(UIManager):
         self._window: Window | None = None
         self._navigation_history: list[str] = []
         self._history_index = -1
+        self._accessibility_events: list[dict[str, Any]] = []
+        self._accessibility_sequence = 0
 
     @property
     def window(self) -> Window | None:
@@ -78,6 +80,7 @@ class SentinelUIManager(UIManager):
                 view.hide()
         active_view.show()
         active_view.focus()
+        self._announce_view_activation(active_view)
         return active_view
 
     def navigate(self, direction: int = 1) -> View:
@@ -151,6 +154,25 @@ class SentinelUIManager(UIManager):
             return None
         return action()
 
+    def _announce_view_activation(self, view: View) -> None:
+        """Queue a semantic announcement for the platform accessibility adapter."""
+        self._accessibility_sequence += 1
+        self._accessibility_events.append(
+            {
+                "sequence": self._accessibility_sequence,
+                "event": "view_activated",
+                "role": "region",
+                "name": getattr(view, "accessible_name", view.name),
+                "description": getattr(view, "description", None),
+            }
+        )
+
+    def drain_accessibility_events(self) -> list[dict[str, Any]]:
+        """Return queued accessibility events once, preserving event order."""
+        events = self._accessibility_events
+        self._accessibility_events = []
+        return [dict(event) for event in events]
+
     def clear_focus(self) -> None:
         """Remove logical focus from every registered view."""
         for view in self._views.values():
@@ -176,6 +198,7 @@ class SentinelUIManager(UIManager):
         self._window = None
         self._navigation_history.clear()
         self._history_index = -1
+        self._accessibility_events.clear()
 
     def navigation_state(self) -> dict[str, Any]:
         """Return a JSON-serializable snapshot of current navigation state."""

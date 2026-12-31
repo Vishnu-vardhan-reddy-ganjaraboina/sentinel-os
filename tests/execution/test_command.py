@@ -745,3 +745,21 @@ def test_process_group_cleanup_kills_descendant_after_leader_exits(
         for stream in (process.stdout, process.stderr):
             if stream is not None:
                 stream.close()
+
+def test_reader_thread_start_failure_records_terminal_audit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    command = [sys.executable, "-c", "print('must-not-escape')"]
+    recorder = InMemoryActionAuditRecorder()
+    policy = policy_for(*host_rules(command), audit_recorder=recorder)
+
+    def fail_reader_start(self: Thread) -> None:
+        raise RuntimeError("controlled reader startup failure")
+
+    monkeypatch.setattr(Thread, "start", fail_reader_start)
+    with pytest.raises(RuntimeError, match="reader startup failure"):
+        CommandExecutor(action_policy=policy).run(command, identity=identity)
+
+    outcomes = [event for event in recorder.events if event.phase == "failed"]
+    assert len(outcomes) == 1
+    assert outcomes[0].detail == "execution_failed"

@@ -287,7 +287,7 @@ class CommandExecutor:
                 )
                 outcome_recorded = True
             raise CommandError("Command could not be started.") from exc
-        except BaseException:
+        except BaseException as primary_exc:
             cleanup_error: BaseException | None = None
             if process is not None:
                 try:
@@ -316,13 +316,11 @@ class CommandExecutor:
             if cleanup_error is not None:
                 # Preserve the primary execution failure while retaining cleanup
                 # and audit diagnostics for callers.
-                if hasattr(sys, "exception"):
-                    active = sys.exception()
-                    if active is not None and hasattr(active, "add_note"):
-                        active.add_note(
-                            f"Command cleanup or failure audit also failed: "
-                            f"{cleanup_error!r}"
-                        )
+                if hasattr(primary_exc, "add_note"):
+                    primary_exc.add_note(
+                        f"Command cleanup or failure audit also failed: "
+                        f"{cleanup_error!r}"
+                    )
             raise
         finally:
             if process is not None:

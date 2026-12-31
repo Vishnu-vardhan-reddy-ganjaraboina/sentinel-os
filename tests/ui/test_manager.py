@@ -389,3 +389,28 @@ def test_clear_discards_pending_accessibility_events() -> None:
     manager.clear()
 
     assert manager.drain_accessibility_events() == []
+
+
+def test_navigation_state_preserves_cursor_when_history_contains_repeated_views() -> None:
+    manager = SentinelUIManager()
+    home = UIView("home")
+    settings = UIView("settings")
+    manager.add_view(home)
+    manager.add_view(settings)
+
+    manager.activate_view("home")
+    manager.activate_view("settings")
+    manager.activate_view("home")
+
+    snapshot = manager.navigation_state()
+
+    assert snapshot == {
+        "active_view": "home",
+        "history": ["home", "settings", "home"],
+        "history_index": 2,
+    }
+
+    assert manager.go_back() is settings
+    assert manager.navigation_state()["history_index"] == 1
+    assert manager.go_forward() is home
+    assert manager.navigation_state()["history_index"] == 2

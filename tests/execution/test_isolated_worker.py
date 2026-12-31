@@ -820,6 +820,55 @@ def test_output_limit_termination_failure_is_reported_without_thread_exception(
             process.stdout.close()
 
 
+def test_worker_cleans_up_when_stdout_reader_thread_cannot_start(
+    monkeypatch,
+) -> None:
+    import subprocess
+    from threading import Thread as RealThread
+
+    import sentinel.execution.isolated_worker as worker_module
+
+    worker = make_worker()
+    process = subprocess.Popen(
+        [sys.executable, "-S", "-c", "import time; time.sleep(30)"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+    )
+    starts = 0
+
+    class FailingSecondThread(RealThread):
+        def start(self) -> None:
+            nonlocal starts
+            starts += 1
+            if starts == 2:
+                raise RuntimeError("simulated reader thread startup failure")
+            super().start()
+
+    monkeypatch.setattr(worker_module, "Thread", FailingSecondThread)
+    try:
+        with pytest.raises(RuntimeError, match="reader thread startup failure"):
+            worker._communicate_bounded(
+                process,
+                b'{"callable":"tests.execution.worker_fixtures:add","args":[1,2],"kwargs":{}}',
+                1024,
+                timeout=3.0,
+                job=None,
+                grace=0.1,
+            )
+        assert process.poll() is not None
+        assert process.stdin is not None and process.stdin.closed
+        assert process.stdout is not None and process.stdout.closed
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait(timeout=2.0)
+        if process.stdin is not None and not process.stdin.closed:
+            process.stdin.close()
+        if process.stdout is not None and not process.stdout.closed:
+            process.stdout.close()
+
+
 def test_worker_handles_child_exit_before_accepting_request() -> None:
     import subprocess
 

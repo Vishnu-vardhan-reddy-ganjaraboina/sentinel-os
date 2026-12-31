@@ -1038,16 +1038,47 @@ class IsolatedWorker:
                     f"{cleanup_error!r}"
                 )
             finally:
+                io_cleanup_errors: list[Exception] = []
                 if writer_started:
-                    writer.join(timeout=grace + 1.0)
-                elif not worker_stdin.closed:
-                    worker_stdin.close()
+                    try:
+                        writer.join(timeout=grace + 1.0)
+                    except Exception as cleanup_error:
+                        io_cleanup_errors.append(cleanup_error)
+                else:
+                    try:
+                        if not worker_stdin.closed:
+                            worker_stdin.close()
+                    except Exception as cleanup_error:
+                        io_cleanup_errors.append(cleanup_error)
                 if reader_started:
-                    reader.join(timeout=grace + 1.0)
-                elif not worker_stdout.closed:
-                    worker_stdout.close()
+                    try:
+                        reader.join(timeout=grace + 1.0)
+                    except Exception as cleanup_error:
+                        io_cleanup_errors.append(cleanup_error)
+                else:
+                    try:
+                        if not worker_stdout.closed:
+                            worker_stdout.close()
+                    except Exception as cleanup_error:
+                        io_cleanup_errors.append(cleanup_error)
                 if reader_started and not reader.is_alive():
-                    worker_stdout.close()
+                    try:
+                        worker_stdout.close()
+                    except Exception as cleanup_error:
+                        io_cleanup_errors.append(cleanup_error)
+                if io_cleanup_errors:
+                    if active_error is not None:
+                        for cleanup_error in io_cleanup_errors:
+                            active_error.add_note(
+                                f"Worker pipe cleanup also failed: {cleanup_error!r}"
+                            )
+                    else:
+                        cleanup_failure = ProcessError(
+                            "Worker I/O cleanup failed."
+                        )
+                        for cleanup_error in io_cleanup_errors:
+                            cleanup_failure.add_note(repr(cleanup_error))
+                        raise cleanup_failure from io_cleanup_errors[0]
         if (reader_started and reader.is_alive()) or (
             writer_started and writer.is_alive()
         ):

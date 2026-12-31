@@ -14,12 +14,12 @@ from sentinel.desktop.ipc_protocol import (
 )
 
 
-def envelope(payload=None, **overrides):
+def envelope(payload={}, **overrides):
     message = {
         "version": PROTOCOL_VERSION,
         "request_id": "req-001",
         "type": "request",
-        "payload": {} if payload is None else payload,
+        "payload": payload,
     }
     message.update(overrides)
     return message

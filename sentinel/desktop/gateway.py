@@ -17,6 +17,7 @@ from sentinel.api.response import APIResponse
 from sentinel.security.constants import Permission
 from sentinel.security.manager import SecurityManager
 from sentinel.ui.exceptions import ViewNotFoundError
+from sentinel.ui.exceptions import ViewNotFoundError
 from sentinel.ui.service import UIService
 
 

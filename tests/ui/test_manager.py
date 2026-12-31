@@ -101,3 +101,27 @@ def test_to_dict():
 
     assert data["window"]["title"] == "Sentinel"
     assert len(data["views"]) == 1
+
+def test_activate_view_shows_selected_and_hides_others() -> None:
+    manager = SentinelUIManager()
+    home = UIView("home")
+    settings = UIView("settings")
+    manager.add_view(home)
+    manager.add_view(settings)
+
+    activated = manager.activate_view("settings")
+
+    assert activated is settings
+    assert settings.state.value == "active"
+    assert home.state.value == "hidden"
+
+
+def test_activate_missing_view_does_not_change_registered_views() -> None:
+    manager = SentinelUIManager()
+    home = UIView("home")
+    manager.add_view(home)
+
+    with pytest.raises(ViewNotFoundError):
+        manager.activate_view("missing")
+
+    assert home.state.value == "created"

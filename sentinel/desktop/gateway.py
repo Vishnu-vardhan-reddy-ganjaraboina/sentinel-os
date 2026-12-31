@@ -17,7 +17,6 @@ from sentinel.api.response import APIResponse
 from sentinel.security.constants import Permission
 from sentinel.security.manager import SecurityManager
 from sentinel.ui.exceptions import ViewNotFoundError
-from sentinel.ui.exceptions import ViewNotFoundError
 from sentinel.ui.service import UIService
 
 
@@ -63,10 +62,14 @@ class DesktopAPIGateway:
         if permission is None:
             return self._error(HTTPStatus.METHOD_NOT_ALLOWED, "Method not allowed.")
 
-        if not self._security.authorize(session.identity, permission):
+        try:
+            return self._security.authorize_and_admit(
+                session.identity,
+                permission,
+                lambda: self._api.handle(request),
+            )
+        except PermissionError:
             return self._error(HTTPStatus.FORBIDDEN, "Permission denied.")
-
-        return self._api.handle(request)
 
     def _session_for(self, request: Request):
         authorization = request.headers.get("Authorization", "")

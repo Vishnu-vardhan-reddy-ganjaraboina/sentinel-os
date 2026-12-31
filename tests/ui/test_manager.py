@@ -301,3 +301,38 @@ def test_keyboard_shortcut_rejects_non_string_input() -> None:
 
     with pytest.raises(ValueError, match="key must be a string"):
         manager.handle_key(12)  # type: ignore[arg-type]
+
+
+def test_navigation_state_snapshot_is_serializable_and_owner_scoped() -> None:
+    manager = SentinelUIManager()
+    home = UIView("home")
+    settings = UIView("settings")
+    manager.add_view(home)
+    manager.add_view(settings)
+    manager.activate_view("home")
+    manager.activate_view("settings")
+
+    snapshot = manager.navigation_state()
+
+    assert snapshot == {
+        "active_view": "settings",
+        "history": ["home", "settings"],
+        "history_index": 1,
+    }
+    assert manager.to_dict()["navigation"] == snapshot
+
+
+def test_navigation_state_filters_removed_views() -> None:
+    manager = SentinelUIManager()
+    home = UIView("home")
+    settings = UIView("settings")
+    manager.add_view(home)
+    manager.add_view(settings)
+    manager.activate_view("home")
+    manager.activate_view("settings")
+    manager.remove_view("home")
+
+    snapshot = manager.navigation_state()
+
+    assert snapshot["active_view"] == "settings"
+    assert snapshot["history"] == ["settings"]

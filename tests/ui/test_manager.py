@@ -125,3 +125,34 @@ def test_activate_missing_view_does_not_change_registered_views() -> None:
         manager.activate_view("missing")
 
     assert home.state.value == "created"
+
+
+def test_activate_view_moves_focus_and_hides_previous_view() -> None:
+    manager = SentinelUIManager()
+    home = UIView("home")
+    settings = UIView("settings")
+    manager.add_view(home)
+    manager.add_view(settings)
+    manager.activate_view("home")
+
+    manager.activate_view("settings")
+
+    assert home.state.value == "hidden"
+    assert home.focused is False
+    assert settings.state.value == "active"
+    assert settings.focused is True
+
+
+def test_clear_focus_clears_all_registered_views() -> None:
+    manager = SentinelUIManager()
+    home = UIView("home")
+    settings = UIView("settings")
+    manager.add_view(home)
+    manager.add_view(settings)
+    manager.activate_view("settings")
+
+    manager.clear_focus()
+
+    assert home.focused is False
+    assert settings.focused is False
+    assert settings.state.value == "active"

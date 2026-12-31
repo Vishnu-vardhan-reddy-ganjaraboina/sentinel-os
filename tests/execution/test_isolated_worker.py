@@ -132,7 +132,8 @@ def test_worker_timeout_terminates_descendant_processes() -> None:
                     time.sleep(0.05)
                 else:
                     pytest.fail(
-                        f"Worker descendant {child_pid} survived process-group termination"
+                        "Worker descendant "
+                        f"{child_pid} survived process-group termination"
                     )
 
 

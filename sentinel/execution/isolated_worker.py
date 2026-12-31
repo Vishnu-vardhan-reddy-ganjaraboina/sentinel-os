@@ -993,10 +993,14 @@ class IsolatedWorker:
 
         writer = Thread(target=write_request, name="sentinel-worker-stdin", daemon=True)
         reader = Thread(target=drain_output, name="sentinel-worker-stdout", daemon=True)
-        writer.start()
-        reader.start()
+        writer_started = False
+        reader_started = False
         deadline = time.monotonic() + timeout
         try:
+            writer.start()
+            writer_started = True
+            reader.start()
+            reader_started = True
             while process.poll() is None:
                 if cancel_event is not None and cancel_event.is_set():
                     self._terminate(process, job, grace)
@@ -1024,11 +1028,19 @@ class IsolatedWorker:
                 if process.poll() is not None:
                     self._terminate(process, job, grace)
             finally:
-                writer.join(timeout=grace + 1.0)
-                reader.join(timeout=grace + 1.0)
-                if not reader.is_alive():
+                if writer_started:
+                    writer.join(timeout=grace + 1.0)
+                elif not worker_stdin.closed:
+                    worker_stdin.close()
+                if reader_started:
+                    reader.join(timeout=grace + 1.0)
+                elif not worker_stdout.closed:
                     worker_stdout.close()
-        if reader.is_alive() or writer.is_alive():
+                if reader_started and not reader.is_alive():
+                    worker_stdout.close()
+        if (reader_started and reader.is_alive()) or (
+            writer_started and writer.is_alive()
+        ):
             raise ProcessError("Worker I/O did not stop after process termination.")
         if termination_errors:
             raise ProcessError(

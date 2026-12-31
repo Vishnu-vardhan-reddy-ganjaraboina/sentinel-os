@@ -821,8 +821,8 @@ def test_output_limit_termination_failure_is_reported_without_thread_exception(
 
 
 def test_worker_preserves_startup_error_when_pipe_close_fails(monkeypatch) -> None:
-    from types import SimpleNamespace
     from threading import Thread as RealThread
+    from types import SimpleNamespace
 
     import sentinel.execution.isolated_worker as worker_module
 
@@ -875,6 +875,7 @@ def test_worker_preserves_thread_start_error_when_termination_fails(
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
+        start_new_session=(os.name == "posix"),
     )
 
     class FailingThread(RealThread):
@@ -887,7 +888,9 @@ def test_worker_preserves_thread_start_error_when_termination_fails(
     monkeypatch.setattr(worker_module, "Thread", FailingThread)
     monkeypatch.setattr(worker, "_terminate", fail_termination)
     try:
-        with pytest.raises(RuntimeError, match="original thread startup failure") as caught:
+        with pytest.raises(
+            RuntimeError, match="original thread startup failure"
+        ) as caught:
             worker._communicate_bounded(
                 process,
                 b'{"callable":"tests.execution.worker_fixtures:add","args":[1,2],"kwargs":{}}',
@@ -896,7 +899,10 @@ def test_worker_preserves_thread_start_error_when_termination_fails(
                 job=None,
                 grace=0.1,
             )
-        assert any("secondary termination failure" in note for note in caught.value.__notes__)
+        assert any(
+            "secondary termination failure" in note
+            for note in caught.value.__notes__
+        )
     finally:
         if process.poll() is None:
             process.kill()
@@ -921,6 +927,7 @@ def test_worker_cleans_up_when_stdin_writer_thread_cannot_start(
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
+        start_new_session=(os.name == "posix"),
     )
 
     class FailingThread(RealThread):
@@ -965,6 +972,7 @@ def test_worker_cleans_up_when_stdout_reader_thread_cannot_start(
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
+        start_new_session=(os.name == "posix"),
     )
     starts = 0
 

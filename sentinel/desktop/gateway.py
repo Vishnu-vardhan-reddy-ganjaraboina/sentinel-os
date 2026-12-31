@@ -16,6 +16,7 @@ from sentinel.api.request import APIRequest
 from sentinel.api.response import APIResponse
 from sentinel.security.constants import Permission
 from sentinel.security.manager import SecurityManager
+from sentinel.ui.exceptions import ViewNotFoundError
 from sentinel.ui.service import UIService
 
 
@@ -117,16 +118,8 @@ class DesktopAPIGateway:
             return self._error(HTTPStatus.BAD_REQUEST, "Invalid view name.")
         try:
             view = self._ui.activate_view(name)
-        except (KeyError, ValueError) as exc:
-            return self._error(HTTPStatus.NOT_FOUND, str(exc))
-        except Exception as exc:
-            # UI manager raises a dedicated ViewNotFoundError which is not
-            # guaranteed to inherit KeyError in all supported implementations.
-            from sentinel.ui.exceptions import ViewNotFoundError
-
-            if isinstance(exc, ViewNotFoundError):
-                return self._error(HTTPStatus.NOT_FOUND, "View not found.")
-            raise
+        except ViewNotFoundError:
+            return self._error(HTTPStatus.NOT_FOUND, "View not found.")
         return APIResponse(
             status_code=HTTPStatus.OK,
             body={

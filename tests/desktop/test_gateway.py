@@ -162,3 +162,36 @@ def test_revoked_session_is_rejected():
     )
 
     assert response.status_code == 401
+
+def test_gateway_rejects_revoked_session_after_initial_resolution(monkeypatch):
+    gateway, session, _ui = make_gateway()
+    security = gateway._security
+    original_resolve = security.resolve_session
+    revoked = False
+
+    def resolve_then_revoke(token):
+        nonlocal revoked
+        resolved = original_resolve(token)
+        if not revoked:
+            revoked = True
+            assert security.revoke_session(token)
+        return resolved
+
+    monkeypatch.setattr(security, "resolve_session", resolve_then_revoke)
+    response = gateway.handle(
+        request(HTTPMethod.GET, gateway.NAVIGATION_PATH, session.token)
+    )
+
+    assert response.status_code == 401
+    assert response.body["message"] == "Authentication required."
+
+
+def test_gateway_rejects_session_for_unregistered_identity():
+    gateway, session, _ui = make_gateway()
+    gateway._security.unregister_identity(session.identity.id, "desktop-owner")
+
+    response = gateway.handle(
+        request(HTTPMethod.GET, gateway.NAVIGATION_PATH, session.token)
+    )
+
+    assert response.status_code == 401

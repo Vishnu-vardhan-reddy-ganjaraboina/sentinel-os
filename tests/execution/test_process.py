@@ -103,7 +103,9 @@ def test_reader_start_failure_terminates_process_and_records_outcome(
             raise RuntimeError("reader thread unavailable")
         original_start(thread)
 
-    monkeypatch.setattr("sentinel.execution.process.threading.Thread.start", fail_reader_start)
+    monkeypatch.setattr(
+        "sentinel.execution.process.threading.Thread.start", fail_reader_start
+    )
 
     with pytest.raises(RuntimeError, match="reader thread unavailable"):
         manager.start(command, identity=identity)

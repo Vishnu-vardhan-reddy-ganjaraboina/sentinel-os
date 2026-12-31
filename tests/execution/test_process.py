@@ -112,17 +112,14 @@ def test_concurrent_outcome_recording_waits_for_single_audit_write() -> None:
     manager = ProcessManager(action_policy=policy)
     try:
         manager.start(command, identity=identity)
-        assert manager.wait(identity=identity) == 0
         with ThreadPoolExecutor(max_workers=2) as pool:
-            first = pool.submit(
-                manager._record_outcome, succeeded=True, detail="exit_code:0"
-            )
-            assert recorder.entered.wait(timeout=2)
+            first = pool.submit(manager.wait, identity=identity)
+            assert recorder.entered.wait(timeout=5)
             second = pool.submit(
                 manager._record_outcome, succeeded=True, detail="exit_code:0"
             )
             recorder.release.set()
-            first.result(timeout=5)
+            assert first.result(timeout=5) == 0
             second.result(timeout=5)
 
         completed = [event for event in recorder.events if event.phase == "completed"]

@@ -384,6 +384,31 @@ class SecurityManager:
 
             return self._authorizer.authorize(identity, permission)
 
+    def authorize_session(
+        self,
+        session: SecuritySession,
+        permission: Permission,
+    ) -> bool:
+        """Authorize a currently active session and identity atomically."""
+        if not isinstance(session, SecuritySession):
+            return False
+        try:
+            candidate = hashlib.sha256(session.token.encode("ascii")).digest()
+        except (AttributeError, UnicodeEncodeError):
+            return False
+
+        with self._lock:
+            self._expire_sessions_locked()
+            record = self._sessions.get(session.session_id)
+            if (
+                record is None
+                or not hmac.compare_digest(candidate, record.token_digest)
+                or record.identity is not session.identity
+                or self._identities.get(session.identity.id) is not session.identity
+            ):
+                return False
+            return self._authorizer.authorize(session.identity, permission)
+
     def authorize_and_admit(
         self,
         identity: SecurityIdentity,

@@ -763,3 +763,23 @@ def test_reader_thread_start_failure_records_terminal_audit(
     outcomes = [event for event in recorder.events if event.phase == "failed"]
     assert len(outcomes) == 1
     assert outcomes[0].detail == "execution_failed"
+
+def test_output_reader_failure_records_failed_execution(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    command = [sys.executable, "-c", "print('partial')"]
+    recorder = InMemoryActionAuditRecorder()
+    policy = policy_for(*host_rules(command), audit_recorder=recorder)
+    original_thread = Thread
+
+    class FailingReaderThread(original_thread):
+        def run(self) -> None:
+            raise OSError("controlled output read failure")
+
+    monkeypatch.setattr("sentinel.execution.command.threading.Thread", FailingReaderThread)
+    with pytest.raises(CommandError, match="output reader failed"):
+        CommandExecutor(action_policy=policy).run(command, identity=identity)
+
+    failures = [event for event in recorder.events if event.phase == "failed"]
+    assert len(failures) == 1
+    assert failures[0].detail == "execution_failed"

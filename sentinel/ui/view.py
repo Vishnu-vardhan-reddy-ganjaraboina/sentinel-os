@@ -35,6 +35,7 @@ class UIView(View):
         self._accessible_name = accessible_name or name
         self._description = description
         self._state = ViewState.CREATED
+        self._focused = False
 
     @property
     def name(self) -> str:
@@ -54,10 +55,26 @@ class UIView(View):
     def state(self) -> ViewState:
         return self._state
 
+    @property
+    def focused(self) -> bool:
+        """Whether this view currently owns logical keyboard focus."""
+        return self._focused
+
+    def focus(self) -> None:
+        """Move logical focus to this view when it is visible."""
+        if self._state is not ViewState.ACTIVE:
+            raise ValueError("only an active view can receive focus")
+        self._focused = True
+
+    def blur(self) -> None:
+        """Clear logical keyboard focus from this view."""
+        self._focused = False
+
     def show(self) -> None:
         self._state = ViewState.ACTIVE
 
     def hide(self) -> None:
+        self._focused = False
         self._state = ViewState.HIDDEN
 
     def to_dict(self) -> dict[str, Any]:
@@ -66,6 +83,8 @@ class UIView(View):
             "accessible_name": self.accessible_name,
             "description": self.description,
             "role": "region",
+            "focusable": True,
+            "focused": self.focused,
             "state": self.state.value,
         }
 

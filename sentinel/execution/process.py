@@ -380,7 +380,11 @@ class ProcessManager:
             raise ProcessError("No process has been started.")
 
         try:
-            process.wait()
+            returncode = process.wait()
+            self._record_outcome(
+                succeeded=(returncode == 0),
+                detail=f"exit_code:{returncode}",
+            )
             for reader in self._readers:
                 reader.join(timeout=2.0)
             suffix = "\n[Sentinel: output truncated]" if self._output_truncated else ""

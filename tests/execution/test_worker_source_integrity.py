@@ -3,10 +3,11 @@ from __future__ import annotations
 import hashlib
 import os
 from pathlib import Path
+from types import ModuleType
 
 import pytest
 
-from sentinel.execution.worker import _read_pinned_source
+from sentinel.execution.worker import _PinnedSourceLoader, _read_pinned_source
 
 
 def test_reads_exact_digest_pinned_regular_source(tmp_path: Path) -> None:
@@ -77,3 +78,20 @@ def test_rejects_source_replaced_during_descriptor_read(
 
     with pytest.raises(ImportError, match="changed while reading"):
         _read_pinned_source(source, hashlib.sha256(original_bytes).hexdigest())
+
+
+
+def test_loader_rejects_tampered_source_before_execution(tmp_path: Path) -> None:
+    source = tmp_path / "plugin.py"
+    source.write_text(
+        "sentinel_execution_marker = True\\n",
+        encoding="utf-8",
+    )
+    trusted_digest = hashlib.sha256(b"sentinel_execution_marker = False\\n").hexdigest()
+    module = ModuleType("sentinel_untrusted_plugin")
+    loader = _PinnedSourceLoader(str(source), trusted_digest)
+
+    with pytest.raises(ImportError, match="trusted content"):
+        loader.exec_module(module)
+
+    assert not hasattr(module, "sentinel_execution_marker")

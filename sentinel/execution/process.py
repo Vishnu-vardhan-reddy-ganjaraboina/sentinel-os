@@ -77,6 +77,7 @@ class ProcessManager:
         self._identity: SecurityIdentity | None = None
         self._approval: ActionApproval | None = None
         self._outcome_recorded = False
+        self._outcome_recording = False
 
     @property
     def action_policy(self) -> ActionPolicy | None:
@@ -214,6 +215,7 @@ class ProcessManager:
             self._approval = approval
             self._action = action
             self._outcome_recorded = False
+            self._outcome_recording = False
             self._readers = [
                 threading.Thread(
                     target=self._drain,
@@ -394,7 +396,8 @@ class ProcessManager:
         finally:
             if process.poll() is not None:
                 with self._lock:
-                    if self._process is process:
+                    outcome_recorded = self._outcome_recorded
+                    if self._process is process and outcome_recorded:
                         self._close_streams(process)
                         self._process = None
                         if self._windows_job is not None:
@@ -506,19 +509,28 @@ class ProcessManager:
         with self._lock:
             if (
                 self._outcome_recorded
+                or self._outcome_recording
                 or self._action_policy is None
                 or self._action is None
             ):
                 return
-            self._outcome_recorded = True
+            self._outcome_recording = True
             identity = self._identity
             action = self._action
             approval = self._approval
+        try:
+            self._action_policy.record_outcome(
+                identity,
+                action,
+                succeeded=succeeded,
+                detail=detail,
+                approval=approval,
+            )
+        except BaseException:
+            with self._lock:
+                self._outcome_recording = False
+            raise
+        with self._lock:
+            self._outcome_recorded = True
+            self._outcome_recording = False
             self._approval = None
-        self._action_policy.record_outcome(
-            identity,
-            action,
-            succeeded=succeeded,
-            detail=detail,
-            approval=approval,
-        )

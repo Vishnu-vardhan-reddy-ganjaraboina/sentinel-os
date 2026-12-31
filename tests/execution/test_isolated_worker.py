@@ -92,6 +92,51 @@ def test_worker_enforces_wall_clock_timeout() -> None:
     assert time.monotonic() - started < 5
 
 
+def test_worker_terminates_descendant_after_leader_exits(tmp_path) -> None:
+    worker = make_worker()
+    pid_file = tmp_path / "worker-child.pid"
+
+    assert execute(
+        worker,
+        "tests.execution.worker_fixtures:spawn_child_then_return",
+        str(pid_file),
+        timeout=5.0,
+    ) == "parent-returned"
+
+    child_pid = int(pid_file.read_text(encoding="ascii"))
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline:
+        if os.name == "posix" and Path(f"/proc/{child_pid}/status").exists():
+            status = Path(f"/proc/{child_pid}/status").read_text()
+            state = next(
+                (
+                    line for line in status.splitlines()
+                    if line.startswith("State:")
+                ),
+                "",
+            )
+            if "Z" in state:
+                return
+        else:
+            try:
+                os.kill(child_pid, 0)
+            except ProcessLookupError:
+                return
+        time.sleep(0.05)
+
+    if os.name == "posix" and Path(f"/proc/{child_pid}/status").exists():
+        status = Path(f"/proc/{child_pid}/status").read_text()
+        state = next(
+            (line for line in status.splitlines() if line.startswith("State:")),
+            "",
+        )
+        if "Z" in state:
+            return
+    pytest.fail(
+        f"Worker descendant {child_pid} survived leader-exit cleanup"
+    )
+
+
 @pytest.mark.skipif(os.name != "posix", reason="POSIX process-group assertion")
 def test_worker_timeout_terminates_descendant_processes() -> None:
     worker = make_worker()

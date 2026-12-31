@@ -203,3 +203,95 @@ def test_navigate_without_views_raises_specific_error() -> None:
 
     with pytest.raises(NoNavigableViewsError):
         manager.navigate()
+
+
+def test_navigation_history_back_and_forward() -> None:
+    manager = SentinelUIManager()
+    home = UIView("home")
+    settings = UIView("settings")
+    about = UIView("about")
+    for view in (home, settings, about):
+        manager.add_view(view)
+
+    manager.activate_view("home")
+    manager.activate_view("settings")
+    manager.activate_view("about")
+
+    assert manager.go_back() is settings
+    assert settings.focused is True
+    assert manager.go_back() is home
+    assert manager.go_forward() is settings
+    assert manager.go_forward() is about
+
+
+def test_navigation_history_skips_removed_views() -> None:
+    manager = SentinelUIManager()
+    home = UIView("home")
+    settings = UIView("settings")
+    about = UIView("about")
+    for view in (home, settings, about):
+        manager.add_view(view)
+
+    manager.activate_view("home")
+    manager.activate_view("settings")
+    manager.activate_view("about")
+    manager.remove_view("settings")
+
+    assert manager.go_back() is home
+
+
+def test_navigation_history_new_activation_discards_forward_history() -> None:
+    manager = SentinelUIManager()
+    home = UIView("home")
+    settings = UIView("settings")
+    about = UIView("about")
+    for view in (home, settings, about):
+        manager.add_view(view)
+
+    manager.activate_view("home")
+    manager.activate_view("settings")
+    manager.activate_view("about")
+    manager.go_back()
+    manager.activate_view("home")
+
+    with pytest.raises(Exception):
+        manager.go_forward()
+
+
+@pytest.mark.parametrize(
+    ("key", "expected"),
+    [
+        ("Tab", "settings"),
+        ("Shift+Tab", "home"),
+        ("Alt+Left", "home"),
+        ("Alt+Right", "settings"),
+    ],
+)
+def test_keyboard_shortcut_dispatch(key: str, expected: str) -> None:
+    manager = SentinelUIManager()
+    home = UIView("home")
+    settings = UIView("settings")
+    manager.add_view(home)
+    manager.add_view(settings)
+    manager.activate_view("home")
+    manager.activate_view("settings")
+    manager.go_back()
+
+    result = manager.handle_key(key)
+
+    assert result is not None
+    assert result.name == expected
+
+
+def test_unknown_keyboard_shortcut_is_ignored() -> None:
+    manager = SentinelUIManager()
+    manager.add_view(UIView("home"))
+
+    assert manager.handle_key("CTRL+Q") is None
+
+
+def test_keyboard_shortcut_rejects_non_string_input() -> None:
+    manager = SentinelUIManager()
+
+    with pytest.raises(ValueError, match="key must be a string"):
+        manager.handle_key(12)  # type: ignore[arg-type]

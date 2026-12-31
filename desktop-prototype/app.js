@@ -1,0 +1,8 @@
+"use strict";
+const title=document.querySelector("#view-title"),response=document.querySelector("#response"),commandInput=document.querySelector("#command-input");
+const labels={home:"Welcome back.",chat:"AI Assistant",voice:"Voice interface",agents:"AI Agents",automation:"Automation",memory:"Memory",files:"Files & Storage",plugins:"Apps & Plugins",security:"Security Center",monitor:"System Monitor",accessibility:"Accessibility",settings:"Settings"};
+function activateView(name){if(!Object.hasOwn(labels,name))return;title.textContent=labels[name];document.querySelectorAll(".nav-item").forEach(item=>{const selected=item.dataset.view===name;item.classList.toggle("active",selected);if(selected)item.setAttribute("aria-current","page");else item.removeAttribute("aria-current")});response.textContent=name==="home"?"Prototype mode — commands are displayed locally and are not sent to an AI service.":labels[name]+" is a visual prototype screen. Backend integration is not connected yet."}
+document.querySelectorAll("[data-view]").forEach(item=>item.addEventListener("click",()=>activateView(item.dataset.view)));
+function submitCommand(){const value=commandInput.value.trim();if(!value){response.textContent="Enter a command to preview it locally.";commandInput.focus();return}response.textContent="Local preview received: “"+value+"” — no external service was contacted.";commandInput.value=""}
+document.querySelector("#send-command").addEventListener("click",submitCommand);commandInput.addEventListener("keydown",event=>{if(event.key==="Enter")submitCommand()});
+function updateClock(){document.querySelector("#clock").textContent=new Date().toLocaleTimeString([],{hour:"2-digit",minute:"2-digit"})}updateClock();window.setInterval(updateClock,30000);

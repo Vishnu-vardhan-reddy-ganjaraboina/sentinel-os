@@ -35,7 +35,7 @@ def test_encode_rejects_non_json_and_non_finite_values():
 
 def test_decode_rejects_short_header_and_truncated_payload():
     with pytest.raises(IPCFrameError):
-        decode_frame(b"\\x00\\x00")
+        decode_frame(bytes((0, 0)))
     with pytest.raises(IPCFrameError):
         decode_frame(struct.pack("!I", 5) + b"{}")
 
@@ -65,6 +65,6 @@ def test_decode_rejects_duplicate_keys_and_non_finite_numbers():
 
 
 def test_decode_rejects_invalid_utf8_and_invalid_json():
-    for payload in (b"\\xff", b"{"):
+    for payload in (bytes((255,)), b"{"):
         with pytest.raises(IPCFrameError):
             decode_frame(struct.pack("!I", len(payload)) + payload)

@@ -820,6 +820,52 @@ def test_output_limit_termination_failure_is_reported_without_thread_exception(
             process.stdout.close()
 
 
+def test_worker_preserves_thread_start_error_when_termination_fails(
+    monkeypatch,
+) -> None:
+    import subprocess
+    from threading import Thread as RealThread
+
+    import sentinel.execution.isolated_worker as worker_module
+
+    worker = make_worker()
+    process = subprocess.Popen(
+        [sys.executable, "-S", "-c", "import time; time.sleep(30)"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+    )
+
+    class FailingThread(RealThread):
+        def start(self) -> None:
+            raise RuntimeError("original thread startup failure")
+
+    def fail_termination(*_args, **_kwargs) -> None:
+        raise OSError("secondary termination failure")
+
+    monkeypatch.setattr(worker_module, "Thread", FailingThread)
+    monkeypatch.setattr(worker, "_terminate", fail_termination)
+    try:
+        with pytest.raises(RuntimeError, match="original thread startup failure") as caught:
+            worker._communicate_bounded(
+                process,
+                b'{"callable":"tests.execution.worker_fixtures:add","args":[1,2],"kwargs":{}}',
+                1024,
+                timeout=3.0,
+                job=None,
+                grace=0.1,
+            )
+        assert any("secondary termination failure" in note for note in caught.value.__notes__)
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait(timeout=2.0)
+        if process.stdin is not None and not process.stdin.closed:
+            process.stdin.close()
+        if process.stdout is not None and not process.stdout.closed:
+            process.stdout.close()
+
+
 def test_worker_cleans_up_when_stdin_writer_thread_cannot_start(
     monkeypatch,
 ) -> None:

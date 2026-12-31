@@ -427,6 +427,7 @@ def test_removing_active_view_clears_its_focus() -> None:
 
     assert settings.focused is False
     assert manager.navigation_state()["active_view"] is None
+    assert manager.navigation_state()["history"] == ["home"]
     assert manager.go_back() is home
 
 

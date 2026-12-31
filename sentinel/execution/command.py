@@ -168,6 +168,7 @@ class CommandExecutor:
         captured: dict[str, bytearray] = {"stdout": bytearray(), "stderr": bytearray()}
         truncated = {"stdout": False, "stderr": False}
         readers: list[threading.Thread] = []
+        reader_errors: list[BaseException] = []
         execution_started = False
         outcome_recorded = False
         terminal_outcome: tuple[bool, str] | None = None
@@ -209,15 +210,18 @@ class CommandExecutor:
                     key: str = name,
                     source: Any = stream,
                 ) -> None:
-                    while True:
-                        chunk = source.read(8192)
-                        if not chunk:
-                            break
-                        remaining = max_output_bytes - len(captured[key])
-                        if remaining > 0:
-                            captured[key].extend(chunk[:remaining])
-                        if len(chunk) > remaining:
-                            truncated[key] = True
+                    try:
+                        while True:
+                            chunk = source.read(8192)
+                            if not chunk:
+                                break
+                            remaining = max_output_bytes - len(captured[key])
+                            if remaining > 0:
+                                captured[key].extend(chunk[:remaining])
+                            if len(chunk) > remaining:
+                                truncated[key] = True
+                    except BaseException as exc:
+                        reader_errors.append(exc)
 
                 reader = threading.Thread(target=drain, daemon=True)
                 readers.append(reader)
@@ -242,6 +246,10 @@ class CommandExecutor:
                 ) from None
             for reader in readers:
                 reader.join(timeout=2.0)
+            if reader_errors:
+                raise CommandError(
+                    "Command output reader failed; output is incomplete."
+                ) from reader_errors[0]
             if any(reader.is_alive() for reader in readers):
                 if os.name == "posix":
                     _terminate_process_tree(process)

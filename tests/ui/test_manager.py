@@ -414,3 +414,18 @@ def test_navigation_state_preserves_cursor_when_history_contains_repeated_views(
     assert manager.navigation_state()["history_index"] == 1
     assert manager.go_forward() is home
     assert manager.navigation_state()["history_index"] == 2
+
+
+def test_removing_active_view_clears_its_focus() -> None:
+    manager = SentinelUIManager()
+    home = UIView("home")
+    settings = UIView("settings")
+    manager.add_view(home)
+    manager.add_view(settings)
+    manager.activate_view("settings")
+
+    manager.remove_view("settings")
+
+    assert settings.focused is False
+    assert manager.navigation_state()["active_view"] is None
+    assert manager.go_back() is home

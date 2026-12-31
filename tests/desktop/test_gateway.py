@@ -205,7 +205,7 @@ def test_gateway_rejects_malformed_bearer_headers():
         "Bearer ",
         "Bearer  " + session.token,
         "Bearer " + session.token + " ",
-        "Bearer " + session.token + "\\textra",
+        "Bearer " + session.token + "\textra",
     )
 
     for authorization in malformed:

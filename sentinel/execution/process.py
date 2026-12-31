@@ -10,7 +10,7 @@ import subprocess
 import threading
 from collections.abc import Collection, Sequence
 from pathlib import Path
-from threading import RLock
+from threading import Condition, RLock
 from typing import Any
 
 from sentinel.execution.constants import (
@@ -67,6 +67,7 @@ class ProcessManager:
         self._process: subprocess.Popen[str] | None = None
         self._windows_job: WindowsProcessTreeJob | None = None
         self._lock = RLock()
+        self._outcome_condition = Condition(self._lock)
         self._termination_lock = threading.Lock()
         self._shutdown = False
         self._stdout = bytearray()
@@ -506,10 +507,11 @@ class ProcessManager:
             raise PermissionError("Identity does not own the managed process.")
 
     def _record_outcome(self, *, succeeded: bool, detail: str) -> None:
-        with self._lock:
+        with self._outcome_condition:
+            while self._outcome_recording:
+                self._outcome_condition.wait()
             if (
                 self._outcome_recorded
-                or self._outcome_recording
                 or self._action_policy is None
                 or self._action is None
             ):
@@ -527,10 +529,12 @@ class ProcessManager:
                 approval=approval,
             )
         except BaseException:
-            with self._lock:
+            with self._outcome_condition:
                 self._outcome_recording = False
+                self._outcome_condition.notify_all()
             raise
-        with self._lock:
+        with self._outcome_condition:
             self._outcome_recorded = True
             self._outcome_recording = False
             self._approval = None
+            self._outcome_condition.notify_all()

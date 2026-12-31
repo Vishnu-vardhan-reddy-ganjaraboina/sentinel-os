@@ -1239,6 +1239,6 @@ def test_authorize_session_rejects_unregistered_identity():
     manager.grant(Role.USER, Permission.READ)
     session = manager.create_session_for_identity(identity, ttl_seconds=300)
 
-    manager.unregister_identity(identity.id, f"user-903")
+    manager.unregister_identity(identity.id, "user-903")
 
     assert manager.authorize_session(session, Permission.READ) is False

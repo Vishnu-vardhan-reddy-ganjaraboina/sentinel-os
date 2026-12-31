@@ -168,6 +168,8 @@ class CommandExecutor:
         captured: dict[str, bytearray] = {"stdout": bytearray(), "stderr": bytearray()}
         truncated = {"stdout": False, "stderr": False}
         readers: list[threading.Thread] = []
+        execution_started = False
+        outcome_recorded = False
         try:
             try:
                 policy.consume_receipt(
@@ -182,6 +184,7 @@ class CommandExecutor:
                     action,
                     approval=approval,
                 )
+                execution_started = True
                 process = subprocess.Popen(
                     list(invocation.argv),
                     stdout=subprocess.PIPE,
@@ -231,6 +234,7 @@ class CommandExecutor:
                     detail="timeout",
                     approval=approval,
                 )
+                outcome_recorded = True
                 raise ExecutionTimeoutError(
                     f"Command timed out after {timeout} seconds."
                 ) from None
@@ -263,6 +267,7 @@ class CommandExecutor:
                 detail=f"exit_code:{returncode}",
                 approval=approval,
             )
+            outcome_recorded = True
         except subprocess.TimeoutExpired:
             raise ExecutionTimeoutError(
                 f"Command timed out after {timeout} seconds."
@@ -272,19 +277,52 @@ class CommandExecutor:
         except OSError as exc:
             if process is not None:
                 _terminate_process_tree(process)
-            policy.record_outcome(
-                identity,
-                action,
-                succeeded=False,
-                detail="launch_error",
-                approval=approval,
-            )
+            if execution_started and not outcome_recorded:
+                policy.record_outcome(
+                    identity,
+                    action,
+                    succeeded=False,
+                    detail="launch_error",
+                    approval=approval,
+                )
+                outcome_recorded = True
             raise CommandError("Command could not be started.") from exc
         except BaseException:
+            cleanup_error: BaseException | None = None
             if process is not None:
-                _terminate_process_tree(process)
+                try:
+                    _terminate_process_tree(process)
+                except BaseException as exc:
+                    cleanup_error = exc
             for reader in readers:
-                reader.join(timeout=2.0)
+                try:
+                    reader.join(timeout=2.0)
+                except BaseException as exc:
+                    if cleanup_error is None:
+                        cleanup_error = exc
+            if execution_started and not outcome_recorded:
+                try:
+                    policy.record_outcome(
+                        identity,
+                        action,
+                        succeeded=False,
+                        detail="execution_failed",
+                        approval=approval,
+                    )
+                    outcome_recorded = True
+                except BaseException as exc:
+                    if cleanup_error is None:
+                        cleanup_error = exc
+            if cleanup_error is not None:
+                # Preserve the primary execution failure while retaining cleanup
+                # and audit diagnostics for callers.
+                if hasattr(sys, "exception"):
+                    active = sys.exception()
+                    if active is not None and hasattr(active, "add_note"):
+                        active.add_note(
+                            f"Command cleanup or failure audit also failed: "
+                            f"{cleanup_error!r}"
+                        )
             raise
         finally:
             if process is not None:

@@ -60,6 +60,15 @@ class SentinelUIManager(UIManager):
 
         return self._views[name]
 
+    def activate_view(self, name: str) -> View:
+        """Show one registered view and hide all other registered views."""
+        active_view = self.get_view(name)
+        for view_name, view in self._views.items():
+            if view_name != name:
+                view.hide()
+        active_view.show()
+        return active_view
+
     def views(self) -> list[View]:
         return list(self._views.values())
 

@@ -1025,7 +1025,9 @@ class IsolatedWorker:
                     continue
         finally:
             try:
-                if process.poll() is not None:
+                if process.poll() is not None or not (
+                    writer_started and reader_started
+                ):
                     self._terminate(process, job, grace)
             finally:
                 if writer_started:

@@ -53,6 +53,18 @@ class UIService:
         """Move focus to the next or previous registered view."""
         return self._manager.navigate(direction)
 
+    def go_back(self) -> View:
+        """Activate the previous view in navigation history."""
+        return self._manager.go_back()
+
+    def go_forward(self) -> View:
+        """Activate the next view in navigation history."""
+        return self._manager.go_forward()
+
+    def handle_key(self, key: str) -> View | None:
+        """Dispatch a supported keyboard navigation shortcut."""
+        return self._manager.handle_key(key)
+
     def clear_focus(self) -> None:
         """Clear logical keyboard focus from all registered views."""
         self._manager.clear_focus()

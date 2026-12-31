@@ -37,6 +37,25 @@ def test_process_output_is_bounded() -> None:
         manager.shutdown()
 
 
+def test_read_output_records_outcome_without_prior_wait() -> None:
+    command = [sys.executable, "-c", "print('captured')"]
+    recorder = InMemoryActionAuditRecorder()
+    policy = policy_for(*host_rules(command), audit_recorder=recorder)
+    manager = ProcessManager(action_policy=policy)
+
+    try:
+        manager.start(command, identity=identity)
+        stdout, stderr = manager.read_output(identity=identity)
+
+        assert stdout.strip() == "captured"
+        assert stderr == ""
+        outcomes = [event for event in recorder.events if event.phase == "completed"]
+        assert len(outcomes) == 1
+        assert outcomes[0].detail == "exit_code:0"
+    finally:
+        manager.shutdown()
+
+
 def test_process_start_without_policy_is_rejected() -> None:
     manager = ProcessManager()
 

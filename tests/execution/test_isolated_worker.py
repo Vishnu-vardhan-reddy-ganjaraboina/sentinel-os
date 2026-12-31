@@ -109,8 +109,8 @@ def test_worker_timeout_terminates_descendant_processes() -> None:
             child_pid = int(pid_file.read_text()) if pid_file.exists() else None
             pid_file.unlink(missing_ok=True)
         if child_pid is not None:
-            # A terminated orphan may briefly remain as a zombie; it must not
-            # remain running after the worker's process group is killed.
+            # Linux exposes zombie state through procfs. macOS has no procfs,
+            # so poll signal-zero until the orphaned child has been reaped.
             status = Path(f"/proc/{child_pid}/status")
             if status.exists():
                 state = next(
@@ -122,6 +122,18 @@ def test_worker_timeout_terminates_descendant_processes() -> None:
                     "",
                 )
                 assert "Z" in state
+            elif sys.platform == "darwin":
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline:
+                    try:
+                        os.kill(child_pid, 0)
+                    except ProcessLookupError:
+                        break
+                    time.sleep(0.05)
+                else:
+                    pytest.fail(
+                        f"Worker descendant {child_pid} survived process-group termination"
+                    )
 
 
 def test_worker_limits_validate_positive_integers() -> None:

@@ -7,6 +7,7 @@ from __future__ import annotations
 from typing import Any
 
 from sentinel.ui.exceptions import (
+    NoNavigableViewsError,
     ViewNotFoundError,
 )
 from sentinel.ui.interfaces import (
@@ -69,6 +70,30 @@ class SentinelUIManager(UIManager):
         active_view.show()
         active_view.focus()
         return active_view
+
+    def navigate(self, direction: int = 1) -> View:
+        """Move focus to the next or previous registered view.
+
+        Hidden views are included in registration order. Navigation wraps at
+        either end and activates the destination view.
+        """
+        if direction not in (-1, 1):
+            raise ValueError("direction must be -1 or 1")
+        if not self._views:
+            raise NoNavigableViewsError("no views are registered")
+
+        names = list(self._views)
+        active_names = [
+            view_name
+            for view_name, view in self._views.items()
+            if view.state.value == "active"
+        ]
+        current_name = active_names[0] if active_names else None
+        if current_name is None:
+            target_index = 0 if direction == 1 else len(names) - 1
+        else:
+            target_index = (names.index(current_name) + direction) % len(names)
+        return self.activate_view(names[target_index])
 
     def clear_focus(self) -> None:
         """Remove logical focus from every registered view."""

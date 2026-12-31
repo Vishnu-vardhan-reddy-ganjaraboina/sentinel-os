@@ -66,3 +66,38 @@ def test_invalid_name():
 
     with pytest.raises(ValueError):
         UIView("")
+
+def test_accessible_metadata_defaults_to_view_name():
+    view = UIView("dashboard")
+
+    assert view.accessible_name == "dashboard"
+    assert view.description is None
+    assert view.to_dict()["role"] == "region"
+    assert view.to_dict()["accessible_name"] == "dashboard"
+
+
+def test_accessible_metadata_is_serialized():
+    view = UIView(
+        "settings",
+        accessible_name="Settings",
+        description="Manage Sentinel preferences",
+    )
+
+    data = view.to_dict()
+
+    assert data["accessible_name"] == "Settings"
+    assert data["description"] == "Manage Sentinel preferences"
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"accessible_name": ""},
+        {"accessible_name": "   "},
+        {"description": ""},
+        {"description": "   "},
+    ],
+)
+def test_accessible_metadata_rejects_blank_values(kwargs):
+    with pytest.raises(ValueError):
+        UIView("dashboard", **kwargs)

@@ -56,6 +56,39 @@ def test_read_output_records_outcome_without_prior_wait() -> None:
         manager.shutdown()
 
 
+def test_failed_outcome_audit_can_be_retried_after_read_output(
+) -> None:
+    class FailFirstOutcome(InMemoryActionAuditRecorder):
+        def __init__(self) -> None:
+            super().__init__()
+            self.failed = False
+
+        def record(self, event: ActionAuditEvent) -> None:
+            if event.phase == "completed" and not self.failed:
+                self.failed = True
+                raise OSError("audit temporarily unavailable")
+            super().record(event)
+
+    command = [sys.executable, "-c", "print('retryable')"]
+    recorder = FailFirstOutcome()
+    policy = policy_for(*host_rules(command), audit_recorder=recorder)
+    manager = ProcessManager(action_policy=policy)
+
+    try:
+        manager.start(command, identity=identity)
+        with pytest.raises(ActionPolicyError, match="outcome audit recording failed"):
+            manager.read_output(identity=identity)
+
+        assert manager.pid is not None
+        assert manager.is_running is False
+        assert manager.wait(identity=identity) == 0
+        assert len([event for event in recorder.events if event.phase == "completed"]) == 1
+        stdout, _ = manager.read_output(identity=identity)
+        assert stdout.strip() == "retryable"
+    finally:
+        manager.shutdown()
+
+
 def test_process_start_without_policy_is_rejected() -> None:
     manager = ProcessManager()
 

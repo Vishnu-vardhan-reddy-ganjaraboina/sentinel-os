@@ -1024,11 +1024,19 @@ class IsolatedWorker:
                 except subprocess.TimeoutExpired:
                     continue
         finally:
+            active_error = sys.exception()
             try:
                 if process.poll() is not None or not (
                     writer_started and reader_started
                 ):
                     self._terminate(process, job, grace)
+            except Exception as cleanup_error:
+                if active_error is None:
+                    raise
+                active_error.add_note(
+                    f"Worker termination during I/O cleanup also failed: "
+                    f"{cleanup_error!r}"
+                )
             finally:
                 if writer_started:
                     writer.join(timeout=grace + 1.0)

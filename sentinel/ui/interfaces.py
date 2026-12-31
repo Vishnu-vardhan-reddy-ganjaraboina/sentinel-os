@@ -29,6 +29,19 @@ class View(ABC):
     def state(self) -> ViewState:
         ...
 
+    @property
+    @abstractmethod
+    def focused(self) -> bool:
+        ...
+
+    @abstractmethod
+    def focus(self) -> None:
+        ...
+
+    @abstractmethod
+    def blur(self) -> None:
+        ...
+
     @abstractmethod
     def show(self) -> None:
         ...

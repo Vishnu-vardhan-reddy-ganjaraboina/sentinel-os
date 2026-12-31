@@ -57,3 +57,14 @@ def test_verify_peer_uid_rejects_invalid_expected_uid():
         verify_peer_uid(FakePeerSocket(), expected_uid=-1)
     with pytest.raises(ValueError):
         verify_peer_uid(FakePeerSocket(), expected_uid=True)
+
+
+@pytest.mark.skipif(not hasattr(socket, "SO_PEERCRED"), reason="Linux SO_PEERCRED required")
+def test_verify_peer_uid_reads_credentials_from_real_socketpair():
+    left, right = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        assert verify_peer_uid(left) == __import__("os").getuid()
+        assert verify_peer_uid(right) == __import__("os").getuid()
+    finally:
+        left.close()
+        right.close()

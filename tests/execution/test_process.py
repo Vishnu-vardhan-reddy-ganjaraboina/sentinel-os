@@ -82,7 +82,8 @@ def test_failed_outcome_audit_can_be_retried_after_read_output(
         assert manager.pid is not None
         assert manager.is_running is False
         assert manager.wait(identity=identity) == 0
-        assert len([event for event in recorder.events if event.phase == "completed"]) == 1
+        completed = [event for event in recorder.events if event.phase == "completed"]
+        assert len(completed) == 1
         stdout, _ = manager.read_output(identity=identity)
         assert stdout.strip() == "retryable"
     finally:

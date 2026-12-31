@@ -12,7 +12,6 @@ from typing import Any
 from sentinel.api.constants import HTTPMethod, HTTPStatus, ResponseStatus
 from sentinel.api.interfaces import Request, Response
 from sentinel.api.manager import APIManager
-from sentinel.api.request import APIRequest
 from sentinel.api.response import APIResponse
 from sentinel.security.constants import Permission
 from sentinel.security.manager import SecurityManager
@@ -62,14 +61,13 @@ class DesktopAPIGateway:
         if permission is None:
             return self._error(HTTPStatus.METHOD_NOT_ALLOWED, "Method not allowed.")
 
-        try:
-            return self._security.authorize_and_admit(
-                session.identity,
-                permission,
-                lambda: self._api.handle(request),
-            )
-        except PermissionError:
+        if not self._security.authorize(session.identity, permission):
             return self._error(HTTPStatus.FORBIDDEN, "Permission denied.")
+
+        # Dispatch outside SecurityManager's lock. Route handlers are trusted
+        # application code and must not execute while the global security lock
+        # is held; the resolved session is revalidated immediately above.
+        return self._api.handle(request)
 
     def _session_for(self, request: Request):
         authorization = request.headers.get("Authorization", "")

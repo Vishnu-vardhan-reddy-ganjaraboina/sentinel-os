@@ -283,6 +283,28 @@ class CommandExecutor:
             raise ExecutionTimeoutError(
                 f"Command timed out after {timeout} seconds."
             ) from None
+        except ActionPolicyError as primary_exc:
+            if execution_started and not outcome_recorded:
+                try:
+                    succeeded, detail = terminal_outcome or (
+                        False,
+                        "execution_failed",
+                    )
+                    policy.record_outcome(
+                        identity,
+                        action,
+                        succeeded=succeeded,
+                        detail=detail,
+                        approval=approval,
+                    )
+                    outcome_recorded = True
+                except BaseException as audit_exc:
+                    if hasattr(primary_exc, "add_note"):
+                        primary_exc.add_note(
+                            f"Command failure audit retry also failed: "
+                            f"{audit_exc!r}"
+                        )
+            raise
         except OSError as exc:
             cleanup_error: BaseException | None = None
             if process is not None:
@@ -296,7 +318,11 @@ class CommandExecutor:
                         identity,
                         action,
                         succeeded=False,
-                        detail="execution_failed" if process is not None else "launch_error",
+                        detail=(
+                            "execution_failed"
+                            if process is not None
+                            else "launch_error"
+                        ),
                         approval=approval,
                     )
                     outcome_recorded = True

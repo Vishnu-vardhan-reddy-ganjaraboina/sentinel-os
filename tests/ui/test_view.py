@@ -101,3 +101,33 @@ def test_accessible_metadata_is_serialized():
 def test_accessible_metadata_rejects_blank_values(kwargs):
     with pytest.raises(ValueError):
         UIView("dashboard", **kwargs)
+
+
+def test_focus_requires_active_view():
+    view = UIView("dashboard")
+
+    with pytest.raises(ValueError, match="only an active view"):
+        view.focus()
+
+
+def test_active_view_can_receive_and_clear_focus():
+    view = UIView("dashboard")
+    view.show()
+
+    view.focus()
+    assert view.focused is True
+    assert view.to_dict()["focused"] is True
+
+    view.blur()
+    assert view.focused is False
+
+
+def test_hiding_view_clears_focus():
+    view = UIView("dashboard")
+    view.show()
+    view.focus()
+
+    view.hide()
+
+    assert view.focused is False
+    assert view.state is ViewState.HIDDEN

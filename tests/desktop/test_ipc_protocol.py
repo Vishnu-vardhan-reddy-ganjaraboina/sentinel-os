@@ -1,3 +1,4 @@
+import json
 import struct
 
 import pytest
@@ -5,32 +6,77 @@ import pytest
 from sentinel.desktop.ipc_protocol import (
     IPCFrameError,
     MAX_FRAME_BYTES,
+    PROTOCOL_VERSION,
     decode_frame,
     encode_frame,
+    validate_message,
 )
 
 
+def envelope(payload=None, **overrides):
+    message = {
+        "version": PROTOCOL_VERSION,
+        "request_id": "req-001",
+        "type": "request",
+        "payload": {} if payload is None else payload,
+    }
+    message.update(overrides)
+    return message
+
+
+def raw_frame(payload: bytes) -> bytes:
+    return struct.pack("!I", len(payload)) + payload
+
+
 def test_frame_round_trip_preserves_unicode_and_nested_values():
-    message = {"version": 1, "type": "navigation", "data": {"view": "設定"}}
+    message = envelope({"view": "設定", "flags": [True, False]})
 
     assert decode_frame(encode_frame(message)) == message
 
 
-def test_encode_rejects_non_mapping_payload():
-    with pytest.raises(TypeError):
+def test_validate_rejects_missing_and_unknown_envelope_fields():
+    with pytest.raises(IPCFrameError):
+        validate_message({"version": 1})
+    with pytest.raises(IPCFrameError):
+        validate_message(envelope(extra=True))
+
+
+@pytest.mark.parametrize("version", [0, 2, True, "1", None])
+def test_validate_rejects_unsupported_protocol_versions(version):
+    with pytest.raises(IPCFrameError):
+        validate_message(envelope(version=version))
+
+
+@pytest.mark.parametrize("request_id", ["", "a" * 129, "bad id", "bad\\nvalue", "é"] )
+def test_validate_rejects_invalid_request_ids(request_id):
+    with pytest.raises(IPCFrameError):
+        validate_message(envelope(request_id=request_id))
+
+
+@pytest.mark.parametrize("message_type", ["", "hello", "REQUEST", None, 1])
+def test_validate_rejects_unknown_message_types(message_type):
+    with pytest.raises(IPCFrameError):
+        validate_message(envelope(type=message_type))
+
+
+def test_validate_requires_object_payload():
+    for payload in (None, [], "text", 1):
+        with pytest.raises(IPCFrameError):
+            validate_message(envelope(payload))
+
+
+def test_encode_rejects_non_mapping_and_non_json_payload_values():
+    with pytest.raises(IPCFrameError):
         encode_frame(["not", "an", "object"])
+    with pytest.raises(IPCFrameError):
+        encode_frame(envelope({"value": object()}))
+    with pytest.raises(IPCFrameError):
+        encode_frame(envelope({"value": float("nan")}))
 
 
 def test_encode_rejects_payload_over_limit():
     with pytest.raises(IPCFrameError):
-        encode_frame({"data": "x" * MAX_FRAME_BYTES})
-
-
-def test_encode_rejects_non_json_and_non_finite_values():
-    with pytest.raises(IPCFrameError):
-        encode_frame({"value": object()})
-    with pytest.raises(IPCFrameError):
-        encode_frame({"value": float("nan")})
+        encode_frame(envelope({"data": "x" * MAX_FRAME_BYTES}))
 
 
 def test_decode_rejects_short_header_and_truncated_payload():
@@ -47,24 +93,19 @@ def test_decode_rejects_oversized_and_zero_length_frames():
         decode_frame(struct.pack("!I", MAX_FRAME_BYTES + 1))
 
 
-def test_decode_rejects_trailing_bytes_and_non_object_json():
-    payload = b"{}"
-    frame = struct.pack("!I", len(payload)) + payload
+def test_decode_rejects_trailing_bytes():
+    frame = encode_frame(envelope())
     with pytest.raises(IPCFrameError):
         decode_frame(frame + b"x")
 
-    payload = b"[]"
-    with pytest.raises(IPCFrameError):
-        decode_frame(struct.pack("!I", len(payload)) + payload)
 
-
-def test_decode_rejects_duplicate_keys_and_non_finite_numbers():
-    for payload in (b'{"x":1,"x":2}', b'{"x":NaN}'):
+def test_decode_rejects_non_object_json_and_duplicate_keys():
+    for payload in (b"[]", b'{"version":1,"version":1}'):
         with pytest.raises(IPCFrameError):
-            decode_frame(struct.pack("!I", len(payload)) + payload)
+            decode_frame(raw_frame(payload))
 
 
-def test_decode_rejects_invalid_utf8_and_invalid_json():
-    for payload in (bytes((255,)), b"{"):
+def test_decode_rejects_invalid_utf8_json_and_non_finite_numbers():
+    for payload in (bytes((255,)), b"{", b'{"x":NaN}'):
         with pytest.raises(IPCFrameError):
-            decode_frame(struct.pack("!I", len(payload)) + payload)
+            decode_frame(raw_frame(payload))

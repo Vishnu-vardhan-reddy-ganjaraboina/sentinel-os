@@ -26,6 +26,8 @@ class SentinelUIManager(UIManager):
 
         self._views: dict[str, View] = {}
         self._window: Window | None = None
+        self._navigation_history: list[str] = []
+        self._history_index = -1
 
     @property
     def window(self) -> Window | None:
@@ -64,6 +66,13 @@ class SentinelUIManager(UIManager):
     def activate_view(self, name: str) -> View:
         """Show one registered view and hide all other registered views."""
         active_view = self.get_view(name)
+        if (
+            self._history_index < 0
+            or self._navigation_history[self._history_index] != name
+        ):
+            self._navigation_history = self._navigation_history[: self._history_index + 1]
+            self._navigation_history.append(name)
+            self._history_index = len(self._navigation_history) - 1
         for view_name, view in self._views.items():
             if view_name != name:
                 view.hide()
@@ -95,6 +104,53 @@ class SentinelUIManager(UIManager):
             target_index = (names.index(current_name) + direction) % len(names)
         return self.activate_view(names[target_index])
 
+    def go_back(self) -> View:
+        """Activate the previous still-registered view in navigation history."""
+        index = self._history_index - 1
+        while index >= 0:
+            name = self._navigation_history[index]
+            if name in self._views:
+                self._history_index = index
+                return self._activate_history_entry(name)
+            index -= 1
+        raise NoNavigableViewsError("no previous view in navigation history")
+
+    def go_forward(self) -> View:
+        """Activate the next still-registered view in navigation history."""
+        index = self._history_index + 1
+        while index < len(self._navigation_history):
+            name = self._navigation_history[index]
+            if name in self._views:
+                self._history_index = index
+                return self._activate_history_entry(name)
+            index += 1
+        raise NoNavigableViewsError("no next view in navigation history")
+
+    def _activate_history_entry(self, name: str) -> View:
+        active_view = self.get_view(name)
+        for view_name, view in self._views.items():
+            if view_name != name:
+                view.hide()
+        active_view.show()
+        active_view.focus()
+        return active_view
+
+    def handle_key(self, key: str) -> View | None:
+        """Dispatch supported navigation shortcuts without handling text input."""
+        if not isinstance(key, str):
+            raise ValueError("key must be a string")
+        normalized = key.strip().upper().replace(" ", "")
+        actions = {
+            "TAB": lambda: self.navigate(1),
+            "SHIFT+TAB": lambda: self.navigate(-1),
+            "ALT+LEFT": self.go_back,
+            "ALT+RIGHT": self.go_forward,
+        }
+        action = actions.get(normalized)
+        if action is None:
+            return None
+        return action()
+
     def clear_focus(self) -> None:
         """Remove logical focus from every registered view."""
         for view in self._views.values():
@@ -115,8 +171,11 @@ class SentinelUIManager(UIManager):
         return self._window
 
     def clear(self) -> None:
+        self.clear_focus()
         self._views.clear()
         self._window = None
+        self._navigation_history.clear()
+        self._history_index = -1
 
     def to_dict(self) -> dict[str, Any]:
         return {

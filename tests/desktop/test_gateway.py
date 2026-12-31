@@ -195,3 +195,48 @@ def test_gateway_rejects_session_for_unregistered_identity():
     )
 
     assert response.status_code == 401
+
+
+def test_gateway_rejects_malformed_bearer_headers():
+    gateway, session, _ui = make_gateway()
+    malformed = (
+        "Basic " + session.token,
+        "Bearer",
+        "Bearer ",
+        "Bearer  " + session.token,
+        "Bearer " + session.token + " ",
+        "Bearer " + session.token + "\\textra",
+    )
+
+    for authorization in malformed:
+        response = gateway.handle(
+            APIRequest(
+                gateway.NAVIGATION_PATH,
+                HTTPMethod.GET,
+                headers={"Authorization": authorization},
+            )
+        )
+        assert response.status_code == 401
+
+
+def test_gateway_rejects_unknown_route_after_authentication():
+    gateway, session, _ui = make_gateway()
+
+    response = gateway.handle(
+        request(HTTPMethod.GET, "/v1/desktop/not-registered", session.token)
+    )
+
+    assert response.status_code == 404
+
+
+def test_gateway_rejects_unsupported_method_after_authentication():
+    from sentinel.api.constants import HTTPMethod as Method
+
+    gateway, session, _ui = make_gateway()
+
+    # DELETE is intentionally not registered by the desktop gateway.
+    response = gateway.handle(
+        request(Method.DELETE, gateway.NAVIGATION_PATH, session.token)
+    )
+
+    assert response.status_code == 405

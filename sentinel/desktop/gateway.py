@@ -1,0 +1,149 @@
+"""Authenticated in-process API boundary for the desktop host.
+
+This adapter deliberately does not open a network listener. A trusted desktop
+host can call it after it has established a protected local IPC channel. The
+host must never expose this object directly to an unauthenticated network.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+from sentinel.api.constants import HTTPMethod, HTTPStatus, ResponseStatus
+from sentinel.api.interfaces import Request, Response
+from sentinel.api.manager import APIManager
+from sentinel.api.request import APIRequest
+from sentinel.api.response import APIResponse
+from sentinel.security.constants import Permission
+from sentinel.security.manager import SecurityManager
+from sentinel.ui.service import UIService
+
+
+class DesktopAPIGateway:
+    """Expose a small, authenticated desktop API over the API dispatcher."""
+
+    NAVIGATION_PATH = "/v1/desktop/navigation"
+    VIEWS_PATH = "/v1/desktop/views"
+
+    def __init__(
+        self,
+        security: SecurityManager,
+        ui: UIService,
+    ) -> None:
+        if not isinstance(security, SecurityManager):
+            raise TypeError("security must be a SecurityManager")
+        if not isinstance(ui, UIService):
+            raise TypeError("ui must be a UIService")
+
+        self._security = security
+        self._ui = ui
+        self._api = APIManager()
+        self._api.add_route(HTTPMethod.GET, self.NAVIGATION_PATH, self._get_navigation)
+        self._api.add_route(HTTPMethod.GET, self.VIEWS_PATH, self._get_views)
+        self._api.add_route(HTTPMethod.POST, self.NAVIGATION_PATH, self._activate_view)
+
+    def handle(self, request: Request) -> Response:
+        """Authenticate and authorize a request before dispatching its handler."""
+        if not isinstance(request, Request):
+            return self._error(HTTPStatus.BAD_REQUEST, "Invalid API request.")
+
+        session = self._session_for(request)
+        if session is None:
+            return self._error(HTTPStatus.UNAUTHORIZED, "Authentication required.")
+
+        permission = (
+            Permission.READ
+            if request.method is HTTPMethod.GET
+            else Permission.WRITE
+            if request.method is HTTPMethod.POST
+            else None
+        )
+        if permission is None:
+            return self._error(HTTPStatus.METHOD_NOT_ALLOWED, "Method not allowed.")
+
+        if not self._security.authorize(session.identity, permission):
+            return self._error(HTTPStatus.FORBIDDEN, "Permission denied.")
+
+        return self._api.handle(request)
+
+    def _session_for(self, request: Request):
+        authorization = request.headers.get("Authorization", "")
+        scheme, separator, token = authorization.partition(" ")
+        if (
+            not separator
+            or scheme.casefold() != "bearer"
+            or not token
+            or token != token.strip()
+            or " " in token
+            or "\t" in token
+        ):
+            return None
+        return self._security.resolve_session(token)
+
+    def _get_navigation(self, _request: Request) -> APIResponse:
+        return APIResponse(
+            status_code=HTTPStatus.OK,
+            body={
+                "status": ResponseStatus.SUCCESS.value,
+                "data": self._ui.navigation_state(),
+            },
+        )
+
+    def _get_views(self, _request: Request) -> APIResponse:
+        views = [
+            {
+                "name": view.name,
+                "state": view.state.value,
+            }
+            for view in self._ui.views()
+        ]
+        return APIResponse(
+            status_code=HTTPStatus.OK,
+            body={
+                "status": ResponseStatus.SUCCESS.value,
+                "data": {"views": views},
+            },
+        )
+
+    def _activate_view(self, request: Request) -> APIResponse:
+        body: Any = request.body
+        if not isinstance(body, dict) or set(body) != {"view"}:
+            return self._error(
+                HTTPStatus.BAD_REQUEST,
+                "Request body must contain only a view name.",
+            )
+        name = body["view"]
+        if not isinstance(name, str) or not name.strip():
+            return self._error(HTTPStatus.BAD_REQUEST, "Invalid view name.")
+        try:
+            view = self._ui.activate_view(name)
+        except (KeyError, ValueError) as exc:
+            return self._error(HTTPStatus.NOT_FOUND, str(exc))
+        except Exception as exc:
+            # UI manager raises a dedicated ViewNotFoundError which is not
+            # guaranteed to inherit KeyError in all supported implementations.
+            from sentinel.ui.exceptions import ViewNotFoundError
+
+            if isinstance(exc, ViewNotFoundError):
+                return self._error(HTTPStatus.NOT_FOUND, "View not found.")
+            raise
+        return APIResponse(
+            status_code=HTTPStatus.OK,
+            body={
+                "status": ResponseStatus.SUCCESS.value,
+                "data": {
+                    "active_view": view.name,
+                    "navigation": self._ui.navigation_state(),
+                },
+            },
+        )
+
+    @staticmethod
+    def _error(status: HTTPStatus, message: str) -> APIResponse:
+        return APIResponse(
+            status_code=status,
+            body={
+                "status": ResponseStatus.ERROR.value,
+                "message": message,
+            },
+        )

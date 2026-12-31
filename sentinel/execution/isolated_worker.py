@@ -1042,30 +1042,30 @@ class IsolatedWorker:
                 if writer_started:
                     try:
                         writer.join(timeout=grace + 1.0)
-                    except Exception as cleanup_error:
-                        io_cleanup_errors.append(cleanup_error)
+                    except Exception as exc:
+                        io_cleanup_errors.append(exc)
                 else:
                     try:
                         if not worker_stdin.closed:
                             worker_stdin.close()
-                    except Exception as cleanup_error:
-                        io_cleanup_errors.append(cleanup_error)
+                    except Exception as exc:
+                        io_cleanup_errors.append(exc)
                 if reader_started:
                     try:
                         reader.join(timeout=grace + 1.0)
-                    except Exception as cleanup_error:
-                        io_cleanup_errors.append(cleanup_error)
+                    except Exception as exc:
+                        io_cleanup_errors.append(exc)
                 else:
                     try:
                         if not worker_stdout.closed:
                             worker_stdout.close()
-                    except Exception as cleanup_error:
-                        io_cleanup_errors.append(cleanup_error)
+                    except Exception as exc:
+                        io_cleanup_errors.append(exc)
                 if reader_started and not reader.is_alive():
                     try:
                         worker_stdout.close()
-                    except Exception as cleanup_error:
-                        io_cleanup_errors.append(cleanup_error)
+                    except Exception as exc:
+                        io_cleanup_errors.append(exc)
                 if io_cleanup_errors:
                     if active_error is not None:
                         for cleanup_error in io_cleanup_errors:

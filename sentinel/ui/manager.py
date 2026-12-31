@@ -58,17 +58,15 @@ class SentinelUIManager(UIManager):
 
         # Remove stale entries so registering a new view with the same name
         # cannot resurrect navigation history from the previous view instance.
-        removed_before_cursor = sum(
+        retained_before_or_at_cursor = sum(
             1
             for index, entry in enumerate(self._navigation_history)
-            if entry == name and index < self._history_index
+            if index <= self._history_index and entry != name
         )
         self._navigation_history = [
             entry for entry in self._navigation_history if entry != name
         ]
-        self._history_index = max(
-            -1, self._history_index - removed_before_cursor
-        )
+        self._history_index = retained_before_or_at_cursor - 1
 
     def get_view(
         self,

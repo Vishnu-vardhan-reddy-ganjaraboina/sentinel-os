@@ -305,6 +305,8 @@ class CommandExecutor:
                             f"{audit_exc!r}"
                         )
             raise
+        except PermissionError:
+            raise
         except OSError as exc:
             cleanup_error: BaseException | None = None
             if process is not None:

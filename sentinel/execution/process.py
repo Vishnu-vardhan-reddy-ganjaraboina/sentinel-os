@@ -229,21 +229,60 @@ class ProcessManager:
             try:
                 for reader in self._readers:
                     reader.start()
-            except BaseException:
-                if process.poll() is None:
-                    process.kill()
-                process.wait()
-                self._close_streams(process)
+            except BaseException as exc:
+                # A partially started reader set must not leave the child or
+                # its descendants alive, and the admitted execution must have
+                # a terminal audit outcome. Preserve the startup exception if
+                # any best-effort cleanup or audit operation also fails.
+                cleanup_errors: list[BaseException] = []
+                job = self._windows_job
+                if job is not None:
+                    try:
+                        job.terminate()
+                    except BaseException as cleanup_exc:
+                        cleanup_errors.append(cleanup_exc)
+                else:
+                    try:
+                        self._terminate_process_tree(process)
+                    except BaseException as cleanup_exc:
+                        cleanup_errors.append(cleanup_exc)
+                try:
+                    process.wait()
+                except BaseException as cleanup_exc:
+                    cleanup_errors.append(cleanup_exc)
+                try:
+                    self._close_streams(process)
+                except BaseException as cleanup_exc:
+                    cleanup_errors.append(cleanup_exc)
                 for reader in self._readers:
-                    if reader.is_alive():
-                        reader.join(timeout=2.0)
-                self._process = None
-                if self._windows_job is not None:
-                    self._windows_job.close()
+                    try:
+                        if reader.is_alive():
+                            reader.join(timeout=2.0)
+                    except BaseException as cleanup_exc:
+                        cleanup_errors.append(cleanup_exc)
+                try:
+                    self._record_outcome(
+                        succeeded=False,
+                        detail="execution_failed",
+                    )
+                except BaseException as cleanup_exc:
+                    cleanup_errors.append(cleanup_exc)
+                finally:
+                    self._process = None
                     self._windows_job = None
-                self._identity = None
-                self._approval = None
-                self._action = None
+                    if job is not None:
+                        try:
+                            job.close()
+                        except BaseException as cleanup_exc:
+                            cleanup_errors.append(cleanup_exc)
+                    self._identity = None
+                    self._approval = None
+                    self._action = None
+                for cleanup_error in cleanup_errors:
+                    exc.add_note(
+                        "Process startup cleanup failed: "
+                        f"{type(cleanup_error).__name__}: {cleanup_error}"
+                    )
                 raise
             return process.pid
 

@@ -389,7 +389,14 @@ class SecurityManager:
         session: SecuritySession,
         permission: Permission,
     ) -> bool:
-        """Authorize a currently active session and identity atomically."""
+        """Atomically admit a request using an active session and permission.
+
+        The successful check under the security lock is the request-admission
+        linearization point. Revocation or identity removal that acquires the
+        lock first prevents admission. A request admitted first may finish
+        after a concurrent revocation; callers must not treat revocation as
+        cancellation of already-admitted application work.
+        """
         if not isinstance(session, SecuritySession):
             return False
         try:

@@ -4,7 +4,6 @@ from sentinel.security.constants import Permission, Role
 from sentinel.security.credentials import SecurityCredentials
 from sentinel.security.identity import SecurityIdentity
 from sentinel.security.manager import SecurityManager
-from sentinel.ui.exceptions import ViewNotFoundError
 from sentinel.ui.service import UIService
 from sentinel.ui.view import UIView
 
@@ -154,7 +153,7 @@ def test_read_route_requires_read_permission():
 
 
 def test_revoked_session_is_rejected():
-    gateway, session, security_ui = make_gateway()
+    gateway, session, _ui = make_gateway()
     security = gateway._security
     assert security.revoke_session(session.token)
 

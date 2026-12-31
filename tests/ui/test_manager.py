@@ -1,6 +1,6 @@
 import pytest
 
-from sentinel.ui.exceptions import ViewNotFoundError
+from sentinel.ui.exceptions import NoNavigableViewsError, ViewNotFoundError
 from sentinel.ui.manager import SentinelUIManager
 from sentinel.ui.view import UIView
 from sentinel.ui.window import UIWindow
@@ -254,7 +254,7 @@ def test_navigation_history_new_activation_discards_forward_history() -> None:
     manager.go_back()
     manager.activate_view("home")
 
-    with pytest.raises(Exception):
+    with pytest.raises(NoNavigableViewsError):
         manager.go_forward()
 
 
@@ -273,9 +273,15 @@ def test_keyboard_shortcut_dispatch(key: str, expected: str) -> None:
     settings = UIView("settings")
     manager.add_view(home)
     manager.add_view(settings)
-    manager.activate_view("home")
-    manager.activate_view("settings")
-    manager.go_back()
+
+    if key == "Tab":
+        manager.activate_view("home")
+    elif key == "Shift+Tab":
+        manager.activate_view("settings")
+    else:
+        manager.activate_view("home")
+        manager.activate_view("settings")
+        manager.go_back()
 
     result = manager.handle_key(key)
 

@@ -429,3 +429,21 @@ def test_removing_active_view_clears_its_focus() -> None:
     assert settings.focused is False
     assert manager.navigation_state()["active_view"] is None
     assert manager.go_back() is home
+
+
+def test_removed_view_history_is_not_restored_when_name_is_reused() -> None:
+    manager = SentinelUIManager()
+    home = UIView("home")
+    settings = UIView("settings")
+    manager.add_view(home)
+    manager.add_view(settings)
+    manager.activate_view("home")
+    manager.activate_view("settings")
+
+    manager.remove_view("settings")
+    replacement = UIView("settings")
+    manager.add_view(replacement)
+
+    assert manager.go_back() is home
+    with pytest.raises(NoNavigableViewsError):
+        manager.go_forward()

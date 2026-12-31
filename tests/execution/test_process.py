@@ -89,6 +89,34 @@ def test_execution_start_audit_failure_prevents_process_launch(
         manager.start(command, identity=identity)
 
 
+def test_reader_start_failure_terminates_process_and_records_outcome(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    command = [sys.executable, "-c", "import time; time.sleep(30)"]
+    recorder = InMemoryActionAuditRecorder()
+    policy = policy_for(*host_rules(command), audit_recorder=recorder)
+    manager = ProcessManager(action_policy=policy)
+    original_start = __import__("threading").Thread.start
+
+    def fail_reader_start(thread: Any) -> None:
+        if getattr(thread, "_target", None) == manager._drain:
+            raise RuntimeError("reader thread unavailable")
+        original_start(thread)
+
+    monkeypatch.setattr("sentinel.execution.process.threading.Thread.start", fail_reader_start)
+
+    with pytest.raises(RuntimeError, match="reader thread unavailable"):
+        manager.start(command, identity=identity)
+
+    assert manager.is_running is False
+    assert manager.pid is None
+    assert manager.owner_id is None
+    outcomes = [event for event in recorder.events if event.phase == "failed"]
+    assert len(outcomes) == 1
+    assert outcomes[0].detail == "execution_failed"
+    assert [event.phase for event in recorder.events].count("execution_started") == 1
+
+
 def test_different_identity_cannot_manage_another_owners_process() -> None:
     command = [sys.executable, "-c", "print('owned')"]
     manager = ProcessManager(action_policy=policy_for(*host_rules(command)))

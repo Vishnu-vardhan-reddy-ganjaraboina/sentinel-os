@@ -820,6 +820,47 @@ def test_output_limit_termination_failure_is_reported_without_thread_exception(
             process.stdout.close()
 
 
+def test_worker_preserves_startup_error_when_pipe_close_fails(monkeypatch) -> None:
+    from types import SimpleNamespace
+    from threading import Thread as RealThread
+
+    import sentinel.execution.isolated_worker as worker_module
+
+    worker = make_worker()
+
+    class FailingPipe:
+        closed = False
+
+        def close(self) -> None:
+            raise OSError("simulated pipe close failure")
+
+    class FailingThread(RealThread):
+        def start(self) -> None:
+            raise RuntimeError("original reader startup failure")
+
+    process = SimpleNamespace(
+        stdin=FailingPipe(),
+        stdout=FailingPipe(),
+        poll=lambda: None,
+        pid=12345,
+    )
+    monkeypatch.setattr(worker_module, "Thread", FailingThread)
+    monkeypatch.setattr(worker, "_terminate", lambda *_args, **_kwargs: None)
+
+    with pytest.raises(RuntimeError, match="original reader startup failure") as caught:
+        worker._communicate_bounded(
+            process,
+            b'{"callable":"tests.execution.worker_fixtures:add","args":[1,2],"kwargs":{}}',
+            1024,
+            timeout=3.0,
+            job=None,
+            grace=0.1,
+        )
+
+    notes = caught.value.__notes__
+    assert sum("simulated pipe close failure" in note for note in notes) == 2
+
+
 def test_worker_preserves_thread_start_error_when_termination_fails(
     monkeypatch,
 ) -> None:

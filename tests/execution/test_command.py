@@ -770,10 +770,6 @@ def test_output_reader_failure_records_failed_execution(
     command = [sys.executable, "-c", "print('partial')"]
     recorder = InMemoryActionAuditRecorder()
     policy = policy_for(*host_rules(command), audit_recorder=recorder)
-    monkeypatch.setattr(
-        "sentinel.execution.command.threading.Thread",
-        Thread,
-    )
     original_popen = subprocess.Popen
 
     class FailingStream:

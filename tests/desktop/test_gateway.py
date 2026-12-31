@@ -240,3 +240,28 @@ def test_gateway_rejects_unsupported_method_after_authentication():
     )
 
     assert response.status_code == 405
+
+
+def test_gateway_uses_atomic_session_authorization(monkeypatch):
+    gateway, session, _ui = make_gateway()
+    security = gateway._security
+    calls = {"authorize": 0}
+
+    original_authorize = security.authorize_session
+
+    def authorize_once(candidate, permission):
+        calls["authorize"] += 1
+        return original_authorize(candidate, permission)
+
+    def reject_split_active_check(_candidate):
+        raise AssertionError("gateway must not split active and permission checks")
+
+    monkeypatch.setattr(security, "authorize_session", authorize_once)
+    monkeypatch.setattr(security, "is_active_session", reject_split_active_check)
+
+    response = gateway.handle(
+        request(HTTPMethod.GET, gateway.NAVIGATION_PATH, session.token)
+    )
+
+    assert response.status_code == 200
+    assert calls["authorize"] == 1

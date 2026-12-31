@@ -67,7 +67,15 @@ class SentinelUIManager(UIManager):
             if view_name != name:
                 view.hide()
         active_view.show()
+        active_view.focus()
         return active_view
+
+    def clear_focus(self) -> None:
+        """Remove logical focus from every registered view."""
+        for view in self._views.values():
+            blur = getattr(view, "blur", None)
+            if callable(blur):
+                blur()
 
     def views(self) -> list[View]:
         return list(self._views.values())

@@ -136,6 +136,7 @@ class SentinelUIManager(UIManager):
                 view.hide()
         active_view.show()
         active_view.focus()
+        self._announce_view_activation(active_view)
         return active_view
 
     def handle_key(self, key: str) -> View | None:

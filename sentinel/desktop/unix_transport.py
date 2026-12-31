@@ -53,3 +53,29 @@ def verify_peer_uid(connection: Any, *, expected_uid: int | None = None) -> int:
     if type(peer_uid) is not int or peer_uid != target_uid:
         raise UnixPeerAuthenticationError("Unix socket peer UID is not authorized.")
     return peer_uid
+
+
+def verify_socket_path(path: str | os.PathLike[str], *, expected_uid: int | None = None) -> os.stat_result:
+    """Require a private, owner-controlled Unix socket filesystem entry.
+
+    The caller must create and bind the socket inside a private directory.
+    This check rejects symlinks and entries not owned by the expected UID.
+    """
+    import stat
+
+    import os
+
+    target_uid = os.getuid() if expected_uid is None else expected_uid
+    if type(target_uid) is not int or target_uid < 0:
+        raise ValueError("expected_uid must be a non-negative integer.")
+    try:
+        metadata = os.lstat(path)
+    except OSError as exc:
+        raise UnixPeerAuthenticationError("Unable to inspect Unix socket path.") from exc
+    if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISSOCK(metadata.st_mode):
+        raise UnixPeerAuthenticationError("Unix socket path is not a socket.")
+    if metadata.st_uid != target_uid:
+        raise UnixPeerAuthenticationError("Unix socket path has an unexpected owner.")
+    if stat.S_IMODE(metadata.st_mode) & 0o077:
+        raise UnixPeerAuthenticationError("Unix socket path permissions are too broad.")
+    return metadata

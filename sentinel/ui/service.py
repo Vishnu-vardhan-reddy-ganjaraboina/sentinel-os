@@ -45,6 +45,10 @@ class UIService:
     ) -> View:
         return self._manager.get_view(name)
 
+    def activate_view(self, name: str) -> View:
+        """Activate a view and hide the other registered views."""
+        return self._manager.activate_view(name)
+
     def views(self) -> list[View]:
         return self._manager.views()
 

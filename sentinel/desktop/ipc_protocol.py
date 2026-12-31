@@ -107,3 +107,37 @@ def decode_frame(frame: bytes) -> dict[str, Any]:
     if not isinstance(decoded, dict):
         raise IPCFrameError("IPC frame payload must be a JSON object.")
     return validate_message(decoded)
+
+
+def _receive_exact(stream: Any, size: int) -> bytes:
+    """Read exactly size bytes from a socket-like stream or raise IPCFrameError."""
+    chunks: list[bytes] = []
+    remaining = size
+    while remaining:
+        chunk = stream.recv(remaining)
+        if not chunk:
+            raise IPCFrameError("IPC stream closed before the frame was complete.")
+        if not isinstance(chunk, bytes) or len(chunk) > remaining:
+            raise IPCFrameError("IPC stream returned an invalid read result.")
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
+
+
+def receive_frame(stream: Any) -> dict[str, Any]:
+    """Read one bounded frame from a socket-like byte stream."""
+    header = _receive_exact(stream, _HEADER.size)
+    (length,) = _HEADER.unpack(header)
+    if length == 0 or length > MAX_FRAME_BYTES:
+        raise IPCFrameError("Declared IPC frame size is outside the permitted range.")
+    payload = _receive_exact(stream, length)
+    return decode_frame(header + payload)
+
+
+def send_frame(stream: Any, message: Mapping[str, Any]) -> None:
+    """Write one complete encoded frame to a socket-like byte stream."""
+    frame = encode_frame(message)
+    try:
+        stream.sendall(frame)
+    except (AttributeError, OSError) as exc:
+        raise IPCFrameError("IPC stream failed while sending a frame.") from exc

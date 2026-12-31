@@ -246,6 +246,11 @@ class ProcessManager:
                         self._terminate_process_tree(process)
                     except BaseException as cleanup_exc:
                         cleanup_errors.append(cleanup_exc)
+                if cleanup_errors and process.poll() is None:
+                    try:
+                        process.kill()
+                    except BaseException as cleanup_exc:
+                        cleanup_errors.append(cleanup_exc)
                 try:
                     process.wait()
                 except BaseException as cleanup_exc:

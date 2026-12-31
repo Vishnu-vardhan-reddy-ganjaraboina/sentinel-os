@@ -339,18 +339,18 @@ class CommandExecutor:
                 )
             raise command_error from exc
         except BaseException as primary_exc:
-            cleanup_error: BaseException | None = None
+            failure_cleanup_error: BaseException | None = None
             if process is not None:
                 try:
                     _terminate_process_tree(process)
                 except BaseException as exc:
-                    cleanup_error = exc
+                    failure_cleanup_error = exc
             for reader in readers:
                 try:
                     reader.join(timeout=2.0)
                 except BaseException as exc:
-                    if cleanup_error is None:
-                        cleanup_error = exc
+                    if failure_cleanup_error is None:
+                        failure_cleanup_error = exc
             if execution_started and not outcome_recorded:
                 try:
                     succeeded, detail = terminal_outcome or (
@@ -366,15 +366,15 @@ class CommandExecutor:
                     )
                     outcome_recorded = True
                 except BaseException as exc:
-                    if cleanup_error is None:
-                        cleanup_error = exc
-            if cleanup_error is not None:
+                    if failure_cleanup_error is None:
+                        failure_cleanup_error = exc
+            if failure_cleanup_error is not None:
                 # Preserve the primary execution failure while retaining cleanup
                 # and audit diagnostics for callers.
                 if hasattr(primary_exc, "add_note"):
                     primary_exc.add_note(
                         f"Command cleanup or failure audit also failed: "
-                        f"{cleanup_error!r}"
+                        f"{failure_cleanup_error!r}"
                     )
             raise
         finally:

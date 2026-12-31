@@ -820,6 +820,57 @@ def test_output_limit_termination_failure_is_reported_without_thread_exception(
             process.stdout.close()
 
 
+def test_worker_reports_pipe_close_failure_after_success(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    import sentinel.execution.isolated_worker as worker_module
+
+    worker = make_worker()
+
+    class FailingPipe:
+        closed = False
+
+        def close(self) -> None:
+            raise OSError("simulated successful-path pipe close failure")
+
+    class InertThread:
+        def __init__(self, *_args, **_kwargs) -> None:
+            pass
+
+        def start(self) -> None:
+            pass
+
+        def join(self, timeout=None) -> None:
+            pass
+
+        def is_alive(self) -> bool:
+            return False
+
+    process = SimpleNamespace(
+        stdin=FailingPipe(),
+        stdout=FailingPipe(),
+        poll=lambda: 0,
+        pid=12345,
+    )
+    monkeypatch.setattr(worker_module, "Thread", InertThread)
+    monkeypatch.setattr(worker, "_terminate", lambda *_args, **_kwargs: None)
+
+    with pytest.raises(ProcessError, match="Worker I/O cleanup failed") as caught:
+        worker._communicate_bounded(
+            process,
+            b'{"callable":"tests.execution.worker_fixtures:add","args":[1,2],"kwargs":{}}',
+            1024,
+            timeout=3.0,
+            job=None,
+            grace=0.1,
+        )
+
+    assert sum(
+        "successful-path pipe close failure" in note
+        for note in caught.value.__notes__
+    ) == 2
+
+
 def test_worker_preserves_startup_error_when_pipe_close_fails(monkeypatch) -> None:
     from threading import Thread as RealThread
     from types import SimpleNamespace

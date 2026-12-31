@@ -90,6 +90,48 @@ def test_failed_outcome_audit_can_be_retried_after_read_output(
         manager.shutdown()
 
 
+def test_concurrent_outcome_recording_waits_for_single_audit_write() -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    class SlowRecorder(InMemoryActionAuditRecorder):
+        def __init__(self) -> None:
+            super().__init__()
+            self.entered = Event()
+            self.release = Event()
+
+        def record(self, event: ActionAuditEvent) -> None:
+            if event.phase == "completed":
+                self.entered.set()
+                assert self.release.wait(timeout=5)
+            super().record(event)
+
+    command = [sys.executable, "-c", "print('once')"]
+    recorder = SlowRecorder()
+    policy = policy_for(*host_rules(command), audit_recorder=recorder)
+    manager = ProcessManager(action_policy=policy)
+    try:
+        manager.start(command, identity=identity)
+        assert manager.wait(identity=identity) == 0
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first = pool.submit(
+                manager._record_outcome, succeeded=True, detail="exit_code:0"
+            )
+            assert recorder.entered.wait(timeout=2)
+            second = pool.submit(
+                manager._record_outcome, succeeded=True, detail="exit_code:0"
+            )
+            recorder.release.set()
+            first.result(timeout=5)
+            second.result(timeout=5)
+
+        completed = [event for event in recorder.events if event.phase == "completed"]
+        assert len(completed) == 1
+    finally:
+        recorder.release.set()
+        manager.shutdown()
+
+
 def test_process_start_without_policy_is_rejected() -> None:
     manager = ProcessManager()
 

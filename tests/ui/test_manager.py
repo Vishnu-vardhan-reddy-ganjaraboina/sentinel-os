@@ -336,3 +336,55 @@ def test_navigation_state_filters_removed_views() -> None:
 
     assert snapshot["active_view"] == "settings"
     assert snapshot["history"] == ["settings"]
+
+
+def test_view_activation_emits_accessibility_announcement_once() -> None:
+    manager = SentinelUIManager()
+    view = UIView(
+        "settings",
+        accessible_name="Settings",
+        description="Manage Sentinel preferences",
+    )
+    manager.add_view(view)
+
+    manager.activate_view("settings")
+    events = manager.drain_accessibility_events()
+
+    assert events == [
+        {
+            "sequence": 1,
+            "event": "view_activated",
+            "role": "region",
+            "name": "Settings",
+            "description": "Manage Sentinel preferences",
+        }
+    ]
+    assert manager.drain_accessibility_events() == []
+
+
+def test_history_navigation_emits_accessibility_announcement() -> None:
+    manager = SentinelUIManager()
+    home = UIView("home")
+    settings = UIView("settings", accessible_name="Settings")
+    manager.add_view(home)
+    manager.add_view(settings)
+    manager.activate_view("home")
+    manager.activate_view("settings")
+    manager.drain_accessibility_events()
+
+    manager.go_back()
+
+    events = manager.drain_accessibility_events()
+    assert len(events) == 1
+    assert events[0]["name"] == "home"
+    assert events[0]["sequence"] == 3
+
+
+def test_clear_discards_pending_accessibility_events() -> None:
+    manager = SentinelUIManager()
+    manager.add_view(UIView("home"))
+    manager.activate_view("home")
+
+    manager.clear()
+
+    assert manager.drain_accessibility_events() == []

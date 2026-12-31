@@ -923,7 +923,7 @@ class IsolatedWorker:
                 if active_error is not None:
                     if termination_failed:
                         _mark_workspace_retention(active_error)
-                    for cleanup_error in cleanup_errors:
+                    for cleanup_detail in cleanup_errors:
                         active_error.add_note(
                             f"Worker cleanup also failed: {cleanup_detail!r}"
                         )
@@ -933,7 +933,7 @@ class IsolatedWorker:
                     )
                     if termination_failed:
                         _mark_workspace_retention(cleanup_failure)
-                    for cleanup_error in cleanup_errors:
+                    for cleanup_detail in cleanup_errors:
                         cleanup_failure.add_note(repr(cleanup_detail))
                     raise cleanup_failure from cleanup_errors[0]
         policy.record_outcome(

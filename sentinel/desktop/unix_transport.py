@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 import socket
+import stat
 import struct
 from typing import Any
 
@@ -61,10 +62,6 @@ def verify_socket_path(path: str | os.PathLike[str], *, expected_uid: int | None
     The caller must create and bind the socket inside a private directory.
     This check rejects symlinks and entries not owned by the expected UID.
     """
-    import stat
-
-    import os
-
     target_uid = os.getuid() if expected_uid is None else expected_uid
     if type(target_uid) is not int or target_uid < 0:
         raise ValueError("expected_uid must be a non-negative integer.")

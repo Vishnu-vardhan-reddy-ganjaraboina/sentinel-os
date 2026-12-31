@@ -1,0 +1,55 @@
+"""Unix-domain socket peer credential verification primitives.
+
+This module verifies the operating-system user identity of a connected Unix
+socket peer. It does not establish executable identity, protect message
+confidentiality, or create/listen on a socket.
+"""
+
+from __future__ import annotations
+
+import os
+import socket
+import struct
+from typing import Any
+
+
+class UnixPeerAuthenticationError(PermissionError):
+    """Raised when a Unix socket peer cannot be authenticated."""
+
+
+def verify_peer_uid(connection: Any, *, expected_uid: int | None = None) -> int:
+    """Verify peer UID using kernel-provided Unix socket credentials.
+
+    Linux uses SO_PEERCRED. macOS and other supported BSD-derived systems
+    may expose getpeereid(). Unsupported platforms fail closed.
+    """
+    target_uid = os.getuid() if expected_uid is None else expected_uid
+    if type(target_uid) is not int or target_uid < 0:
+        raise ValueError("expected_uid must be a non-negative integer.")
+    if not hasattr(connection, "getsockopt"):
+        raise TypeError("connection must provide socket credential operations.")
+
+    peer_uid: int
+    if hasattr(socket, "SO_PEERCRED"):
+        try:
+            credentials = connection.getsockopt(
+                socket.SOL_SOCKET,
+                socket.SO_PEERCRED,
+                struct.calcsize("3i"),
+            )
+            if not isinstance(credentials, bytes) or len(credentials) != struct.calcsize("3i"):
+                raise UnixPeerAuthenticationError("Kernel returned malformed peer credentials.")
+            _pid, peer_uid, _gid = struct.unpack("3i", credentials)
+        except OSError as exc:
+            raise UnixPeerAuthenticationError("Unable to read Unix peer credentials.") from exc
+    elif hasattr(connection, "getpeereid"):
+        try:
+            peer_uid, _peer_gid = connection.getpeereid()
+        except OSError as exc:
+            raise UnixPeerAuthenticationError("Unable to read Unix peer credentials.") from exc
+    else:
+        raise UnixPeerAuthenticationError("This platform lacks supported Unix peer credentials.")
+
+    if type(peer_uid) is not int or peer_uid != target_uid:
+        raise UnixPeerAuthenticationError("Unix socket peer UID is not authorized.")
+    return peer_uid

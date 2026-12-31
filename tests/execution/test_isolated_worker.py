@@ -820,6 +820,39 @@ def test_output_limit_termination_failure_is_reported_without_thread_exception(
             process.stdout.close()
 
 
+def test_worker_handles_child_exit_before_accepting_request() -> None:
+    import subprocess
+
+    worker = make_worker()
+    process = subprocess.Popen(
+        [sys.executable, "-S", "-c", "import os; os._exit(23)"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+    )
+
+    try:
+        output, exceeded = worker._communicate_bounded(
+            process,
+            b'{"callable":"tests.execution.worker_fixtures:add","args":[1,2],"kwargs":{}}',
+            1024,
+            timeout=3.0,
+            job=None,
+            grace=0.1,
+        )
+        assert output == b""
+        assert not exceeded
+        assert process.wait(timeout=2.0) == 23
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait(timeout=2.0)
+        if process.stdin is not None and not process.stdin.closed:
+            process.stdin.close()
+        if process.stdout is not None and not process.stdout.closed:
+            process.stdout.close()
+
+
 def test_worker_rejects_success_response_without_result(monkeypatch) -> None:
     from types import SimpleNamespace
 

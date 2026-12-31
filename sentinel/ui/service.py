@@ -84,6 +84,10 @@ class UIService:
     def clear(self) -> None:
         self._manager.clear()
 
+    def navigation_state(self) -> dict[str, Any]:
+        """Return the current navigation snapshot for the frontend."""
+        return self._manager.navigation_state()
+
     def to_dict(self) -> dict[str, Any]:
         return self._manager.to_dict()
 

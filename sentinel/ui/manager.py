@@ -51,7 +51,10 @@ class SentinelUIManager(UIManager):
                 f"View '{name}' not found."
             )
 
-        del self._views[name]
+        removed_view = self._views.pop(name)
+        blur = getattr(removed_view, "blur", None)
+        if callable(blur):
+            blur()
 
     def get_view(
         self,

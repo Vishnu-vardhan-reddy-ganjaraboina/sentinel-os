@@ -128,7 +128,7 @@ class _PinnedSourceLoader(importlib.abc.Loader):
     def exec_module(self, module: ModuleType) -> None:
         path = Path(self._origin)
         source = _read_pinned_source(path, self._expected)
-        exec(compile(source, str(path), "exec"), module.__dict__)
+        exec(compile(source, str(path), "exec"), module.__dict__)  # nosec B102: source is read without following links and verified against its trusted SHA-256 digest.
 
 
 class _PinnedDependencyFinder(importlib.abc.MetaPathFinder):
@@ -204,7 +204,7 @@ def _resolve_callable(
             sys.modules[parent_spec.name] = parent
         module = importlib.util.module_from_spec(spec)
         sys.modules[module_name] = module
-        exec(compile(source, source_path, "exec"), module.__dict__)
+        exec(compile(source, source_path, "exec"), module.__dict__)  # nosec B102: source is read without following links and verified against its trusted SHA-256 digest.
         value = module
     for part in qualified_name.split("."):
         value = getattr(value, part)

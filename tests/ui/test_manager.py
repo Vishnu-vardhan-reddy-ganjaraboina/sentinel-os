@@ -156,3 +156,50 @@ def test_clear_focus_clears_all_registered_views() -> None:
     assert home.focused is False
     assert settings.focused is False
     assert settings.state.value == "active"
+
+
+def test_navigate_forward_and_wraps() -> None:
+    manager = SentinelUIManager()
+    home = UIView("home")
+    settings = UIView("settings")
+    about = UIView("about")
+    for view in (home, settings, about):
+        manager.add_view(view)
+
+    assert manager.navigate() is home
+    assert manager.navigate() is settings
+    assert manager.navigate() is about
+    assert manager.navigate() is home
+    assert home.focused is True
+    assert about.state.value == "hidden"
+
+
+def test_navigate_backward_and_wraps() -> None:
+    manager = SentinelUIManager()
+    home = UIView("home")
+    settings = UIView("settings")
+    about = UIView("about")
+    for view in (home, settings, about):
+        manager.add_view(view)
+
+    assert manager.navigate(-1) is about
+    assert manager.navigate(-1) is settings
+    assert manager.navigate(-1) is home
+
+
+@pytest.mark.parametrize("direction", [0, 2, -2])
+def test_navigate_rejects_invalid_direction(direction: int) -> None:
+    manager = SentinelUIManager()
+    manager.add_view(UIView("home"))
+
+    with pytest.raises(ValueError, match="direction"):
+        manager.navigate(direction)
+
+
+def test_navigate_without_views_raises_specific_error() -> None:
+    from sentinel.ui.exceptions import NoNavigableViewsError
+
+    manager = SentinelUIManager()
+
+    with pytest.raises(NoNavigableViewsError):
+        manager.navigate()

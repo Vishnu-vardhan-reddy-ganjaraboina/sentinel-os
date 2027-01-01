@@ -91,6 +91,7 @@ class SecureSchedulerRuntimeService(Service):
         self._stop = Event()
         self._thread: Thread | None = None
         self._tokens: dict[str, str] = {}
+        self._cancelled_run_ids: set[str] = set()
         self._ensure_store()
 
     def initialize(self) -> None:
@@ -875,10 +876,13 @@ class SecureSchedulerRuntimeService(Service):
             for occurrence_id, schedule_id, run_id, status in rows:
                 token = self._tokens.get(str(schedule_id))
                 if status == "cancel_requested" and token is not None:
-                    try:
-                        self._workflows.cancel(token, str(run_id))
-                    except Exception:
-                        pass
+                    run_key = str(run_id)
+                    if run_key not in self._cancelled_run_ids:
+                        try:
+                            if self._workflows.cancel(token, run_key):
+                                self._cancelled_run_ids.add(run_key)
+                        except Exception:
+                            pass
                 run_status = self._workflows.lifecycle_status(str(run_id))
                 if run_status is not None and run_status.value in terminal:
                     self._finish_occurrence(

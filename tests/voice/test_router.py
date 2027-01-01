@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import pytest
 
-from sentinel.voice import SpeechResult, VoiceRouter
+from sentinel.voice import SpeechResult, VoiceRouter, VoiceSession
 from sentinel.voice.interfaces import SpeechOutput, SpeechRecognizer, SpeechSynthesizer
 
 
@@ -76,8 +76,6 @@ def test_voice_router_rejects_invalid_or_ambiguous_registrations() -> None:
         VoiceRouter(outputs={"en": object()})  # type: ignore[dict-item]
 
 
-from sentinel.voice import VoiceSession
-
 
 def test_voice_session_bounds_and_normalizes_transcription():
     recognizer = FakeRecognizer()
@@ -96,10 +94,14 @@ def test_voice_session_bounds_and_normalizes_transcription():
 
 def test_voice_session_rejects_invalid_confidence():
     class InvalidConfidenceRecognizer(SpeechRecognizer):
-        def transcribe(self, audio: bytes, *, language: str | None = None) -> SpeechResult:
+        def transcribe(
+            self, audio: bytes, *, language: str | None = None
+        ) -> SpeechResult:
             return SpeechResult("hello", language, float("nan"))
 
-    session = VoiceSession(VoiceRouter(recognizers={"en": InvalidConfidenceRecognizer()}))
+    session = VoiceSession(
+        VoiceRouter(recognizers={"en": InvalidConfidenceRecognizer()})
+    )
     with pytest.raises(ValueError, match="confidence"):
         session.transcribe(b"audio", language="en")
 

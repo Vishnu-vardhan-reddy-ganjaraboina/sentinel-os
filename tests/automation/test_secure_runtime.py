@@ -1225,7 +1225,7 @@ def test_scheduler_lifecycle_lookup_failure_after_dispatch_is_uncertain(
         secure_runtime.session.token,
         spec.workflow_id,
         spec.version,
-        1,
+        3600,
     )
     with closing(sqlite3.connect(secure_runtime.database)) as connection, connection:
         connection.execute(

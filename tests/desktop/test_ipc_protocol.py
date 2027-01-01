@@ -14,12 +14,15 @@ from sentinel.desktop.ipc_protocol import (
 )
 
 
-def envelope(payload={}, **overrides):
+_DEFAULT_PAYLOAD = object()
+
+
+def envelope(payload=_DEFAULT_PAYLOAD, **overrides):
     message = {
         "version": PROTOCOL_VERSION,
         "request_id": "req-001",
         "type": "request",
-        "payload": payload,
+        "payload": {} if payload is _DEFAULT_PAYLOAD else payload,
     }
     message.update(overrides)
     return message

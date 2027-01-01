@@ -15,6 +15,8 @@ from sentinel.api.constants import HTTPMethod, HTTPStatus, ResponseStatus
 from sentinel.api.interfaces import Request, Response
 from sentinel.api.manager import APIManager
 from sentinel.api.response import APIResponse
+from sentinel.memory.constants import MemoryType
+from sentinel.memory.service import MemoryService
 from sentinel.security.constants import Permission
 from sentinel.security.manager import SecurityManager
 from sentinel.security.session import SecuritySession
@@ -30,12 +32,14 @@ class DesktopAPIGateway:
     VIEWS_PATH = "/v1/desktop/views"
     VOICE_TRANSCRIBE_PATH = "/v1/desktop/voice/transcribe"
     VOICE_SYNTHESIZE_PATH = "/v1/desktop/voice/synthesize"
+    MEMORY_PATH = "/v1/desktop/memory"
 
     def __init__(
         self,
         security: SecurityManager,
         ui: UIService,
         voice_session: VoiceSession | None = None,
+        memory_service: MemoryService | None = None,
     ) -> None:
         if not isinstance(security, SecurityManager):
             raise TypeError("security must be a SecurityManager")
@@ -44,14 +48,22 @@ class DesktopAPIGateway:
 
         if voice_session is not None and not isinstance(voice_session, VoiceSession):
             raise TypeError("voice_session must be a VoiceSession or None")
+        if memory_service is not None and not isinstance(memory_service, MemoryService):
+            raise TypeError("memory_service must be a MemoryService or None")
 
         self._security = security
         self._ui = ui
         self._voice_session = voice_session
+        self._memory_service = memory_service
+        if self._memory_service is not None:
+            self._memory_service.bind_security_manager(security)
         self._api = APIManager()
         self._api.add_route(HTTPMethod.GET, self.NAVIGATION_PATH, self._get_navigation)
         self._api.add_route(HTTPMethod.GET, self.VIEWS_PATH, self._get_views)
         self._api.add_route(HTTPMethod.POST, self.NAVIGATION_PATH, self._activate_view)
+        if self._memory_service is not None:
+            self._api.add_route(HTTPMethod.GET, self.MEMORY_PATH, self._list_memory)
+            self._api.add_route(HTTPMethod.POST, self.MEMORY_PATH, self._create_memory)
         if self._voice_session is not None:
             self._api.add_route(
                 HTTPMethod.POST, self.VOICE_TRANSCRIBE_PATH, self._transcribe_voice
@@ -155,6 +167,82 @@ class DesktopAPIGateway:
                     "active_view": view.name,
                     "navigation": self._ui.navigation_state(),
                 },
+            },
+        )
+
+    @staticmethod
+    def _memory_entry_data(entry: Any) -> dict[str, Any]:
+        return {
+            "id": entry.id,
+            "content": entry.content,
+            "importance": entry.importance,
+            "memory_type": entry.memory_type.value,
+            "created_at": entry.created_at.isoformat(),
+            "owner_type": entry.owner_type.value,
+        }
+
+    def _list_memory(self, request: Request) -> APIResponse:
+        if self._memory_service is None:
+            return self._error(HTTPStatus.NOT_FOUND, "Memory service is unavailable.")
+        session = self._session_for(request)
+        if session is None:
+            return self._error(HTTPStatus.UNAUTHORIZED, "Authentication required.")
+        try:
+            entries = self._memory_service.list_for_session(session)
+        except PermissionError:
+            return self._error(HTTPStatus.UNAUTHORIZED, "Memory session is invalid.")
+        return APIResponse(
+            status_code=HTTPStatus.OK,
+            body={
+                "status": ResponseStatus.SUCCESS.value,
+                "data": {
+                    "memories": [
+                        self._memory_entry_data(entry) for entry in entries
+                    ]
+                },
+            },
+        )
+
+    def _create_memory(self, request: Request) -> APIResponse:
+        if self._memory_service is None:
+            return self._error(HTTPStatus.NOT_FOUND, "Memory service is unavailable.")
+        session = self._session_for(request)
+        if session is None:
+            return self._error(HTTPStatus.UNAUTHORIZED, "Authentication required.")
+        body: Any = request.body
+        required = {"id", "content", "importance", "memory_type"}
+        if not isinstance(body, dict) or set(body) != required:
+            return self._error(
+                HTTPStatus.BAD_REQUEST,
+                "Request body must contain id, content, importance and memory_type.",
+            )
+        if (
+            not isinstance(body["id"], str)
+            or not body["id"].strip()
+            or isinstance(body["importance"], bool)
+            or not isinstance(body["importance"], int)
+            or body["importance"] < 0
+            or not isinstance(body["memory_type"], str)
+        ):
+            return self._error(HTTPStatus.BAD_REQUEST, "Invalid memory fields.")
+        try:
+            memory_type = MemoryType(body["memory_type"])
+            entry = self._memory_service.create_for_session(
+                session,
+                body["id"],
+                body["content"],
+                importance=body["importance"],
+                memory_type=memory_type,
+            )
+        except (ValueError, TypeError):
+            return self._error(HTTPStatus.BAD_REQUEST, "Memory input was rejected.")
+        except PermissionError:
+            return self._error(HTTPStatus.UNAUTHORIZED, "Memory session is invalid.")
+        return APIResponse(
+            status_code=HTTPStatus.CREATED,
+            body={
+                "status": ResponseStatus.SUCCESS.value,
+                "data": self._memory_entry_data(entry),
             },
         )
 

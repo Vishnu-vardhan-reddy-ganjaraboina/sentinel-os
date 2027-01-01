@@ -2,6 +2,7 @@ import os
 import socket
 import tempfile
 import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -335,6 +336,44 @@ def test_unix_server_serve_forever_rejects_non_event(tmp_path):
 
     with pytest.raises(TypeError, match="threading.Event"):
         server.serve_forever(object())
+
+
+@pytest.mark.skipif(not hasattr(socket, "AF_UNIX"), reason="Unix sockets required")
+def test_unix_server_shutdown_interrupts_idle_accepted_client():
+    with short_socket_directory() as directory:
+        socket_path = Path(directory) / "s.sock"
+        server = UnixIPCServer(socket_path, FakeGateway(), connection_timeout=30)
+        server.start()
+        stop_event = threading.Event()
+        worker = threading.Thread(
+            target=server.serve_forever, args=(stop_event,)
+        )
+        client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        worker.start()
+        try:
+            client.connect(str(socket_path))
+            deadline = time.monotonic() + 2
+            while time.monotonic() < deadline:
+                with server._lock:
+                    if server._active_connections:
+                        break
+                time.sleep(0.01)
+            else:
+                pytest.fail("server did not accept the idle client")
+
+            server.shutdown(stop_event)
+            worker.join(timeout=2)
+
+            assert not worker.is_alive()
+            assert stop_event.is_set()
+            assert not server.is_running
+            assert not socket_path.exists()
+        finally:
+            client.close()
+            stop_event.set()
+            server.close()
+            worker.join(timeout=2)
+
 
 @pytest.mark.skipif(not hasattr(socket, "AF_UNIX"), reason="Unix sockets required")
 def test_unix_server_repeated_shutdown_does_not_dispatch_wakeup_connections():

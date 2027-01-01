@@ -62,7 +62,11 @@ function renderMemoryEntries(entries) {
     return;
   }
   for (const entry of entries) {
-    if (!entry || typeof entry.id !== "string" || typeof entry.content !== "object") {
+    if (
+      !entry || typeof entry.id !== "string" ||
+      !entry.content || typeof entry.content !== "object" ||
+      Array.isArray(entry.content)
+    ) {
       throw new Error("Memory service returned an invalid entry.");
     }
     const item = document.createElement("li");
@@ -91,17 +95,19 @@ function renderMemoryEntries(entries) {
       if (memoryRequestInFlight) return;
       if (!window.confirm("Delete memory " + entry.id + " for this account?")) return;
       memoryRequestInFlight = true;
+      let deleted = false;
       try {
         await authenticatedDesktopRequest(
           "POST", "/v1/desktop/memory/delete", { id: entry.id }
         );
         memoryStatus.textContent = "Memory deleted.";
-        await loadOwnerMemory(memorySearch.value.trim());
+        deleted = true;
       } catch (error) {
         memoryStatus.textContent = error instanceof Error ? error.message : "Memory delete failed.";
       } finally {
         memoryRequestInFlight = false;
       }
+      if (deleted) await loadOwnerMemory(memorySearch.value.trim());
     });
     item.append(label, content, edit, remove);
     memoryResults.append(item);
@@ -158,17 +164,19 @@ memoryEditor?.addEventListener("submit", async (event) => {
   }
   memoryRequestInFlight = true;
   memoryStatus.textContent = "Saving owner-scoped memory…";
+  let saved = false;
   try {
     await authenticatedDesktopRequest("POST", "/v1/desktop/memory/upsert", {
       id, content, importance, memory_type: memoryType
     });
     memoryStatus.textContent = "Memory saved.";
-    await loadOwnerMemory(memorySearch.value.trim());
+    saved = true;
   } catch (error) {
     memoryStatus.textContent = error instanceof Error ? error.message : "Memory save failed.";
   } finally {
     memoryRequestInFlight = false;
   }
+  if (saved) await loadOwnerMemory(memorySearch.value.trim());
 });
 
 document.querySelector("#memory-refresh")?.addEventListener("click", () => {

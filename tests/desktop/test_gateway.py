@@ -543,7 +543,7 @@ def test_memory_search_rejects_empty_and_extra_fields():
         assert response.status_code == 400
 
 
-def test_agent_run_requires_authenticated_session_and_uses_session_identity(monkeypatch):
+def test_agent_run_requires_authentication_and_uses_session_identity(monkeypatch):
     from types import SimpleNamespace
 
     from sentinel.agent.coordinator import AgentCoordinator

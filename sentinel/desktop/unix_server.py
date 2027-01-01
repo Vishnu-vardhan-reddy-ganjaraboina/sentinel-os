@@ -106,6 +106,13 @@ class UnixIPCServer:
             listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             try:
                 listener.bind(str(self.socket_path))
+                bound_metadata = os.lstat(self.socket_path)
+                if not stat.S_ISSOCK(bound_metadata.st_mode):
+                    raise UnixIPCServerError("Bound IPC endpoint is not a socket.")
+                self._socket_identity = (
+                    bound_metadata.st_dev,
+                    bound_metadata.st_ino,
+                )
                 os.chmod(self.socket_path, 0o600)
                 metadata = verify_socket_path(
                     self.socket_path,

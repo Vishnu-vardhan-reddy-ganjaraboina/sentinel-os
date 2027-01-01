@@ -6,11 +6,14 @@ const commandInput = document.querySelector("#command-input");
 const homeSections = [...document.querySelectorAll("[data-home-only]")];
 const detail = document.querySelector("#view-detail");
 const desktopBridge = window.sentinelDesktop;
+const authPanel = document.querySelector("#desktop-auth");
+const authStatus = document.querySelector("#desktop-auth-status");
+let authenticated = false;
 let commandInFlight = false;
 
 async function authenticatedDesktopRequest(method, path, body) {
-  if (!desktopBridge || typeof desktopBridge.request !== "function") {
-    throw new Error("Authenticated desktop service is unavailable.");
+  if (!authenticated || !desktopBridge || typeof desktopBridge.request !== "function") {
+    throw new Error("Sign in through the trusted desktop host first.");
   }
   const result = await desktopBridge.request({
     method,
@@ -205,12 +208,12 @@ function activateView(name, updateHistory = true) {
     detail.querySelector("p").textContent = view.description;
   }
   if (memoryControls) {
-    memoryControls.hidden = name !== "memory";
-    if (name === "memory") loadOwnerMemory(memorySearch.value.trim());
+    memoryControls.hidden = name !== "memory" || !authenticated;
+    if (name === "memory" && authenticated) loadOwnerMemory(memorySearch.value.trim());
   }
-  response.textContent = name === "home"
-    ? "Preview mode — no AI service, microphone, privileged action or system telemetry is connected."
-    : "Preview screen — " + view.description;
+  response.textContent = authenticated
+    ? (name === "home" ? "Authenticated local Sentinel session." : "Sentinel — " + view.description)
+    : "Sign in to the trusted local Sentinel host to enable services.";
   if (updateHistory && location.hash !== "#" + name) history.pushState({ view: name }, "", "#" + name);
 }
 
@@ -473,6 +476,56 @@ async function readResponseAloud() {
   }
 }
 document.querySelector("#speak-button")?.addEventListener("click", readResponseAloud);
+
+const loginForm = document.querySelector("#desktop-login");
+const commandPanel = document.querySelector("#command-panel");
+function setAuthenticated(value) {
+  authenticated = value;
+  authPanel.hidden = value;
+  commandPanel.hidden = !value;
+  homeSections.forEach((section) => { section.hidden = !value; });
+  if (memoryControls) memoryControls.hidden = true;
+  document.querySelectorAll("[data-view]").forEach((item) => { item.disabled = !value; });
+  if (value) setAuthenticated(false);
+}
+loginForm?.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const button = loginForm.querySelector("button");
+  button.disabled = true;
+  authStatus.textContent = "Authenticating with local Sentinel…";
+  try {
+    const result = await desktopBridge.login(
+      document.querySelector("#desktop-username").value,
+      document.querySelector("#desktop-password").value
+    );
+    document.querySelector("#desktop-password").value = "";
+    authStatus.textContent = "Authenticated. Session expires " + result.expiresAt + ".";
+    setAuthenticated(true);
+  } catch (error) {
+    authStatus.textContent = error instanceof Error ? error.message : "Sign-in failed.";
+  } finally { button.disabled = false; }
+});
+document.querySelector("#desktop-logout")?.addEventListener("click", async () => {
+  try {
+    await desktopBridge.logout();
+    setAuthenticated(false);
+    authStatus.textContent = "Signed out.";
+  } catch {
+    authStatus.textContent = "Sign-out could not be confirmed; close the application.";
+  }
+});
+desktopBridge?.status?.().then(async (state) => {
+  if (!state.signedIn) { setAuthenticated(false); return; }
+  try {
+    await authenticatedDesktopRequest("GET", "/v1/desktop/navigation");
+    setAuthenticated(true);
+    authStatus.textContent = "Restored authenticated session.";
+  } catch {
+    await desktopBridge.logout().catch(() => {});
+    setAuthenticated(false);
+    authStatus.textContent = "Previous session expired. Sign in again.";
+  }
+}).catch(() => { setAuthenticated(false); });
 
 function updateClock() {
   document.querySelector("#clock").textContent = new Date().toLocaleTimeString([], {

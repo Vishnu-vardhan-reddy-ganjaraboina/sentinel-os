@@ -213,3 +213,26 @@ def test_unix_server_rejects_peer_before_gateway_dispatch(monkeypatch):
             client.close()
             worker.join(timeout=3)
             server.close()
+
+
+
+@pytest.mark.skipif(not hasattr(socket, "AF_UNIX"), reason="Unix sockets required")
+def test_unix_server_closes_listener_when_endpoint_validation_raises(
+    monkeypatch,
+):
+    from sentinel.desktop import unix_server
+
+    with short_socket_directory() as directory:
+        socket_path = Path(directory) / "s.sock"
+
+        def reject_endpoint(*_args, **_kwargs):
+            raise UnixIPCServerError("endpoint validation rejected")
+
+        monkeypatch.setattr(unix_server, "verify_socket_path", reject_endpoint)
+        server = UnixIPCServer(socket_path, FakeGateway())
+
+        with pytest.raises(UnixIPCServerError, match="endpoint validation"):
+            server.start()
+
+        assert not server.is_running
+        assert not socket_path.exists()

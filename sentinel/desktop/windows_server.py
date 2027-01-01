@@ -38,12 +38,14 @@ class WindowsIPCServer:
         gateway: Any,
         *,
         buffer_size: int = 1_048_576,
+        connection_timeout: float = 5.0,
     ) -> None:
         if not callable(getattr(gateway, "handle", None)):
             raise TypeError("gateway must provide a callable handle method.")
         self._listener = WindowsNamedPipeListener(
             pipe_name,
             buffer_size=buffer_size,
+            connection_timeout=connection_timeout,
         )
         self._gateway = gateway
         self._closed = False

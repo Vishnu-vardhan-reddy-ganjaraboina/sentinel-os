@@ -54,9 +54,9 @@ def main() -> int:
     summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
     if summary_path:
         with Path(summary_path).open("a", encoding="utf-8") as stream:
-            stream.write("\\n".join(lines) + "\\n")
+            stream.write("\n".join(lines) + "\n")
     else:
-        print("\\n".join(lines))
+        print("\n".join(lines))
     return 0
 
 

@@ -52,6 +52,7 @@ class SentinelUIManager(UIManager):
             )
 
         removed_view = self._views.pop(name)
+        was_active = removed_view.state.value == "active"
         blur = getattr(removed_view, "blur", None)
         if callable(blur):
             blur()
@@ -66,7 +67,13 @@ class SentinelUIManager(UIManager):
         self._navigation_history = [
             entry for entry in self._navigation_history if entry != name
         ]
-        self._history_index = retained_before_or_at_cursor - 1
+        # When the active entry is removed, leave the cursor immediately after
+        # the preceding retained entry so go_back() can reach that view.
+        self._history_index = (
+            retained_before_or_at_cursor
+            if was_active
+            else retained_before_or_at_cursor - 1
+        )
 
     def get_view(
         self,

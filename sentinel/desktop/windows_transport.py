@@ -33,7 +33,7 @@ if os.name == "nt":
     _advapi32.OpenThreadToken.restype = wintypes.BOOL
     _advapi32.GetTokenInformation.restype = wintypes.BOOL
     _advapi32.ConvertSidToStringSidW.restype = wintypes.BOOL
-    _advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.restype = wintypes.BOOL
+    _advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.restype = (\n        wintypes.BOOL\n    )
     _advapi32.ImpersonateNamedPipeClient.restype = wintypes.BOOL
     _advapi32.RevertToSelf.restype = wintypes.BOOL
 else:
@@ -220,7 +220,7 @@ class WindowsNamedPipeListener:
 
     def __init__(self, name: str, *, buffer_size: int = 1_048_576) -> None:
         _require_windows()
-        if not isinstance(name, str) or not name.startswith(r"\\.\pipe\"):
+        if not isinstance(name, str) or not name.startswith("\\\\\\\\.\\\\pipe\\\\"):
             raise ValueError("name must be a local \\\.\\pipe\\ path.")
         if type(buffer_size) is not int or not 4096 <= buffer_size <= 1_048_576:
             raise ValueError("buffer_size must be between 4096 and 1048576.")
@@ -344,7 +344,7 @@ class WindowsNamedPipeClient:
         if handle == INVALID_HANDLE_VALUE:
             _raise_last_error("Unable to connect to Sentinel named pipe.")
         mode = wintypes.DWORD(PIPE_READMODE_BYTE | PIPE_WAIT)
-        if not _kernel32.SetNamedPipeHandleState(handle, ctypes.byref(mode), None, None):
+        if not _kernel32.SetNamedPipeHandleState(\n            handle, ctypes.byref(mode), None, None\n        ):
             _kernel32.CloseHandle(handle)
             _raise_last_error("Unable to configure named-pipe byte mode.")
         return WindowsPipeStream(handle)

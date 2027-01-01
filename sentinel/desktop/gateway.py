@@ -11,12 +11,12 @@ import base64
 import binascii
 from typing import Any
 
+from sentinel.agent.contracts import AgentGoal, AgentLimits
+from sentinel.agent.coordinator import AgentCoordinator
 from sentinel.api.constants import HTTPMethod, HTTPStatus, ResponseStatus
 from sentinel.api.interfaces import Request, Response
 from sentinel.api.manager import APIManager
 from sentinel.api.response import APIResponse
-from sentinel.agent.contracts import AgentGoal, AgentLimits
-from sentinel.agent.coordinator import AgentCoordinator
 from sentinel.memory.constants import MemoryType
 from sentinel.memory.service import MemoryService
 from sentinel.security.constants import Permission
@@ -58,8 +58,12 @@ class DesktopAPIGateway:
             raise TypeError("voice_session must be a VoiceSession or None")
         if memory_service is not None and not isinstance(memory_service, MemoryService):
             raise TypeError("memory_service must be a MemoryService or None")
-        if agent_coordinator is not None and not isinstance(agent_coordinator, AgentCoordinator):
-            raise TypeError("agent_coordinator must be an AgentCoordinator or None")
+        if agent_coordinator is not None and not isinstance(
+            agent_coordinator, AgentCoordinator
+        ):
+            raise TypeError(
+                "agent_coordinator must be an AgentCoordinator or None"
+            )
 
         self._security = security
         self._ui = ui
@@ -75,10 +79,16 @@ class DesktopAPIGateway:
         if self._memory_service is not None:
             self._api.add_route(HTTPMethod.GET, self.MEMORY_PATH, self._list_memory)
             self._api.add_route(HTTPMethod.POST, self.MEMORY_PATH, self._create_memory)
-            self._api.add_route(HTTPMethod.POST, self.MEMORY_SEARCH_PATH, self._search_memory)
+            self._api.add_route(
+                HTTPMethod.POST, self.MEMORY_SEARCH_PATH, self._search_memory
+            )
             self._api.add_route(HTTPMethod.POST, self.MEMORY_GET_PATH, self._get_memory)
-            self._api.add_route(HTTPMethod.POST, self.MEMORY_UPSERT_PATH, self._upsert_memory)
-            self._api.add_route(HTTPMethod.POST, self.MEMORY_DELETE_PATH, self._delete_memory)
+            self._api.add_route(
+                HTTPMethod.POST, self.MEMORY_UPSERT_PATH, self._upsert_memory
+            )
+            self._api.add_route(
+                HTTPMethod.POST, self.MEMORY_DELETE_PATH, self._delete_memory
+            )
         if self._agent_coordinator is not None:
             self._api.add_route(HTTPMethod.POST, self.AGENT_RUN_PATH, self._run_agent)
         if self._voice_session is not None:
@@ -290,7 +300,10 @@ class DesktopAPIGateway:
             or isinstance(actions, bool) or not isinstance(actions, int)
             or not 1 <= actions <= 20
         ):
-            return self._error(HTTPStatus.BAD_REQUEST, "Agent limits are outside the allowed range.")
+            return self._error(
+                HTTPStatus.BAD_REQUEST,
+                "Agent limits are outside the allowed range.",
+            )
         try:
             result = self._agent_coordinator.run(
                 AgentGoal(goal_id=goal_id, description=description),
@@ -329,7 +342,9 @@ class DesktopAPIGateway:
             },
         )
 
-    def _memory_request_session(self, request: Request) -> SecuritySession | APIResponse:
+    def _memory_request_session(
+        self, request: Request
+    ) -> SecuritySession | APIResponse:
         if self._memory_service is None:
             return self._error(HTTPStatus.NOT_FOUND, "Memory service is unavailable.")
         session = self._session_for(request)
@@ -343,7 +358,9 @@ class DesktopAPIGateway:
             return session
         body: Any = request.body
         if not isinstance(body, dict) or set(body) != {"keyword"}:
-            return self._error(HTTPStatus.BAD_REQUEST, "Request body must contain keyword.")
+            return self._error(
+                HTTPStatus.BAD_REQUEST, "Request body must contain keyword."
+            )
         keyword = body["keyword"]
         if not isinstance(keyword, str) or not keyword.strip() or len(keyword) > 512:
             return self._error(HTTPStatus.BAD_REQUEST, "Invalid memory search keyword.")

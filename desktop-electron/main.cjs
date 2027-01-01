@@ -126,11 +126,20 @@ function createWindow() {
       contextIsolation: true, nodeIntegration: false, sandbox: true
     }
   });
-  windowRef.loadFile(path.join(__dirname, "renderer", "index.html"));
+  windowRef.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
+  windowRef.webContents.on("will-navigate", (event, url) => {
+    const expected = require("node:url").pathToFileURL(
+      path.resolve(__dirname, "..", "desktop-prototype", "index.html")
+    ).href;
+    if (url !== expected) event.preventDefault();
+  });
+  windowRef.webContents.on("will-attach-webview", (event) => event.preventDefault());
+  windowRef.loadFile(path.join(__dirname, "..", "desktop-prototype", "index.html"));
   windowRef.on("closed", () => { windowRef = null; });
 }
 
-ipcMain.handle("sentinel:login", async (_event, input) => {
+ipcMain.handle("sentinel:login", async (event, input) => {
+  requireTrustedRenderer(event);
   if (!input || typeof input.username !== "string" ||
       typeof input.password !== "string" || input.username.length > 128 ||
       !input.password || input.password.length > 1024) {
@@ -148,24 +157,29 @@ ipcMain.handle("sentinel:login", async (_event, input) => {
   return { signedIn: true, expiresAt: result.body.data.expires_at };
 });
 
-ipcMain.handle("sentinel:request", async (_event, input) => {
+ipcMain.handle("sentinel:request", async (event, input) => {
+  requireTrustedRenderer(event);
   if (!input || !["GET", "POST"].includes(input.method) ||
       typeof input.path !== "string" || !input.path.startsWith("/v1/desktop/") ||
       input.path.length > 256) throw new Error("Invalid desktop request.");
   return request(input.method, input.path, input.body);
 });
 
-ipcMain.handle("sentinel:logout", async () => {
+ipcMain.handle("sentinel:logout", async (event) => {
+  requireTrustedRenderer(event);
   try { if (sessionToken) await request("POST", "/v1/desktop/session/revoke"); }
   finally { clearToken(); }
   return { signedIn: false };
 });
 
-ipcMain.handle("sentinel:status", () => ({
+ipcMain.handle("sentinel:status", (event) => {
+  requireTrustedRenderer(event);
+  return ({
   signedIn: Boolean(sessionToken),
   secureStorage: safeStorage.isEncryptionAvailable(),
   hostRunning: Boolean(hostProcess)
-}));
+  });
+});
 
 app.whenReady().then(() => {
   sessionToken = readToken();

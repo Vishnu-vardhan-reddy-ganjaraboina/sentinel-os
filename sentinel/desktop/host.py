@@ -7,8 +7,8 @@ import threading
 from pathlib import Path
 from typing import Any
 
-from sentinel.desktop.gateway import DesktopAPIGateway
 from sentinel.agent.coordinator import AgentCoordinator
+from sentinel.desktop.gateway import DesktopAPIGateway
 from sentinel.memory.service import MemoryService
 from sentinel.desktop.unix_server import UnixIPCServer
 from sentinel.desktop.windows_server import WindowsIPCServer

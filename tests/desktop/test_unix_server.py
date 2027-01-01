@@ -111,6 +111,36 @@ def test_unix_server_close_does_not_unlink_replaced_socket():
             socket_path.unlink(missing_ok=True)
 
 
+@pytest.mark.skipif(not hasattr(socket, "AF_UNIX"), reason="Unix sockets required")
+def test_unix_server_retries_socket_cleanup_after_transient_lstat_failure(
+    monkeypatch,
+):
+    from sentinel.desktop import unix_server
+
+    with short_socket_directory() as directory:
+        socket_path = Path(directory) / "s.sock"
+        server = UnixIPCServer(socket_path, FakeGateway())
+        server.start()
+        original_lstat = unix_server.os.lstat
+        failed = False
+
+        def fail_once(path, *args, **kwargs):
+            nonlocal failed
+            if Path(path) == socket_path and not failed:
+                failed = True
+                raise OSError("temporary metadata failure")
+            return original_lstat(path, *args, **kwargs)
+
+        monkeypatch.setattr(unix_server.os, "lstat", fail_once)
+        server.close()
+        assert failed
+        assert socket_path.exists()
+
+        monkeypatch.setattr(unix_server.os, "lstat", original_lstat)
+        server.close()
+        assert not socket_path.exists()
+
+
 def test_unix_server_rejects_invalid_configuration(tmp_path):
     with pytest.raises(ValueError):
         UnixIPCServer(tmp_path / "s.sock", FakeGateway(), connection_timeout=0)

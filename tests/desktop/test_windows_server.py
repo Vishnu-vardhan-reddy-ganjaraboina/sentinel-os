@@ -109,3 +109,30 @@ def test_windows_named_pipe_close_interrupts_idle_accept():
     finally:
         listener.close()
         worker.join(timeout=3)
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows named pipes required")
+def test_windows_named_pipe_accept_has_finite_connection_deadline():
+    from sentinel.desktop.windows_transport import (
+        WindowsNamedPipeListener,
+        WindowsPipeTimeoutError,
+    )
+
+    pipe_name = rf"\\.\pipe\sentinel-timeout-{uuid.uuid4().hex}"
+    listener = WindowsNamedPipeListener(pipe_name, connection_timeout=0.1)
+    try:
+        with pytest.raises(WindowsPipeTimeoutError):
+            listener.accept()
+    finally:
+        listener.close()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows named pipes required")
+@pytest.mark.parametrize("timeout", [0, -1, 60.1, True, "5"])
+def test_windows_named_pipe_rejects_invalid_connection_deadline(timeout):
+    from sentinel.desktop.windows_transport import WindowsNamedPipeListener
+
+    with pytest.raises(ValueError, match="connection_timeout"):
+        WindowsNamedPipeListener(
+            rf"\\.\pipe\sentinel-invalid-timeout-{uuid.uuid4().hex}",
+            connection_timeout=timeout,
+        )

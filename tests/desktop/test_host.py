@@ -104,12 +104,16 @@ def test_desktop_host_validates_timeout_and_endpoint(monkeypatch, tmp_path):
         )
     with pytest.raises(ValueError, match="socket_path"):
         host_module.DesktopHost(security, ui)
+    monkeypatch.setattr(host_module.os, "name", "nt")
+    monkeypatch.setattr(host_module, "WindowsIPCServer", FakeServer)
     with pytest.raises(ValueError, match="pipe_name"):
+        host_module.DesktopHost(security, ui)
+    with pytest.raises(ValueError, match="socket_path"):
         host_module.DesktopHost(
             security,
             ui,
             socket_path=tmp_path / "sentinel.sock",
-            pipe_name="invalid",
+            pipe_name="\\\\.\\pipe\\sentinel",
         )
 
 

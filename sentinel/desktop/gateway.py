@@ -15,6 +15,8 @@ from sentinel.api.constants import HTTPMethod, HTTPStatus, ResponseStatus
 from sentinel.api.interfaces import Request, Response
 from sentinel.api.manager import APIManager
 from sentinel.api.response import APIResponse
+from sentinel.agent.contracts import AgentGoal, AgentLimits
+from sentinel.agent.coordinator import AgentCoordinator
 from sentinel.memory.constants import MemoryType
 from sentinel.memory.service import MemoryService
 from sentinel.security.constants import Permission
@@ -37,6 +39,7 @@ class DesktopAPIGateway:
     MEMORY_GET_PATH = "/v1/desktop/memory/get"
     MEMORY_UPSERT_PATH = "/v1/desktop/memory/upsert"
     MEMORY_DELETE_PATH = "/v1/desktop/memory/delete"
+    AGENT_RUN_PATH = "/v1/desktop/agent/run"
 
     def __init__(
         self,
@@ -44,6 +47,7 @@ class DesktopAPIGateway:
         ui: UIService,
         voice_session: VoiceSession | None = None,
         memory_service: MemoryService | None = None,
+        agent_coordinator: AgentCoordinator | None = None,
     ) -> None:
         if not isinstance(security, SecurityManager):
             raise TypeError("security must be a SecurityManager")
@@ -54,11 +58,14 @@ class DesktopAPIGateway:
             raise TypeError("voice_session must be a VoiceSession or None")
         if memory_service is not None and not isinstance(memory_service, MemoryService):
             raise TypeError("memory_service must be a MemoryService or None")
+        if agent_coordinator is not None and not isinstance(agent_coordinator, AgentCoordinator):
+            raise TypeError("agent_coordinator must be an AgentCoordinator or None")
 
         self._security = security
         self._ui = ui
         self._voice_session = voice_session
         self._memory_service = memory_service
+        self._agent_coordinator = agent_coordinator
         if self._memory_service is not None:
             self._memory_service.bind_security_manager(security)
         self._api = APIManager()
@@ -72,6 +79,8 @@ class DesktopAPIGateway:
             self._api.add_route(HTTPMethod.POST, self.MEMORY_GET_PATH, self._get_memory)
             self._api.add_route(HTTPMethod.POST, self.MEMORY_UPSERT_PATH, self._upsert_memory)
             self._api.add_route(HTTPMethod.POST, self.MEMORY_DELETE_PATH, self._delete_memory)
+        if self._agent_coordinator is not None:
+            self._api.add_route(HTTPMethod.POST, self.AGENT_RUN_PATH, self._run_agent)
         if self._voice_session is not None:
             self._api.add_route(
                 HTTPMethod.POST, self.VOICE_TRANSCRIBE_PATH, self._transcribe_voice
@@ -251,6 +260,72 @@ class DesktopAPIGateway:
             body={
                 "status": ResponseStatus.SUCCESS.value,
                 "data": self._memory_entry_data(entry),
+            },
+        )
+
+    def _run_agent(self, request: Request) -> APIResponse:
+        if self._agent_coordinator is None:
+            return self._error(HTTPStatus.NOT_FOUND, "Agent service is unavailable.")
+        session = self._session_for(request)
+        if session is None:
+            return self._error(HTTPStatus.UNAUTHORIZED, "Authentication required.")
+        body: Any = request.body
+        if not isinstance(body, dict) or set(body) - {
+            "goal_id", "description", "max_iterations", "max_actions"
+        } or not {"goal_id", "description"}.issubset(body):
+            return self._error(HTTPStatus.BAD_REQUEST, "Invalid agent request fields.")
+        goal_id = body["goal_id"]
+        description = body["description"]
+        if (
+            not isinstance(goal_id, str) or not goal_id.strip() or len(goal_id) > 128
+            or not isinstance(description, str)
+            or not description.strip() or len(description) > 8_000
+        ):
+            return self._error(HTTPStatus.BAD_REQUEST, "Invalid agent goal.")
+        iterations = body.get("max_iterations", 3)
+        actions = body.get("max_actions", 5)
+        if (
+            isinstance(iterations, bool) or not isinstance(iterations, int)
+            or not 1 <= iterations <= 10
+            or isinstance(actions, bool) or not isinstance(actions, int)
+            or not 1 <= actions <= 20
+        ):
+            return self._error(HTTPStatus.BAD_REQUEST, "Agent limits are outside the allowed range.")
+        try:
+            result = self._agent_coordinator.run(
+                AgentGoal(goal_id=goal_id, description=description),
+                limits=AgentLimits(
+                    max_iterations=iterations,
+                    max_actions=actions,
+                    max_replans=min(2, iterations - 1),
+                    max_retries_per_step=0,
+                    max_parallel_steps=1,
+                    max_duration_seconds=60,
+                ),
+                identity=session.identity,
+            )
+        except (TypeError, ValueError, PermissionError):
+            return self._error(HTTPStatus.BAD_REQUEST, "Agent request was rejected.")
+        return APIResponse(
+            status_code=HTTPStatus.OK,
+            body={
+                "status": ResponseStatus.SUCCESS.value,
+                "data": {
+                    "goal_id": result.goal.goal_id,
+                    "state": result.state.value,
+                    "iterations_used": result.budget.iterations_used,
+                    "actions_used": result.budget.actions_used,
+                    "observations": [
+                        {
+                            "observation_id": item.observation_id,
+                            "summary": item.summary,
+                            "completed_step_ids": list(item.completed_step_ids),
+                            "failed_step_ids": list(item.failed_step_ids),
+                        }
+                        for item in result.observations
+                    ],
+                    "error": result.error,
+                },
             },
         )
 

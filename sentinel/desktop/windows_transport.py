@@ -33,7 +33,9 @@ if os.name == "nt":
     _advapi32.OpenThreadToken.restype = wintypes.BOOL
     _advapi32.GetTokenInformation.restype = wintypes.BOOL
     _advapi32.ConvertSidToStringSidW.restype = wintypes.BOOL
-    _advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.restype = (\n        wintypes.BOOL\n    )
+    _advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.restype = (
+        wintypes.BOOL
+    )
     _advapi32.ImpersonateNamedPipeClient.restype = wintypes.BOOL
     _advapi32.RevertToSelf.restype = wintypes.BOOL
 else:
@@ -220,7 +222,7 @@ class WindowsNamedPipeListener:
 
     def __init__(self, name: str, *, buffer_size: int = 1_048_576) -> None:
         _require_windows()
-        if not isinstance(name, str) or not name.startswith("\\\\\\\\.\\\\pipe\\\\"):
+        if not isinstance(name, str) or not name.startswith("\\\\.\\pipe\\"):
             raise ValueError("name must be a local \\\.\\pipe\\ path.")
         if type(buffer_size) is not int or not 4096 <= buffer_size <= 1_048_576:
             raise ValueError("buffer_size must be between 4096 and 1048576.")
@@ -241,7 +243,8 @@ class WindowsNamedPipeListener:
                 raise WindowsPipeError("Named-pipe listener is closed.")
             handle = _kernel32.CreateNamedPipeW(
                 self.name,
-                PIPE_ACCESS_DUPLEX\n                | (FILE_FLAG_FIRST_PIPE_INSTANCE if self._first_instance else 0),
+                PIPE_ACCESS_DUPLEX
+                | (FILE_FLAG_FIRST_PIPE_INSTANCE if self._first_instance else 0),
                 PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT
                 | PIPE_REJECT_REMOTE_CLIENTS,
                 PIPE_UNLIMITED_INSTANCES,
@@ -252,7 +255,10 @@ class WindowsNamedPipeListener:
             )
             if handle == INVALID_HANDLE_VALUE:
                 _raise_last_error("Unable to create secured named-pipe instance.")
-            self._handle = handle\n            self._first_instance = False\n\n        connected = _kernel32.ConnectNamedPipe(handle, None)
+            self._handle = handle
+            self._first_instance = False
+
+        connected = _kernel32.ConnectNamedPipe(handle, None)
         if not connected:
             code = ctypes.get_last_error()
             if code != ERROR_PIPE_CONNECTED:
@@ -327,7 +333,7 @@ class WindowsNamedPipeClient:
 
     def __init__(self, name: str) -> None:
         _require_windows()
-        if not isinstance(name, str) or not name.startswith(r"\\.\pipe\"):
+        if not isinstance(name, str) or not name.startswith("\\\\.\\pipe\\"):
             raise ValueError("name must be a local \\\.\\pipe\\ path.")
         self.name = name
 
@@ -344,7 +350,9 @@ class WindowsNamedPipeClient:
         if handle == INVALID_HANDLE_VALUE:
             _raise_last_error("Unable to connect to Sentinel named pipe.")
         mode = wintypes.DWORD(PIPE_READMODE_BYTE | PIPE_WAIT)
-        if not _kernel32.SetNamedPipeHandleState(\n            handle, ctypes.byref(mode), None, None\n        ):
+        if not _kernel32.SetNamedPipeHandleState(
+            handle, ctypes.byref(mode), None, None
+        ):
             _kernel32.CloseHandle(handle)
             _raise_last_error("Unable to configure named-pipe byte mode.")
         return WindowsPipeStream(handle)

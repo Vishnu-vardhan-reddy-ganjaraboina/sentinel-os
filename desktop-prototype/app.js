@@ -5,6 +5,31 @@ const response = document.querySelector("#response");
 const commandInput = document.querySelector("#command-input");
 const homeSections = [...document.querySelectorAll("[data-home-only]")];
 const detail = document.querySelector("#view-detail");
+const desktopBridge = window.sentinelDesktop;
+let commandInFlight = false;
+
+async function authenticatedDesktopRequest(method, path, body) {
+  if (!desktopBridge || typeof desktopBridge.request !== "function") {
+    throw new Error("Authenticated desktop service is unavailable.");
+  }
+  const result = await desktopBridge.request({
+    method,
+    path,
+    ...(body === undefined ? {} : { body })
+  });
+  if (!result || typeof result !== "object" ||
+      !Number.isInteger(result.status_code)) {
+    throw new Error("Desktop service returned an invalid response.");
+  }
+  if (result.status_code < 200 || result.status_code >= 300) {
+    throw new Error(result.status_code === 401
+      ? "Desktop session expired. Re-authenticate in the trusted host."
+      : "Desktop request was rejected.");
+  }
+  return result.body && typeof result.body === "object"
+    ? result.body.data
+    : null;
+}
 
 const views = {
   home: { title: "Welcome back.", description: "Your Sentinel workspace. Live services are not connected in this preview." },
@@ -62,15 +87,52 @@ document.addEventListener("keydown", (event) => {
   }
 });
 
-function submitCommand() {
+async function submitCommand() {
   const value = commandInput.value.trim();
   if (!value) {
-    response.textContent = "Enter a command to preview it locally.";
+    response.textContent = "Enter a command first.";
     commandInput.focus();
     return;
   }
-  response.textContent = "Not sent: Sentinel's authenticated AI service is not connected. Your text remains in this browser preview.";
-  commandInput.value = "";
+  if (commandInFlight) return;
+  if (!desktopBridge || typeof desktopBridge.request !== "function") {
+    response.textContent =
+      "Not sent: the trusted native desktop bridge is unavailable. Your text remains local.";
+    return;
+  }
+
+  commandInFlight = true;
+  commandInput.disabled = true;
+  document.querySelector("#send-command").disabled = true;
+  response.textContent = "Sending your request to the authenticated local agent service…";
+  try {
+    const data = await authenticatedDesktopRequest(
+      "POST",
+      "/v1/desktop/agent/run",
+      {
+        goal_id: crypto.randomUUID(),
+        description: value,
+        max_iterations: 3,
+        max_actions: 5
+      }
+    );
+    if (!data || typeof data.state !== "string") {
+      throw new Error("Agent service returned an invalid result.");
+    }
+    response.textContent = data.error
+      ? "Agent " + data.state + ": " + data.error
+      : "Agent " + data.state + ". Completed " +
+        data.actions_used + " bounded action(s).";
+    commandInput.value = "";
+  } catch (error) {
+    response.textContent = error instanceof Error
+      ? error.message
+      : "The authenticated agent request failed.";
+  } finally {
+    commandInFlight = false;
+    commandInput.disabled = false;
+    document.querySelector("#send-command").disabled = false;
+  }
 }
 document.querySelector("#send-command").addEventListener("click", submitCommand);
 commandInput.addEventListener("keydown", (event) => {

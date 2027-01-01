@@ -236,6 +236,32 @@ class UnixIPCServer:
                     break
                 raise
 
+    def shutdown(self, stop_event: threading.Event) -> None:
+        """Signal the serving loop and wake a thread blocked in accept().
+
+        The wake-up connection is local to this endpoint and carries no frame;
+        serve_once closes it without dispatch when the loop observes the event.
+        """
+        if not isinstance(stop_event, threading.Event):
+            raise TypeError("stop_event must be a threading.Event.")
+        stop_event.set()
+        with self._lock:
+            running = self._listener is not None
+            socket_path = self.socket_path
+        if not running:
+            return
+        try:
+            wake = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                wake.settimeout(min(self._connection_timeout, 1.0))
+                wake.connect(str(socket_path))
+            finally:
+                wake.close()
+        except OSError:
+            # The listener may have closed concurrently; the stop signal remains
+            # authoritative and serve_forever will exit on its next iteration.
+            pass
+
     def close(self) -> None:
         """Close the listener and unlink only the exact socket inode we created."""
         with self._lock:

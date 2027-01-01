@@ -51,35 +51,45 @@ def test_desktop_host_owns_start_and_stop_lifecycle(monkeypatch, tmp_path):
         created.append(server)
         return server
 
-    monkeypatch.setattr(host_module, "UnixIPCServer", make_server)
     security, ui = make_dependencies()
-    host = host_module.DesktopHost(
-        security,
-        ui,
-        socket_path=tmp_path / "sentinel.sock",
-        connection_timeout=2,
-    )
+    if host_module.os.name == "nt":
+        monkeypatch.setattr(host_module, "WindowsIPCServer", FakeServer)
+        host = host_module.DesktopHost(
+            security, ui, pipe_name=r"\\.\pipe\sentinel-test",
+            connection_timeout=2,
+        )
+    else:
+        monkeypatch.setattr(host_module, "UnixIPCServer", make_server)
+        host = host_module.DesktopHost(
+            security, ui, socket_path=tmp_path / "sentinel.sock",
+            connection_timeout=2,
+        )
 
     host.start()
     assert host.is_running
-    assert created[0].started
-    assert created[0].connection_timeout == 2
+    server = created[0] if created else host._server
+    assert server.started
+    assert server.connection_timeout == 2
 
     host.stop()
     assert not host.is_running
-    assert created[0].closed
+    assert server.closed
 
 
 def test_desktop_host_rejects_double_start(monkeypatch, tmp_path):
     from sentinel.desktop import host as host_module
 
-    monkeypatch.setattr(host_module, "UnixIPCServer", FakeServer)
     security, ui = make_dependencies()
-    host = host_module.DesktopHost(
-        security,
-        ui,
-        socket_path=tmp_path / "sentinel.sock",
-    )
+    if host_module.os.name == "nt":
+        monkeypatch.setattr(host_module, "WindowsIPCServer", FakeServer)
+        host = host_module.DesktopHost(
+            security, ui, pipe_name=r"\\.\pipe\sentinel-test"
+        )
+    else:
+        monkeypatch.setattr(host_module, "UnixIPCServer", FakeServer)
+        host = host_module.DesktopHost(
+            security, ui, socket_path=tmp_path / "sentinel.sock"
+        )
     host.start()
     try:
         with pytest.raises(host_module.DesktopHostError, match="already been started"):
@@ -91,40 +101,47 @@ def test_desktop_host_rejects_double_start(monkeypatch, tmp_path):
 def test_desktop_host_validates_timeout_and_endpoint(monkeypatch, tmp_path):
     from sentinel.desktop import host as host_module
 
-    monkeypatch.setattr(host_module, "UnixIPCServer", FakeServer)
     security, ui = make_dependencies()
     with pytest.raises(ValueError, match="connection_timeout"):
-        host_module.DesktopHost(
-            security,
-            ui,
-            socket_path=tmp_path / "sentinel.sock",
-            connection_timeout=0,
-        )
-    with pytest.raises(ValueError, match="socket_path"):
-        host_module.DesktopHost(security, ui)
-    monkeypatch.setattr(host_module.os, "name", "nt")
-    monkeypatch.setattr(host_module, "WindowsIPCServer", FakeServer)
-    with pytest.raises(ValueError, match="pipe_name"):
-        host_module.DesktopHost(security, ui)
-    with pytest.raises(ValueError, match="socket_path"):
-        host_module.DesktopHost(
-            security,
-            ui,
-            socket_path=tmp_path / "sentinel.sock",
-            pipe_name="\\\\.\\pipe\\sentinel",
-        )
+        if host_module.os.name == "nt":
+            host_module.DesktopHost(
+                security, ui, pipe_name=r"\\.\pipe\sentinel-test",
+                connection_timeout=0,
+            )
+        else:
+            host_module.DesktopHost(
+                security, ui, socket_path=tmp_path / "sentinel.sock",
+                connection_timeout=0,
+            )
+    if host_module.os.name == "nt":
+        monkeypatch.setattr(host_module, "WindowsIPCServer", FakeServer)
+        with pytest.raises(ValueError, match="pipe_name"):
+            host_module.DesktopHost(security, ui)
+        with pytest.raises(ValueError, match="socket_path"):
+            host_module.DesktopHost(
+                security, ui, socket_path=tmp_path / "sentinel.sock",
+                pipe_name=r"\\.\pipe\sentinel-test",
+            )
+    else:
+        monkeypatch.setattr(host_module, "UnixIPCServer", FakeServer)
+        with pytest.raises(ValueError, match="socket_path"):
+            host_module.DesktopHost(security, ui)
 
 
 def test_desktop_host_stop_is_idempotent(monkeypatch, tmp_path):
     from sentinel.desktop import host as host_module
 
-    monkeypatch.setattr(host_module, "UnixIPCServer", FakeServer)
     security, ui = make_dependencies()
-    host = host_module.DesktopHost(
-        security,
-        ui,
-        socket_path=tmp_path / "sentinel.sock",
-    )
+    if host_module.os.name == "nt":
+        monkeypatch.setattr(host_module, "WindowsIPCServer", FakeServer)
+        host = host_module.DesktopHost(
+            security, ui, pipe_name=r"\\.\pipe\sentinel-test"
+        )
+    else:
+        monkeypatch.setattr(host_module, "UnixIPCServer", FakeServer)
+        host = host_module.DesktopHost(
+            security, ui, socket_path=tmp_path / "sentinel.sock"
+        )
     host.stop()
     host.stop()
     assert not host.is_running
@@ -139,9 +156,11 @@ def test_desktop_host_rejects_invalid_dependencies():
         DesktopHost(SecurityManager(), object(), socket_path="/tmp/sentinel.sock")
 
 
-def test_desktop_host_authenticates_end_to_end_over_unix_ipc(tmp_path):
+@pytest.mark.skipif(__import__("os").name == "nt", reason="Unix IPC integration test")
+def test_desktop_host_authenticates_end_to_end_over_unix_ipc():
     import socket
-    import threading
+    import tempfile
+    import os
 
     from sentinel.desktop.host import DesktopHost
     from sentinel.desktop.ipc_protocol import receive_frame, send_frame
@@ -170,35 +189,41 @@ def test_desktop_host_authenticates_end_to_end_over_unix_ipc(tmp_path):
     ui.add_view(UIView("settings"))
     ui.activate_view("home")
 
-    socket_path = tmp_path / "sentinel.sock"
-    host = DesktopHost(security, ui, socket_path=socket_path, connection_timeout=1)
-    host.start()
-    try:
-        client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    with tempfile.TemporaryDirectory(prefix="s-", dir=tempfile.gettempdir()) as directory:
+        os.chmod(directory, 0o700)
+        socket_path = __import__("pathlib").Path(directory) / "s.sock"
+        host = DesktopHost(
+            security, ui, socket_path=socket_path, connection_timeout=1
+        )
+        host.start()
         try:
-            client.settimeout(2)
-            client.connect(str(socket_path))
-            send_frame(
-                client,
-                {
-                    "version": 1,
-                    "request_id": "desktop-host-e2e",
-                    "type": "request",
-                    "payload": {
-                        "method": "POST",
-                        "path": "/v1/desktop/navigation",
-                        "headers": {"Authorization": f"Bearer {session.token}"},
-                        "body": {"view": "settings"},
+            client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                client.settimeout(2)
+                client.connect(str(socket_path))
+                send_frame(
+                    client,
+                    {
+                        "version": 1,
+                        "request_id": "desktop-host-e2e",
+                        "type": "request",
+                        "payload": {
+                            "method": "POST",
+                            "path": "/v1/desktop/navigation",
+                            "headers": {"Authorization": f"Bearer {session.token}"},
+                            "body": {"view": "settings"},
+                        },
                     },
-                },
-            )
-            response = receive_frame(client)
-            assert response["request_id"] == "desktop-host-e2e"
-            assert response["payload"]["status_code"] == 200
-            assert response["payload"]["body"]["data"]["active_view"] == "settings"
+                )
+                response = receive_frame(client)
+                assert response["request_id"] == "desktop-host-e2e"
+                assert response["payload"]["status_code"] == 200
+                assert (
+                    response["payload"]["body"]["data"]["active_view"] == "settings"
+                )
+            finally:
+                client.close()
         finally:
-            client.close()
-    finally:
-        host.stop()
-    assert not host.is_running
-    assert not socket_path.exists()
+            host.stop()
+        assert not host.is_running
+        assert not socket_path.exists()

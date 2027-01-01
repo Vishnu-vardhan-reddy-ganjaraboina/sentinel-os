@@ -46,6 +46,70 @@ const views = {
   settings: { title: "Settings", description: "Desktop preferences and trusted local service configuration will be managed here." }
 };
 
+const memoryControls = document.querySelector("#memory-controls");
+const memoryResults = document.querySelector("#memory-results");
+const memoryStatus = document.querySelector("#memory-status");
+const memorySearch = document.querySelector("#memory-search");
+let memoryRequestInFlight = false;
+
+function renderMemoryEntries(entries) {
+  memoryResults.replaceChildren();
+  if (!Array.isArray(entries)) throw new Error("Memory service returned invalid entries.");
+  if (entries.length === 0) {
+    const empty = document.createElement("li");
+    empty.textContent = "No memories found for this search.";
+    memoryResults.append(empty);
+    return;
+  }
+  for (const entry of entries) {
+    if (!entry || typeof entry.id !== "string" || typeof entry.content !== "object") {
+      throw new Error("Memory service returned an invalid entry.");
+    }
+    const item = document.createElement("li");
+    const label = document.createElement("span");
+    const content = document.createElement("b");
+    label.textContent = entry.id;
+    const value = typeof entry.content.text === "string"
+      ? entry.content.text
+      : JSON.stringify(entry.content);
+    content.textContent = value.slice(0, 1000);
+    item.append(label, content);
+    memoryResults.append(item);
+  }
+}
+
+async function loadOwnerMemory(keyword = "") {
+  if (memoryRequestInFlight) return;
+  if (!desktopBridge || typeof desktopBridge.request !== "function") {
+    memoryStatus.textContent = "Memory requires the trusted desktop host.";
+    return;
+  }
+  memoryRequestInFlight = true;
+  memoryStatus.textContent = "Loading owner-scoped memory…";
+  try {
+    const data = keyword
+      ? await authenticatedDesktopRequest(
+          "POST", "/v1/desktop/memory/search", { keyword }
+        )
+      : await authenticatedDesktopRequest("GET", "/v1/desktop/memory");
+    renderMemoryEntries(data?.memories);
+    memoryStatus.textContent = "Showing " + data.memories.length + " memory item(s) for the authenticated owner.";
+  } catch (error) {
+    memoryStatus.textContent = error instanceof Error
+      ? error.message
+      : "Unable to load memory.";
+  } finally {
+    memoryRequestInFlight = false;
+  }
+}
+
+document.querySelector("#memory-refresh")?.addEventListener("click", () => {
+  loadOwnerMemory(memorySearch.value.trim());
+});
+memorySearch?.addEventListener("keydown", (event) => {
+  if (event.key === "Enter") loadOwnerMemory(memorySearch.value.trim());
+});
+
 function activateView(name, updateHistory = true) {
   if (!Object.hasOwn(views, name)) name = "home";
   const view = views[name];
@@ -63,6 +127,10 @@ function activateView(name, updateHistory = true) {
   if (name !== "home") {
     detail.querySelector("h2").textContent = view.title;
     detail.querySelector("p").textContent = view.description;
+  }
+  if (memoryControls) {
+    memoryControls.hidden = name !== "memory";
+    if (name === "memory") loadOwnerMemory(memorySearch.value.trim());
   }
   response.textContent = name === "home"
     ? "Preview mode — no AI service, microphone, privileged action or system telemetry is connected."

@@ -57,6 +57,7 @@ FILE_FLAG_FIRST_PIPE_INSTANCE = 0x00080000
 PIPE_TYPE_BYTE = 0x00000000
 PIPE_READMODE_BYTE = 0x00000000
 PIPE_WAIT = 0x00000000
+PIPE_NOWAIT = 0x00000001
 PIPE_REJECT_REMOTE_CLIENTS = 0x00000008
 PIPE_UNLIMITED_INSTANCES = 255
 GENERIC_READ = 0x80000000
@@ -250,7 +251,7 @@ class WindowsNamedPipeListener:
                 self.name,
                 PIPE_ACCESS_DUPLEX
                 | (FILE_FLAG_FIRST_PIPE_INSTANCE if self._first_instance else 0),
-                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_NOWAIT
                 | PIPE_REJECT_REMOTE_CLIENTS,
                 PIPE_UNLIMITED_INSTANCES,
                 self.buffer_size,
@@ -263,15 +264,41 @@ class WindowsNamedPipeListener:
             self._handle = handle
             self._first_instance = False
 
-        connected = _kernel32.ConnectNamedPipe(handle, None)
-        if not connected:
+        # PIPE_NOWAIT makes ConnectNamedPipe pollable, so close() can
+        # interrupt an idle accept without leaving a blocked server thread.
+        while True:
+            connected = _kernel32.ConnectNamedPipe(handle, None)
+            if connected:
+                break
             code = ctypes.get_last_error()  # type: ignore[attr-defined]
-            if code != ERROR_PIPE_CONNECTED:
-                _kernel32.CloseHandle(handle)
+            if code == ERROR_PIPE_CONNECTED:
+                break
+            if code == ERROR_PIPE_LISTENING:
                 with self._lock:
-                    if self._handle == handle:
-                        self._handle = None
-                raise WindowsPipeError(code, "Named-pipe connection failed.")
+                    if self._closed or self._handle != handle:
+                        raise WindowsPipeError("Named-pipe listener was closed.")
+                threading.Event().wait(0.05)
+                continue
+            with self._lock:
+                closed = self._closed or self._handle != handle
+                if self._handle == handle:
+                    self._handle = None
+            _kernel32.CloseHandle(handle)
+            if closed:
+                raise WindowsPipeError("Named-pipe listener was closed.")
+            raise WindowsPipeError(code, "Named-pipe connection failed.")
+
+        mode = wintypes.DWORD(PIPE_READMODE_BYTE | PIPE_WAIT)
+        if not _kernel32.SetNamedPipeHandleState(
+            handle, ctypes.byref(mode), None, None
+        ):
+            code = ctypes.get_last_error()  # type: ignore[attr-defined]
+            _kernel32.DisconnectNamedPipe(handle)
+            _kernel32.CloseHandle(handle)
+            with self._lock:
+                if self._handle == handle:
+                    self._handle = None
+            raise WindowsPipeError(code, "Unable to configure connected pipe mode.")
 
         try:
             self._verify_connected_client(handle)

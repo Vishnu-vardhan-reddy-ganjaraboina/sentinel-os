@@ -463,3 +463,81 @@ def test_memory_create_rejects_boolean_importance_and_extra_fields():
             request(HTTPMethod.POST, gateway.MEMORY_PATH, session.token, payload)
         )
         assert response.status_code == 400
+
+
+def test_memory_search_get_upsert_delete_are_owner_scoped():
+    from sentinel.memory.service import MemoryService
+
+    gateway, session, _ui = make_gateway()
+    gateway = DesktopAPIGateway(
+        gateway._security, gateway._ui, memory_service=MemoryService()
+    )
+    original = {
+        "id": "owner-note",
+        "content": {"text": "first version"},
+        "importance": 1,
+        "memory_type": "long_term",
+    }
+    created = gateway.handle(
+        request(HTTPMethod.POST, gateway.MEMORY_PATH, session.token, original)
+    )
+    assert created.status_code == 201
+
+    searched = gateway.handle(
+        request(
+            HTTPMethod.POST, gateway.MEMORY_SEARCH_PATH, session.token,
+            {"keyword": "first version"},
+        )
+    )
+    assert searched.status_code == 200
+    assert [item["id"] for item in searched.body["data"]["memories"]] == [
+        "owner-note"
+    ]
+
+    fetched = gateway.handle(
+        request(
+            HTTPMethod.POST, gateway.MEMORY_GET_PATH, session.token,
+            {"id": "owner-note"},
+        )
+    )
+    assert fetched.status_code == 200
+    assert fetched.body["data"]["content"] == {"text": "first version"}
+
+    updated = gateway.handle(
+        request(
+            HTTPMethod.POST, gateway.MEMORY_UPSERT_PATH, session.token,
+            {
+                "id": "owner-note",
+                "content": {"text": "updated version"},
+                "importance": 3,
+                "memory_type": "long_term",
+            },
+        )
+    )
+    assert updated.status_code == 200
+    assert updated.body["data"]["content"] == {"text": "updated version"}
+
+    deleted = gateway.handle(
+        request(
+            HTTPMethod.POST, gateway.MEMORY_DELETE_PATH, session.token,
+            {"id": "owner-note"},
+        )
+    )
+    assert deleted.status_code == 200
+    assert deleted.body["data"]["status"] == "deleted"
+
+
+def test_memory_search_rejects_empty_and_extra_fields():
+    from sentinel.memory.service import MemoryService
+
+    gateway, session, _ui = make_gateway()
+    gateway = DesktopAPIGateway(
+        gateway._security, gateway._ui, memory_service=MemoryService()
+    )
+    for payload in ({"keyword": " "}, {"keyword": "x", "owner_id": "other"}):
+        response = gateway.handle(
+            request(
+                HTTPMethod.POST, gateway.MEMORY_SEARCH_PATH, session.token, payload
+            )
+        )
+        assert response.status_code == 400

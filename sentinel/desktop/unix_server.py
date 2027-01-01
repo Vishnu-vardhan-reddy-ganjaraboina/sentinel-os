@@ -73,6 +73,7 @@ class UnixIPCServer:
         self._backlog = backlog
         self._listener: socket.socket | None = None
         self._active_connections: set[socket.socket] = set()
+        self._shutdown_requested = False
         self._socket_identity: tuple[int, int] | None = None
         self._lock = threading.RLock()
 
@@ -160,6 +161,7 @@ class UnixIPCServer:
                 ) from exc
 
             self._socket_identity = (metadata.st_dev, metadata.st_ino)
+            self._shutdown_requested = False
             self._listener = listener
 
     def serve_once(self) -> bool:
@@ -179,6 +181,12 @@ class UnixIPCServer:
 
         with self._lock:
             self._active_connections.add(connection)
+            shutdown_requested = self._shutdown_requested
+        if shutdown_requested:
+            try:
+                connection.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
         try:
             with connection:
                 connection.settimeout(self._connection_timeout)
@@ -259,6 +267,7 @@ class UnixIPCServer:
             raise TypeError("stop_event must be a threading.Event.")
         stop_event.set()
         with self._lock:
+            self._shutdown_requested = True
             running = self._listener is not None
             socket_path = self.socket_path
             active_connections = tuple(self._active_connections)

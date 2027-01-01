@@ -89,7 +89,7 @@ def verify_socket_path(
     The caller must create and bind the socket inside a private directory.
     This check rejects symlinks and entries not owned by the expected UID.
     """
-    target_uid = os.getuid() if expected_uid is None else expected_uid
+    target_uid = _current_uid() if expected_uid is None else expected_uid
     if type(target_uid) is not int or target_uid < 0:
         raise ValueError("expected_uid must be a non-negative integer.")
     try:

@@ -541,3 +541,82 @@ def test_memory_search_rejects_empty_and_extra_fields():
             )
         )
         assert response.status_code == 400
+
+
+def test_agent_run_requires_authenticated_session_and_uses_session_identity(monkeypatch):
+    from types import SimpleNamespace
+
+    from sentinel.agent.coordinator import AgentCoordinator
+
+    gateway, session, _ui = make_gateway()
+    coordinator = object.__new__(AgentCoordinator)
+    calls = []
+
+    def run(goal, *, limits, identity):
+        calls.append((goal, limits, identity))
+        return SimpleNamespace(
+            goal=goal,
+            state=SimpleNamespace(value="completed"),
+            budget=SimpleNamespace(iterations_used=1, actions_used=1),
+            observations=(),
+            error=None,
+        )
+
+    monkeypatch.setattr(coordinator, "run", run)
+    gateway = DesktopAPIGateway(
+        gateway._security, gateway._ui, agent_coordinator=coordinator
+    )
+    payload = {
+        "goal_id": "desktop-goal",
+        "description": "Summarize my notes",
+        "max_iterations": 2,
+        "max_actions": 4,
+    }
+
+    denied = gateway.handle(
+        request(HTTPMethod.POST, gateway.AGENT_RUN_PATH, body=payload)
+    )
+    assert denied.status_code == 401
+
+    response = gateway.handle(
+        request(HTTPMethod.POST, gateway.AGENT_RUN_PATH, session.token, payload)
+    )
+    assert response.status_code == 200
+    assert response.body["data"]["state"] == "completed"
+    assert len(calls) == 1
+    assert calls[0][2] is session.identity
+    assert calls[0][1].max_actions == 4
+
+
+def test_agent_run_rejects_unbounded_or_extra_request_fields(monkeypatch):
+    from sentinel.agent.coordinator import AgentCoordinator
+
+    gateway, session, _ui = make_gateway()
+    coordinator = object.__new__(AgentCoordinator)
+    monkeypatch.setattr(coordinator, "run", lambda *_args, **_kwargs: None)
+    gateway = DesktopAPIGateway(
+        gateway._security, gateway._ui, agent_coordinator=coordinator
+    )
+    payloads = (
+        {"goal_id": "g", "description": "x", "max_actions": 1000},
+        {"goal_id": "g", "description": "x", "owner_id": "other"},
+        {"goal_id": "g", "description": "x", "max_iterations": True},
+    )
+    for payload in payloads:
+        response = gateway.handle(
+            request(HTTPMethod.POST, gateway.AGENT_RUN_PATH, session.token, payload)
+        )
+        assert response.status_code == 400
+
+
+def test_agent_route_is_not_registered_without_coordinator():
+    gateway, session, _ui = make_gateway()
+    response = gateway.handle(
+        request(
+            HTTPMethod.POST,
+            gateway.AGENT_RUN_PATH,
+            session.token,
+            {"goal_id": "g", "description": "x"},
+        )
+    )
+    assert response.status_code == 404

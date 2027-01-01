@@ -12,6 +12,7 @@ from sentinel.desktop.unix_server import UnixIPCServer
 from sentinel.desktop.windows_server import WindowsIPCServer
 from sentinel.security.manager import SecurityManager
 from sentinel.ui.service import UIService
+from sentinel.voice.session import VoiceSession
 
 
 class DesktopHostError(RuntimeError):
@@ -35,6 +36,7 @@ class DesktopHost:
         socket_path: str | os.PathLike[str] | None = None,
         pipe_name: str | None = None,
         connection_timeout: float = 5.0,
+        voice_session: VoiceSession | None = None,
     ) -> None:
         if not isinstance(security, SecurityManager):
             raise TypeError("security must be a SecurityManager")
@@ -47,7 +49,10 @@ class DesktopHost:
         ):
             raise ValueError("connection_timeout must be greater than 0 and at most 60")
 
-        self.gateway = DesktopAPIGateway(security, ui)
+        if voice_session is not None and not isinstance(voice_session, VoiceSession):
+            raise TypeError("voice_session must be a VoiceSession or None")
+
+        self.gateway = DesktopAPIGateway(security, ui, voice_session)
         if os.name == "nt":
             if socket_path is not None:
                 raise ValueError("socket_path is not valid on Windows")

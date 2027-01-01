@@ -33,6 +33,10 @@ class DesktopAPIGateway:
     VOICE_TRANSCRIBE_PATH = "/v1/desktop/voice/transcribe"
     VOICE_SYNTHESIZE_PATH = "/v1/desktop/voice/synthesize"
     MEMORY_PATH = "/v1/desktop/memory"
+    MEMORY_SEARCH_PATH = "/v1/desktop/memory/search"
+    MEMORY_GET_PATH = "/v1/desktop/memory/get"
+    MEMORY_UPSERT_PATH = "/v1/desktop/memory/upsert"
+    MEMORY_DELETE_PATH = "/v1/desktop/memory/delete"
 
     def __init__(
         self,
@@ -64,6 +68,10 @@ class DesktopAPIGateway:
         if self._memory_service is not None:
             self._api.add_route(HTTPMethod.GET, self.MEMORY_PATH, self._list_memory)
             self._api.add_route(HTTPMethod.POST, self.MEMORY_PATH, self._create_memory)
+            self._api.add_route(HTTPMethod.POST, self.MEMORY_SEARCH_PATH, self._search_memory)
+            self._api.add_route(HTTPMethod.POST, self.MEMORY_GET_PATH, self._get_memory)
+            self._api.add_route(HTTPMethod.POST, self.MEMORY_UPSERT_PATH, self._upsert_memory)
+            self._api.add_route(HTTPMethod.POST, self.MEMORY_DELETE_PATH, self._delete_memory)
         if self._voice_session is not None:
             self._api.add_route(
                 HTTPMethod.POST, self.VOICE_TRANSCRIBE_PATH, self._transcribe_voice
@@ -245,6 +253,105 @@ class DesktopAPIGateway:
                 "data": self._memory_entry_data(entry),
             },
         )
+
+    def _memory_request_session(self, request: Request) -> SecuritySession | APIResponse:
+        if self._memory_service is None:
+            return self._error(HTTPStatus.NOT_FOUND, "Memory service is unavailable.")
+        session = self._session_for(request)
+        if session is None:
+            return self._error(HTTPStatus.UNAUTHORIZED, "Authentication required.")
+        return session
+
+    def _search_memory(self, request: Request) -> APIResponse:
+        session = self._memory_request_session(request)
+        if isinstance(session, APIResponse):
+            return session
+        body: Any = request.body
+        if not isinstance(body, dict) or set(body) != {"keyword"}:
+            return self._error(HTTPStatus.BAD_REQUEST, "Request body must contain keyword.")
+        keyword = body["keyword"]
+        if not isinstance(keyword, str) or not keyword.strip() or len(keyword) > 512:
+            return self._error(HTTPStatus.BAD_REQUEST, "Invalid memory search keyword.")
+        try:
+            entries = self._memory_service.search_for_session(session, keyword)
+        except PermissionError:
+            return self._error(HTTPStatus.UNAUTHORIZED, "Memory session is invalid.")
+        return APIResponse(status_code=HTTPStatus.OK, body={
+            "status": ResponseStatus.SUCCESS.value,
+            "data": {"memories": [self._memory_entry_data(item) for item in entries]},
+        })
+
+    def _get_memory(self, request: Request) -> APIResponse:
+        session = self._memory_request_session(request)
+        if isinstance(session, APIResponse):
+            return session
+        body: Any = request.body
+        if not isinstance(body, dict) or set(body) != {"id"}:
+            return self._error(HTTPStatus.BAD_REQUEST, "Request body must contain id.")
+        memory_id = body["id"]
+        if not isinstance(memory_id, str) or not memory_id.strip():
+            return self._error(HTTPStatus.BAD_REQUEST, "Invalid memory ID.")
+        try:
+            entry = self._memory_service.get_for_session(session, memory_id)
+        except (KeyError, LookupError):
+            return self._error(HTTPStatus.NOT_FOUND, "Memory not found.")
+        except PermissionError:
+            return self._error(HTTPStatus.UNAUTHORIZED, "Memory session is invalid.")
+        return APIResponse(status_code=HTTPStatus.OK, body={
+            "status": ResponseStatus.SUCCESS.value,
+            "data": self._memory_entry_data(entry),
+        })
+
+    def _upsert_memory(self, request: Request) -> APIResponse:
+        session = self._memory_request_session(request)
+        if isinstance(session, APIResponse):
+            return session
+        body: Any = request.body
+        required = {"id", "content", "importance", "memory_type"}
+        if not isinstance(body, dict) or set(body) != required:
+            return self._error(HTTPStatus.BAD_REQUEST, "Invalid memory update fields.")
+        if (
+            not isinstance(body["id"], str) or not body["id"].strip()
+            or isinstance(body["importance"], bool)
+            or not isinstance(body["importance"], int) or body["importance"] < 0
+            or not isinstance(body["memory_type"], str)
+        ):
+            return self._error(HTTPStatus.BAD_REQUEST, "Invalid memory update fields.")
+        try:
+            entry = self._memory_service.upsert_for_session(
+                session, body["id"], body["content"],
+                importance=body["importance"],
+                memory_type=MemoryType(body["memory_type"]),
+            )
+        except (ValueError, TypeError):
+            return self._error(HTTPStatus.BAD_REQUEST, "Memory update was rejected.")
+        except PermissionError:
+            return self._error(HTTPStatus.UNAUTHORIZED, "Memory session is invalid.")
+        return APIResponse(status_code=HTTPStatus.OK, body={
+            "status": ResponseStatus.SUCCESS.value,
+            "data": self._memory_entry_data(entry),
+        })
+
+    def _delete_memory(self, request: Request) -> APIResponse:
+        session = self._memory_request_session(request)
+        if isinstance(session, APIResponse):
+            return session
+        body: Any = request.body
+        if not isinstance(body, dict) or set(body) != {"id"}:
+            return self._error(HTTPStatus.BAD_REQUEST, "Request body must contain id.")
+        memory_id = body["id"]
+        if not isinstance(memory_id, str) or not memory_id.strip():
+            return self._error(HTTPStatus.BAD_REQUEST, "Invalid memory ID.")
+        try:
+            entry = self._memory_service.delete_for_session(session, memory_id)
+        except (KeyError, LookupError):
+            return self._error(HTTPStatus.NOT_FOUND, "Memory not found.")
+        except PermissionError:
+            return self._error(HTTPStatus.UNAUTHORIZED, "Memory session is invalid.")
+        return APIResponse(status_code=HTTPStatus.OK, body={
+            "status": ResponseStatus.SUCCESS.value,
+            "data": self._memory_entry_data(entry),
+        })
 
     def _voice_body(self, request: Request) -> tuple[str, bytes] | APIResponse:
         body: Any = request.body

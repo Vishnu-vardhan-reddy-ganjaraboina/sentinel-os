@@ -114,3 +114,17 @@ def test_unix_server_rejects_invalid_configuration(tmp_path):
         UnixIPCServer(tmp_path / "s.sock", FakeGateway(), backlog=0)
     with pytest.raises(TypeError):
         UnixIPCServer(tmp_path / "s.sock", object())
+
+
+@pytest.mark.skipif(not hasattr(socket, "AF_UNIX"), reason="Unix sockets required")
+def test_unix_server_rejects_writable_directory_ancestor(tmp_path):
+    unsafe = tmp_path / "unsafe"
+    private = unsafe / "private"
+    unsafe.mkdir()
+    unsafe.chmod(0o777)
+    try:
+        server = UnixIPCServer(private / "s.sock", FakeGateway())
+        with pytest.raises(UnixIPCServerError, match="ancestry"):
+            server.start()
+    finally:
+        unsafe.chmod(0o700)

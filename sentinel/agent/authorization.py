@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
 from dataclasses import dataclass
 
 from sentinel.agent.contracts import AgentStep
@@ -11,20 +10,20 @@ from sentinel.security.identity import SecurityIdentity
 
 
 @dataclass(frozen=True, slots=True)
-class AgentStepAdmission:
+class AgentStepPolicyPreview:
     """Immutable policy decision for one exact agent step."""
 
-    admitted: bool
+    allowed_by_preview: bool
     approval_required: bool
     reason: str | None = None
-    approval: ActionApproval | None = None
 
 
 class AgentStepAuthorizer:
-    """Require trusted identity and ActionPolicy approval before agent execution.
+    """Preview an exact agent action against the configured policy.
 
-    This helper creates an exact action proposal. It never treats an agent
-    plan, model output, or capability identifier as execution authority.
+    A positive preview is not an execution grant. The actual orchestration
+    boundary must still perform normal authorization and consume its one-use
+    execution admission receipt.
     """
 
     def __init__(self, policy: ActionPolicy) -> None:
@@ -32,15 +31,14 @@ class AgentStepAuthorizer:
             raise TypeError("policy must be an ActionPolicy")
         self._policy = policy
 
-    def request_admission(
+    def preview_step(
         self,
         step: AgentStep,
         *,
         identity: SecurityIdentity,
         operation: str,
         resource: str | None = None,
-        origin: object = None,
-    ) -> AgentStepAdmission:
+    ) -> AgentStepPolicyPreview:
         if not isinstance(step, AgentStep):
             raise TypeError("step must be an AgentStep")
         if not isinstance(identity, SecurityIdentity):
@@ -63,13 +61,17 @@ class AgentStepAuthorizer:
         )
         preview = self._policy.preview(identity, action)
         if not preview.matched or not preview.permission_granted:
-            return AgentStepAdmission(
-                admitted=False,
+            return AgentStepPolicyPreview(
+                allowed_by_preview=False,
                 approval_required=preview.approval_required,
                 reason=preview.reason or "Action policy denied the agent step.",
             )
-        return AgentStepAdmission(
-            admitted=preview.executable_without_approval,
+        return AgentStepPolicyPreview(
+            allowed_by_preview=preview.executable_without_approval,
             approval_required=preview.approval_required,
-            reason=None if preview.executable_without_approval else "Approval required.",
+            reason=(
+                None
+                if preview.executable_without_approval
+                else "Approval required; preview does not grant execution authority."
+            ),
         )

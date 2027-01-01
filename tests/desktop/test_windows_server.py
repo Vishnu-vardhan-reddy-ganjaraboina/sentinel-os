@@ -81,3 +81,31 @@ def test_windows_named_pipe_listener_fails_closed_off_windows():
 def test_windows_named_pipe_client_fails_closed_off_windows():
     with pytest.raises(WindowsPipeError):
         WindowsNamedPipeClient(r"\\.\pipe\sentinel-test")
+
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows named pipes required")
+def test_windows_named_pipe_close_interrupts_idle_accept():
+    from sentinel.desktop.windows_transport import WindowsNamedPipeListener
+
+    pipe_name = rf"\\.\pipe\sentinel-close-{uuid.uuid4().hex}"
+    listener = WindowsNamedPipeListener(pipe_name)
+    outcome = []
+
+    def accept_once():
+        try:
+            listener.accept()
+        except WindowsPipeError:
+            outcome.append("closed")
+
+    worker = threading.Thread(target=accept_once)
+    worker.start()
+    try:
+        threading.Event().wait(0.1)
+        listener.close()
+        worker.join(timeout=3)
+        assert not worker.is_alive()
+        assert outcome == ["closed"]
+    finally:
+        listener.close()
+        worker.join(timeout=3)

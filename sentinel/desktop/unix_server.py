@@ -228,13 +228,17 @@ class UnixIPCServer:
         """Process clients until stop_event is set or the listener is closed."""
         if not isinstance(stop_event, threading.Event):
             raise TypeError("stop_event must be a threading.Event.")
-        while not stop_event.is_set():
-            try:
-                self.serve_once()
-            except UnixIPCServerError:
-                if stop_event.is_set() or not self.is_running:
-                    break
-                raise
+        try:
+            while not stop_event.is_set():
+                try:
+                    self.serve_once()
+                except UnixIPCServerError:
+                    if stop_event.is_set() or not self.is_running:
+                        break
+                    raise
+        finally:
+            if stop_event.is_set() or not self.is_running:
+                self.close()
 
     def shutdown(self, stop_event: threading.Event) -> None:
         """Signal the serving loop and wake a thread blocked in accept().

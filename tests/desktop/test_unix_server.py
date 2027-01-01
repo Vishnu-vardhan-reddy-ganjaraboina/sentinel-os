@@ -376,6 +376,38 @@ def test_unix_server_shutdown_interrupts_idle_accepted_client():
 
 
 @pytest.mark.skipif(not hasattr(socket, "AF_UNIX"), reason="Unix sockets required")
+def test_unix_server_close_interrupts_idle_accepted_client():
+    with short_socket_directory() as directory:
+        socket_path = Path(directory) / "s.sock"
+        server = UnixIPCServer(socket_path, FakeGateway(), connection_timeout=30)
+        server.start()
+        worker = threading.Thread(target=server.serve_once)
+        client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        worker.start()
+        try:
+            client.connect(str(socket_path))
+            deadline = time.monotonic() + 2
+            while time.monotonic() < deadline:
+                with server._lock:
+                    if server._active_connections:
+                        break
+                time.sleep(0.01)
+            else:
+                pytest.fail("server did not accept the idle client")
+
+            server.close()
+            worker.join(timeout=2)
+
+            assert not worker.is_alive()
+            assert not server.is_running
+            assert not socket_path.exists()
+        finally:
+            client.close()
+            server.close()
+            worker.join(timeout=2)
+
+
+@pytest.mark.skipif(not hasattr(socket, "AF_UNIX"), reason="Unix sockets required")
 def test_unix_server_repeated_shutdown_does_not_dispatch_wakeup_connections():
     with short_socket_directory() as directory:
         socket_path = Path(directory) / "s.sock"

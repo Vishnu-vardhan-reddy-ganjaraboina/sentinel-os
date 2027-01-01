@@ -182,7 +182,10 @@ class DesktopAPIGateway:
         except (binascii.Error, ValueError):
             return self._error(HTTPStatus.BAD_REQUEST, "Audio encoding is invalid.")
         if not audio or len(audio) > self._voice_session.max_audio_bytes:
-            return self._error(HTTPStatus.BAD_REQUEST, "Audio exceeds the configured limit.")
+            return self._error(
+                HTTPStatus.BAD_REQUEST,
+                "Audio exceeds the configured limit.",
+            )
         return body["language"], audio
 
     def _transcribe_voice(self, request: Request) -> APIResponse:

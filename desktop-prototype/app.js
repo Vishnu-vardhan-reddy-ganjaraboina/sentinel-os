@@ -68,12 +68,42 @@ function renderMemoryEntries(entries) {
     const item = document.createElement("li");
     const label = document.createElement("span");
     const content = document.createElement("b");
+    const edit = document.createElement("button");
+    const remove = document.createElement("button");
     label.textContent = entry.id;
     const value = typeof entry.content.text === "string"
       ? entry.content.text
       : JSON.stringify(entry.content);
     content.textContent = value.slice(0, 1000);
-    item.append(label, content);
+    edit.type = "button";
+    edit.textContent = "Edit";
+    edit.addEventListener("click", () => {
+      document.querySelector("#memory-id").value = entry.id;
+      document.querySelector("#memory-content").value = JSON.stringify(entry.content, null, 2);
+      document.querySelector("#memory-importance").value = entry.importance;
+      document.querySelector("#memory-type").value = entry.memory_type;
+      memoryStatus.textContent = "Editing " + entry.id + ". Save to update it.";
+      document.querySelector("#memory-id").focus();
+    });
+    remove.type = "button";
+    remove.textContent = "Delete";
+    remove.addEventListener("click", async () => {
+      if (memoryRequestInFlight) return;
+      if (!window.confirm("Delete memory " + entry.id + " for this account?")) return;
+      memoryRequestInFlight = true;
+      try {
+        await authenticatedDesktopRequest(
+          "POST", "/v1/desktop/memory/delete", { id: entry.id }
+        );
+        memoryStatus.textContent = "Memory deleted.";
+        await loadOwnerMemory(memorySearch.value.trim());
+      } catch (error) {
+        memoryStatus.textContent = error instanceof Error ? error.message : "Memory delete failed.";
+      } finally {
+        memoryRequestInFlight = false;
+      }
+    });
+    item.append(label, content, edit, remove);
     memoryResults.append(item);
   }
 }
@@ -102,6 +132,44 @@ async function loadOwnerMemory(keyword = "") {
     memoryRequestInFlight = false;
   }
 }
+
+const memoryEditor = document.querySelector("#memory-editor");
+memoryEditor?.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  if (memoryRequestInFlight) return;
+  const id = document.querySelector("#memory-id").value.trim();
+  const contentText = document.querySelector("#memory-content").value;
+  const importance = Number(document.querySelector("#memory-importance").value);
+  const memoryType = document.querySelector("#memory-type").value;
+  let content;
+  try {
+    content = JSON.parse(contentText);
+  } catch {
+    memoryStatus.textContent = "Memory content must be valid JSON.";
+    return;
+  }
+  if (!content || typeof content !== "object" || Array.isArray(content)) {
+    memoryStatus.textContent = "Memory content must be a JSON object.";
+    return;
+  }
+  if (!Number.isInteger(importance) || importance < 0 || importance > 10) {
+    memoryStatus.textContent = "Importance must be between 0 and 10.";
+    return;
+  }
+  memoryRequestInFlight = true;
+  memoryStatus.textContent = "Saving owner-scoped memory…";
+  try {
+    await authenticatedDesktopRequest("POST", "/v1/desktop/memory/upsert", {
+      id, content, importance, memory_type: memoryType
+    });
+    memoryStatus.textContent = "Memory saved.";
+    await loadOwnerMemory(memorySearch.value.trim());
+  } catch (error) {
+    memoryStatus.textContent = error instanceof Error ? error.message : "Memory save failed.";
+  } finally {
+    memoryRequestInFlight = false;
+  }
+});
 
 document.querySelector("#memory-refresh")?.addEventListener("click", () => {
   loadOwnerMemory(memorySearch.value.trim());

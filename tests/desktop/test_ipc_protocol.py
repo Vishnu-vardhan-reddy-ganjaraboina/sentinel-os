@@ -1,4 +1,4 @@
-import struct
+import struct  # noqa: I001
 
 import pytest
 

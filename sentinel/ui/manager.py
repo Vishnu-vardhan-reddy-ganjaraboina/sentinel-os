@@ -58,6 +58,7 @@ class SentinelUIManager(UIManager):
 
         # Remove stale entries so registering a new view with the same name
         # cannot resurrect navigation history from the previous view instance.
+        active_was_removed = removed_view.state.value == "active"
         retained_before_or_at_cursor = sum(
             1
             for index, entry in enumerate(self._navigation_history)
@@ -67,6 +68,15 @@ class SentinelUIManager(UIManager):
             entry for entry in self._navigation_history if entry != name
         ]
         self._history_index = retained_before_or_at_cursor - 1
+
+        # If the active view is removed before any other view has been visited,
+        # retain a deterministic fallback target without activating it. This
+        # lets keyboard Back recover to an available view while preserving the
+        # manager's explicit "no active view" state.
+        if active_was_removed and not self._navigation_history and self._views:
+            fallback_name = next(iter(self._views))
+            self._navigation_history.append(fallback_name)
+            self._history_index = 0
 
     def get_view(
         self,
@@ -126,7 +136,21 @@ class SentinelUIManager(UIManager):
 
     def go_back(self) -> View:
         """Activate the previous still-registered view in navigation history."""
-        index = self._history_index - 1
+        active_name = next(
+            (
+                view_name
+                for view_name, view in self._views.items()
+                if view.state.value == "active"
+            ),
+            None,
+        )
+        # When the active view was removed, the cursor points at the first
+        # retained fallback entry rather than at an active history entry.
+        index = (
+            self._history_index
+            if active_name is None and self._history_index >= 0
+            else self._history_index - 1
+        )
         while index >= 0:
             name = self._navigation_history[index]
             if name in self._views:

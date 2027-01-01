@@ -1168,9 +1168,13 @@ def test_scheduler_rejected_dispatch_is_marked_uncertain(
         secure_runtime.session.token,
         schedule.schedule_id,
     )
-    assert len(occurrences) == 1
-    assert occurrences[0].status == "uncertain"
-    assert occurrences[0].run_id is not None
+    # The live scheduler thread may advance the one-second schedule while
+    # this test is running on slower CI workers. Missed later ticks are
+    # recorded as skipped and do not represent a second dispatch attempt.
+    uncertain = [item for item in occurrences if item.status == "uncertain"]
+    assert len(uncertain) == 1
+    assert all(item.status in {"uncertain", "skipped"} for item in occurrences)
+    assert uncertain[0].run_id is not None
     assert secure_runtime.calls == []
 
 

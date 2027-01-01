@@ -143,6 +143,14 @@ class UnixIPCServer:
                 )
                 listener.listen(self._backlog)
                 listener.settimeout(self._connection_timeout)
+            except UnixIPCServerError:
+                # Internal validation can fail after bind (for example if the
+                # endpoint is replaced before its first metadata check). Always
+                # close the listener, but only unlink when inode ownership was
+                # established and still matches.
+                listener.close()
+                self._unlink_if_owned()
+                raise
             except (OSError, UnixPeerAuthenticationError) as exc:
                 listener.close()
                 self._unlink_if_owned()

@@ -183,7 +183,7 @@ class WindowsPipeStream:
             if not _kernel32.ReadFile(
                 self._handle, buffer, size, ctypes.byref(read), None
             ):
-                code = ctypes.get_last_error()
+                code = ctypes.get_last_error()  # type: ignore[attr-defined]
                 if code == ERROR_BROKEN_PIPE:
                     return b""
                 raise WindowsPipeError(code, "Named-pipe read failed.")
@@ -265,7 +265,7 @@ class WindowsNamedPipeListener:
 
         connected = _kernel32.ConnectNamedPipe(handle, None)
         if not connected:
-            code = ctypes.get_last_error()
+            code = ctypes.get_last_error()  # type: ignore[attr-defined]
             if code != ERROR_PIPE_CONNECTED:
                 _kernel32.CloseHandle(handle)
                 with self._lock:

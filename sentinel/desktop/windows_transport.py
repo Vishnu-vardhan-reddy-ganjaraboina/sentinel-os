@@ -108,7 +108,12 @@ def _token_user_sid(token: wintypes.HANDLE) -> str:
     ):
         _raise_last_error("Unable to convert token SID.")
     try:
-        value = sid_text.value\n        if value is None:\n            raise WindowsPeerAuthenticationError("Token SID conversion returned no value.")\n        return value
+        value = sid_text.value
+        if value is None:
+            raise WindowsPeerAuthenticationError(
+                "Token SID conversion returned no value."
+            )
+        return value
     finally:
         _kernel32.LocalFree(ctypes.cast(sid_text, ctypes.c_void_p))
 

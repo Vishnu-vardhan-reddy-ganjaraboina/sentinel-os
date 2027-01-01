@@ -7,6 +7,7 @@ confidentiality, or create/listen on a socket.
 
 from __future__ import annotations
 
+import ctypes
 import os
 import socket
 import stat
@@ -64,17 +65,35 @@ def verify_peer_uid(connection: Any, *, expected_uid: int | None = None) -> int:
             raise UnixPeerAuthenticationError(
                 "Unable to read Unix peer credentials."
             ) from exc
-    elif hasattr(connection, "getpeereid"):
+    else:
+        # CPython does not expose Darwin/BSD getpeereid(3) on socket objects.
+        # Call the OS libc API directly; never infer identity from peer data.
         try:
-            peer_uid, _peer_gid = connection.getpeereid()
-        except OSError as exc:
+            getpeereid = getattr(ctypes.CDLL(None), "getpeereid", None)
+            fileno = getattr(connection, "fileno", None)
+            if not callable(getpeereid) or not callable(fileno):
+                raise UnixPeerAuthenticationError(
+                    "This platform lacks supported Unix peer credentials."
+                )
+            peer_uid_value = ctypes.c_uint()
+            peer_gid_value = ctypes.c_uint()
+            getpeereid.argtypes = [
+                ctypes.c_int,
+                ctypes.POINTER(ctypes.c_uint),
+                ctypes.POINTER(ctypes.c_uint),
+            ]
+            getpeereid.restype = ctypes.c_int
+            result = getpeereid(
+                fileno(), ctypes.byref(peer_uid_value), ctypes.byref(peer_gid_value)
+            )
+            if result != 0:
+                error_number = ctypes.get_errno()
+                raise OSError(error_number, os.strerror(error_number))
+            peer_uid = peer_uid_value.value
+        except (OSError, AttributeError, TypeError) as exc:
             raise UnixPeerAuthenticationError(
                 "Unable to read Unix peer credentials."
             ) from exc
-    else:
-        raise UnixPeerAuthenticationError(
-            "This platform lacks supported Unix peer credentials."
-        )
 
     if type(peer_uid) is not int or peer_uid != target_uid:
         raise UnixPeerAuthenticationError("Unix socket peer UID is not authorized.")

@@ -183,31 +183,33 @@ class UnixIPCServer:
             with connection:
                 connection.settimeout(self._connection_timeout)
                 try:
-                verify_peer_uid(connection, expected_uid=self._expected_uid)
-                message = receive_frame(connection)
-                if message["type"] != "request":
-                    raise IPCFrameError("Only request messages are accepted.")
-                payload = message["payload"]
-                if set(payload) != {"method", "path", "headers", "body"}:
-                    raise IPCFrameError("IPC request payload fields are invalid.")
-                method_value = payload["method"]
-                if not isinstance(method_value, str):
-                    raise IPCFrameError("IPC request method is invalid.")
-                try:
-                    method = HTTPMethod(method_value)
-                except ValueError as exc:
-                    raise IPCFrameError("IPC request method is unsupported.") from exc
-                path = payload["path"]
-                headers = payload["headers"]
-                if (
-                    not isinstance(path, str)
-                    or not isinstance(headers, dict)
-                    or not all(
-                        isinstance(key, str) and isinstance(value, str)
-                        for key, value in headers.items()
-                    )
-                ):
-                    raise IPCFrameError("IPC request fields are invalid.")
+                    verify_peer_uid(connection, expected_uid=self._expected_uid)
+                    message = receive_frame(connection)
+                    if message["type"] != "request":
+                        raise IPCFrameError("Only request messages are accepted.")
+                    payload = message["payload"]
+                    if set(payload) != {"method", "path", "headers", "body"}:
+                        raise IPCFrameError("IPC request payload fields are invalid.")
+                    method_value = payload["method"]
+                    if not isinstance(method_value, str):
+                        raise IPCFrameError("IPC request method is invalid.")
+                    try:
+                        method = HTTPMethod(method_value)
+                    except ValueError as exc:
+                        raise IPCFrameError(
+                            "IPC request method is unsupported."
+                        ) from exc
+                    path = payload["path"]
+                    headers = payload["headers"]
+                    if (
+                        not isinstance(path, str)
+                        or not isinstance(headers, dict)
+                        or not all(
+                            isinstance(key, str) and isinstance(value, str)
+                            for key, value in headers.items()
+                        )
+                    ):
+                        raise IPCFrameError("IPC request fields are invalid.")
 
                     response = self._gateway.handle(
                         APIRequest(path, method, headers=headers, body=payload["body"])

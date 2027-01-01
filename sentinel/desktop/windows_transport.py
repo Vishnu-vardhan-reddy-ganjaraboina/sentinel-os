@@ -315,7 +315,9 @@ class WindowsNamedPipeListener:
             or not isinstance(connection_timeout, (int, float))
             or not 0 < connection_timeout <= 60
         ):
-            raise ValueError("connection_timeout must be greater than 0 and at most 60.")
+            raise ValueError(
+                "connection_timeout must be greater than 0 and at most 60."
+            )
         self.name = name
         self.buffer_size = buffer_size
         self.connection_timeout = float(connection_timeout)
@@ -378,8 +380,11 @@ class WindowsNamedPipeListener:
                         _kernel32.CloseHandle(handle)
                     if closed:
                         raise WindowsPipeError("Named-pipe listener was closed.")
-                    raise WindowsPipeTimeoutError("Timed out waiting for a named-pipe client.")
-                threading.Event().wait(min(0.05, max(0.0, deadline - time.monotonic())))
+                    raise WindowsPipeTimeoutError(
+                        "Timed out waiting for a named-pipe client."
+                    )
+                wait_time = min(0.05, max(0.0, deadline - time.monotonic()))
+                threading.Event().wait(wait_time)
                 continue
             with self._handle_io_lock:
                 with self._lock:

@@ -66,3 +66,68 @@ def test_invalid_name():
 
     with pytest.raises(ValueError):
         UIView("")
+
+def test_accessible_metadata_defaults_to_view_name():
+    view = UIView("dashboard")
+
+    assert view.accessible_name == "dashboard"
+    assert view.description is None
+    assert view.to_dict()["role"] == "region"
+    assert view.to_dict()["accessible_name"] == "dashboard"
+
+
+def test_accessible_metadata_is_serialized():
+    view = UIView(
+        "settings",
+        accessible_name="Settings",
+        description="Manage Sentinel preferences",
+    )
+
+    data = view.to_dict()
+
+    assert data["accessible_name"] == "Settings"
+    assert data["description"] == "Manage Sentinel preferences"
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"accessible_name": ""},
+        {"accessible_name": "   "},
+        {"description": ""},
+        {"description": "   "},
+    ],
+)
+def test_accessible_metadata_rejects_blank_values(kwargs):
+    with pytest.raises(ValueError):
+        UIView("dashboard", **kwargs)
+
+
+def test_focus_requires_active_view():
+    view = UIView("dashboard")
+
+    with pytest.raises(ValueError, match="only an active view"):
+        view.focus()
+
+
+def test_active_view_can_receive_and_clear_focus():
+    view = UIView("dashboard")
+    view.show()
+
+    view.focus()
+    assert view.focused is True
+    assert view.to_dict()["focused"] is True
+
+    view.blur()
+    assert view.focused is False
+
+
+def test_hiding_view_clears_focus():
+    view = UIView("dashboard")
+    view.show()
+    view.focus()
+
+    view.hide()
+
+    assert view.focused is False
+    assert view.state is ViewState.HIDDEN

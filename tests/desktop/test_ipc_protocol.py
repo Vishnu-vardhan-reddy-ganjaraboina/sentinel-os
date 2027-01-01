@@ -11,7 +11,7 @@ from sentinel.desktop.ipc_protocol import (
     receive_frame,
     send_frame,
     validate_message,
-)
+)  # noqa: I001
 
 
 _DEFAULT_PAYLOAD = object()

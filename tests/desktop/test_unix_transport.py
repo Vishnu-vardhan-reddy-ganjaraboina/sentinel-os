@@ -128,3 +128,10 @@ def test_verify_socket_path_rejects_symlink_and_permissive_mode():
                 verify_socket_path(link)
         finally:
             server.close()
+
+
+def test_verify_peer_uid_fails_closed_without_posix_uid_support(monkeypatch):
+    monkeypatch.setattr(os, "getuid", None, raising=False)
+
+    with pytest.raises(UnixPeerAuthenticationError):
+        verify_peer_uid(FakePeerSocket())

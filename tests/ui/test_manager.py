@@ -278,6 +278,9 @@ def test_keyboard_shortcut_dispatch(key: str, expected: str) -> None:
         manager.activate_view("home")
     elif key == "Shift+Tab":
         manager.activate_view("settings")
+    elif key == "Alt+Left":
+        manager.activate_view("home")
+        manager.activate_view("settings")
     else:
         manager.activate_view("home")
         manager.activate_view("settings")

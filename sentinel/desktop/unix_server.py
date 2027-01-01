@@ -293,6 +293,7 @@ class UnixIPCServer:
     def close(self) -> None:
         """Close the listener and unlink only the exact socket inode we created."""
         with self._lock:
+            self._shutdown_requested = True
             listener = self._listener
             self._listener = None
             active_connections = tuple(self._active_connections)

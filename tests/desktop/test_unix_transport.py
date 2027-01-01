@@ -135,3 +135,16 @@ def test_verify_peer_uid_fails_closed_without_posix_uid_support(monkeypatch):
 
     with pytest.raises(UnixPeerAuthenticationError):
         verify_peer_uid(FakePeerSocket())
+
+
+@pytest.mark.skipif(
+    not hasattr(socket, "AF_UNIX"),
+    reason="Unix sockets required",
+)
+def test_verify_socket_path_fails_closed_without_posix_uid_support(monkeypatch, tmp_path):
+    from sentinel.desktop.unix_transport import verify_socket_path
+
+    monkeypatch.setattr(os, "getuid", None, raising=False)
+
+    with pytest.raises(UnixPeerAuthenticationError):
+        verify_socket_path(tmp_path / "missing.sock")

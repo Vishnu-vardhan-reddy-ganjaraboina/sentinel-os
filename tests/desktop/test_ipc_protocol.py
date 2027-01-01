@@ -51,7 +51,7 @@ def test_validate_rejects_unsupported_protocol_versions(version):
         validate_message(envelope(version=version))
 
 
-@pytest.mark.parametrize("request_id", ["", "a" * 129, "bad id", "bad\\tvalue", "é"])
+@pytest.mark.parametrize("request_id", ["", "a" * 129, "bad id", "bad\tvalue", "é"])
 def test_validate_rejects_invalid_request_ids(request_id):
     with pytest.raises(IPCFrameError):
         validate_message(envelope(request_id=request_id))

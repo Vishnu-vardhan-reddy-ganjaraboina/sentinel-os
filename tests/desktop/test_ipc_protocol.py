@@ -3,14 +3,14 @@ import struct
 import pytest
 
 from sentinel.desktop.ipc_protocol import (
+    MAX_FRAME_BYTES,
+    PROTOCOL_VERSION,
+    IPCFrameError,
     decode_frame,
     encode_frame,
     receive_frame,
     send_frame,
     validate_message,
-    IPCFrameError,
-    MAX_FRAME_BYTES,
-    PROTOCOL_VERSION,
 )
 
 

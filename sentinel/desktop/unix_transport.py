@@ -18,13 +18,26 @@ class UnixPeerAuthenticationError(PermissionError):
     """Raised when a Unix socket peer cannot be authenticated."""
 
 
+def _current_uid() -> int:
+    """Return the current UID or fail closed on platforms without POSIX UIDs."""
+    getuid = getattr(os, "getuid", None)
+    if not callable(getuid):
+        raise UnixPeerAuthenticationError(
+            "This platform does not expose POSIX user identities."
+        )
+    uid = getuid()
+    if type(uid) is not int or uid < 0:
+        raise UnixPeerAuthenticationError("Unable to determine the current UID.")
+    return uid
+
+
 def verify_peer_uid(connection: Any, *, expected_uid: int | None = None) -> int:
     """Verify peer UID using kernel-provided Unix socket credentials.
 
     Linux uses SO_PEERCRED. macOS and other supported BSD-derived systems
     may expose getpeereid(). Unsupported platforms fail closed.
     """
-    target_uid = os.getuid() if expected_uid is None else expected_uid
+    target_uid = _current_uid() if expected_uid is None else expected_uid
     if type(target_uid) is not int or target_uid < 0:
         raise ValueError("expected_uid must be a non-negative integer.")
     if not hasattr(connection, "getsockopt"):

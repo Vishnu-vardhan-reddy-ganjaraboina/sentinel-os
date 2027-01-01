@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from sentinel.desktop.gateway import DesktopAPIGateway
+from sentinel.agent.coordinator import AgentCoordinator
 from sentinel.memory.service import MemoryService
 from sentinel.desktop.unix_server import UnixIPCServer
 from sentinel.desktop.windows_server import WindowsIPCServer
@@ -39,6 +40,7 @@ class DesktopHost:
         connection_timeout: float = 5.0,
         voice_session: VoiceSession | None = None,
         memory_service: MemoryService | None = None,
+        agent_coordinator: AgentCoordinator | None = None,
     ) -> None:
         if not isinstance(security, SecurityManager):
             raise TypeError("security must be a SecurityManager")
@@ -55,7 +57,7 @@ class DesktopHost:
             raise TypeError("voice_session must be a VoiceSession or None")
 
         self.gateway = DesktopAPIGateway(
-            security, ui, voice_session, memory_service
+            security, ui, voice_session, memory_service, agent_coordinator
         )
         if os.name == "nt":
             if socket_path is not None:

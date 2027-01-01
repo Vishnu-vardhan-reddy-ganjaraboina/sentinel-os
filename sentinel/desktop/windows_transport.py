@@ -17,6 +17,25 @@ from typing import Any
 if os.name == "nt":
     _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     _advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    # Explicit pointer-sized return types are mandatory on 64-bit Windows;
+    # ctypes otherwise defaults to c_int and truncates HANDLE values.
+    _kernel32.CreateNamedPipeW.restype = wintypes.HANDLE
+    _kernel32.CreateFileW.restype = wintypes.HANDLE
+    _kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+    _kernel32.LocalFree.restype = ctypes.c_void_p
+    _kernel32.CloseHandle.restype = wintypes.BOOL
+    _kernel32.ReadFile.restype = wintypes.BOOL
+    _kernel32.WriteFile.restype = wintypes.BOOL
+    _kernel32.ConnectNamedPipe.restype = wintypes.BOOL
+    _kernel32.DisconnectNamedPipe.restype = wintypes.BOOL
+    _kernel32.SetNamedPipeHandleState.restype = wintypes.BOOL
+    _advapi32.OpenProcessToken.restype = wintypes.BOOL
+    _advapi32.OpenThreadToken.restype = wintypes.BOOL
+    _advapi32.GetTokenInformation.restype = wintypes.BOOL
+    _advapi32.ConvertSidToStringSidW.restype = wintypes.BOOL
+    _advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.restype = wintypes.BOOL
+    _advapi32.ImpersonateNamedPipeClient.restype = wintypes.BOOL
+    _advapi32.RevertToSelf.restype = wintypes.BOOL
 else:
     _kernel32 = None
     _advapi32 = None
@@ -212,6 +231,7 @@ class WindowsNamedPipeListener:
         self._handle: wintypes.HANDLE | None = None
         self._lock = threading.Lock()
         self._closed = False
+        self._first_instance = True
 
     def accept(self) -> WindowsPipeStream:
         """Wait for one local client, then authenticate its token before returning."""
@@ -221,7 +241,7 @@ class WindowsNamedPipeListener:
                 raise WindowsPipeError("Named-pipe listener is closed.")
             handle = _kernel32.CreateNamedPipeW(
                 self.name,
-                PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                PIPE_ACCESS_DUPLEX\n                | (FILE_FLAG_FIRST_PIPE_INSTANCE if self._first_instance else 0),
                 PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT
                 | PIPE_REJECT_REMOTE_CLIENTS,
                 PIPE_UNLIMITED_INSTANCES,
@@ -232,9 +252,7 @@ class WindowsNamedPipeListener:
             )
             if handle == INVALID_HANDLE_VALUE:
                 _raise_last_error("Unable to create secured named-pipe instance.")
-            self._handle = handle
-
-        connected = _kernel32.ConnectNamedPipe(handle, None)
+            self._handle = handle\n            self._first_instance = False\n\n        connected = _kernel32.ConnectNamedPipe(handle, None)
         if not connected:
             code = ctypes.get_last_error()
             if code != ERROR_PIPE_CONNECTED:

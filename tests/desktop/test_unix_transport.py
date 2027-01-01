@@ -1,3 +1,4 @@
+import os
 import socket
 import struct
 
@@ -22,7 +23,9 @@ class FakePeerSocket:
         return self.credentials
 
 
-@pytest.mark.skipif(not hasattr(socket, "SO_PEERCRED"), reason="Linux SO_PEERCRED required")
+@pytest.mark.skipif(
+    not hasattr(socket, "SO_PEERCRED"), reason="Linux SO_PEERCRED required"
+)
 def test_verify_peer_uid_accepts_matching_kernel_uid():
     uid = 1201
     peer = FakePeerSocket(struct.pack("3i", 77, uid, 1201))
@@ -63,20 +66,20 @@ def test_verify_peer_uid_rejects_invalid_expected_uid():
 def test_verify_peer_uid_reads_credentials_from_real_socketpair():
     left, right = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
-        assert verify_peer_uid(left) == __import__("os").getuid()
-        assert verify_peer_uid(right) == __import__("os").getuid()
+        assert verify_peer_uid(left) == os.getuid()
+        assert verify_peer_uid(right) == os.getuid()
     finally:
         left.close()
         right.close()
 
 
-@pytest.mark.skipif(not hasattr(socket, "AF_UNIX"), reason="Unix sockets required")
+@pytest.mark.skipif(
+    not hasattr(socket, "AF_UNIX"), reason="Unix sockets required"
+)
 def test_verify_socket_path_accepts_private_owned_socket(tmp_path):
-    import os
-
     from sentinel.desktop.unix_transport import verify_socket_path
 
-    path = tmp_path / "sentinel.sock"
+    path = tmp_path / "s.sock"
     server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
         server.bind(str(path))
@@ -89,8 +92,6 @@ def test_verify_socket_path_accepts_private_owned_socket(tmp_path):
 
 @pytest.mark.skipif(not hasattr(socket, "AF_UNIX"), reason="Unix sockets required")
 def test_verify_socket_path_rejects_symlink_and_permissive_mode(tmp_path):
-    import os
-
     from sentinel.desktop.unix_transport import (
         UnixPeerAuthenticationError,
         verify_socket_path,
@@ -104,7 +105,7 @@ def test_verify_socket_path_rejects_symlink_and_permissive_mode(tmp_path):
         with pytest.raises(UnixPeerAuthenticationError):
             verify_socket_path(path)
         os.chmod(path, 0o600)
-        link = tmp_path / "sentinel-link.sock"
+        link = tmp_path / "l.sock"
         link.symlink_to(path)
         with pytest.raises(UnixPeerAuthenticationError):
             verify_socket_path(link)

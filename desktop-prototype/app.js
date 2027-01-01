@@ -139,6 +139,110 @@ commandInput.addEventListener("keydown", (event) => {
   if (event.key === "Enter") submitCommand();
 });
 
+const microphoneButton = document.querySelector("#microphone-button");
+const languageSelect = document.querySelector("#voice-language");
+let microphoneStream = null;
+let mediaRecorder = null;
+let recordingChunks = [];
+let recordingTimeout = null;
+
+function stopMicrophoneTracks() {
+  if (recordingTimeout !== null) {
+    window.clearTimeout(recordingTimeout);
+    recordingTimeout = null;
+  }
+  if (mediaRecorder && mediaRecorder.state !== "inactive") {
+    mediaRecorder.stop();
+  }
+  if (microphoneStream) {
+    microphoneStream.getTracks().forEach((track) => track.stop());
+    microphoneStream = null;
+  }
+  microphoneButton.textContent = "🎙";
+  microphoneButton.setAttribute("aria-label", "Start voice input");
+}
+
+async function startVoiceCapture() {
+  if (!desktopBridge || typeof desktopBridge.request !== "function") {
+    response.textContent = "Voice requires the trusted desktop host.";
+    return;
+  }
+  if (!navigator.mediaDevices?.getUserMedia || !window.MediaRecorder) {
+    response.textContent = "This platform does not expose a supported microphone recorder.";
+    return;
+  }
+  if (microphoneStream) {
+    stopMicrophoneTracks();
+    return;
+  }
+  try {
+    microphoneStream = await navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: true, noiseSuppression: true },
+      video: false
+    });
+    const preferred = ["audio/webm;codecs=opus", "audio/webm", "audio/mp4"];
+    const mimeType = preferred.find((type) => MediaRecorder.isTypeSupported(type));
+    mediaRecorder = mimeType
+      ? new MediaRecorder(microphoneStream, { mimeType })
+      : new MediaRecorder(microphoneStream);
+    recordingChunks = [];
+    mediaRecorder.addEventListener("dataavailable", (event) => {
+      if (event.data && event.data.size > 0) recordingChunks.push(event.data);
+    });
+    mediaRecorder.addEventListener("stop", async () => {
+      const blob = new Blob(recordingChunks, {
+        type: mediaRecorder.mimeType || "application/octet-stream"
+      });
+      recordingChunks = [];
+      stopMicrophoneTracks();
+      if (!blob.size || blob.size > 10 * 1024 * 1024) {
+        response.textContent = "Recording was empty or exceeded the audio size limit.";
+        return;
+      }
+      response.textContent = "Sending recorded audio to the authenticated local speech provider…";
+      try {
+        const bytes = new Uint8Array(await blob.arrayBuffer());
+        let binary = "";
+        const chunkSize = 0x8000;
+        for (let offset = 0; offset < bytes.length; offset += chunkSize) {
+          binary += String.fromCharCode(...bytes.subarray(offset, offset + chunkSize));
+        }
+        const data = await authenticatedDesktopRequest(
+          "POST",
+          "/v1/desktop/voice/transcribe",
+          { language: languageSelect.value, audio_base64: btoa(binary) }
+        );
+        if (!data || typeof data.text !== "string") {
+          throw new Error("Speech provider returned an invalid transcript.");
+        }
+        commandInput.value = data.text;
+        response.textContent = "Transcription complete (" +
+          (data.language || languageSelect.value) + "). Review the text and submit it to the agent.";
+        commandInput.focus();
+      } catch (error) {
+        response.textContent = error instanceof Error
+          ? error.message
+          : "Speech transcription failed.";
+      }
+    }, { once: true });
+    mediaRecorder.start();
+    microphoneButton.textContent = "■";
+    microphoneButton.setAttribute("aria-label", "Stop voice input");
+    response.textContent = "Microphone is active. Select Stop when you have finished speaking.";
+    recordingTimeout = window.setTimeout(stopMicrophoneTracks, 60_000);
+  } catch (error) {
+    stopMicrophoneTracks();
+    response.textContent = error instanceof Error
+      ? "Microphone unavailable: " + error.message
+      : "Microphone permission was denied or unavailable.";
+  }
+}
+
+if (microphoneButton && languageSelect) {
+  microphoneButton.addEventListener("click", startVoiceCapture);
+  window.addEventListener("pagehide", stopMicrophoneTracks);
+}
+
 function updateClock() {
   document.querySelector("#clock").textContent = new Date().toLocaleTimeString([], {
     hour: "2-digit", minute: "2-digit"

@@ -543,11 +543,15 @@ def test_scheduler_claims_one_occurrence_under_concurrent_workers(
     spec = _spec()
     service.register(secure_runtime.session.token, spec)
     scheduler = secure_runtime.application.scheduler
+    # Keep the next recurrence comfortably in the future while making
+    # the current occurrence due. A one-second interval can elapse during
+    # slow Windows CI execution and correctly create an additional skipped
+    # occurrence, making this approval test timing-dependent.
     schedule = scheduler.create(
         secure_runtime.session.token,
         spec.workflow_id,
         spec.version,
-        1,
+        60,
     )
     with closing(sqlite3.connect(secure_runtime.database)) as connection, connection:
         connection.execute(

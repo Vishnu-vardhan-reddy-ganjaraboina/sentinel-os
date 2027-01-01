@@ -20,8 +20,8 @@ from sentinel.desktop.ipc_protocol import (
 )
 from sentinel.desktop.windows_transport import (
     WindowsNamedPipeListener,
-    WindowsPipeError,
     WindowsPeerAuthenticationError,
+    WindowsPipeError,
 )
 
 

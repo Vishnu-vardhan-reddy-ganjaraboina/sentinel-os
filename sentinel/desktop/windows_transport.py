@@ -22,6 +22,15 @@ if os.name == "nt":
     _kernel32.CreateNamedPipeW.restype = wintypes.HANDLE
     _kernel32.CreateFileW.restype = wintypes.HANDLE
     _kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+    _kernel32.GetCurrentThread.restype = wintypes.HANDLE
+    _kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    _advapi32.OpenProcessToken.argtypes = [
+        wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)
+    ]
+    _advapi32.OpenThreadToken.argtypes = [
+        wintypes.HANDLE, wintypes.DWORD, wintypes.BOOL,
+        ctypes.POINTER(wintypes.HANDLE),
+    ]
     _kernel32.LocalFree.restype = ctypes.c_void_p
     _kernel32.CloseHandle.restype = wintypes.BOOL
     _kernel32.ReadFile.restype = wintypes.BOOL

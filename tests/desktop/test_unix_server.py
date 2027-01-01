@@ -239,6 +239,54 @@ def test_unix_server_closes_listener_when_endpoint_validation_raises(
 
 
 
+
+@pytest.mark.skipif(not hasattr(socket, "AF_UNIX"), reason="Unix sockets required")
+def test_unix_server_shutdown_wakes_serve_forever_promptly():
+    with short_socket_directory() as directory:
+        socket_path = Path(directory) / "s.sock"
+        server = UnixIPCServer(
+            socket_path, FakeGateway(), connection_timeout=10
+        )
+        server.start()
+        stop_event = threading.Event()
+        worker = threading.Thread(
+            target=server.serve_forever, args=(stop_event,)
+        )
+        worker.start()
+        try:
+            server.shutdown(stop_event)
+            worker.join(timeout=2)
+            assert not worker.is_alive()
+            assert stop_event.is_set()
+            assert not server.is_running
+            assert not socket_path.exists()
+        finally:
+            stop_event.set()
+            server.close()
+            worker.join(timeout=2)
+
+
+@pytest.mark.skipif(not hasattr(socket, "AF_UNIX"), reason="Unix sockets required")
+def test_unix_server_shutdown_is_safe_when_called_concurrently():
+    with short_socket_directory() as directory:
+        socket_path = Path(directory) / "s.sock"
+        server = UnixIPCServer(socket_path, FakeGateway(), connection_timeout=2)
+        server.start()
+        stop_event = threading.Event()
+        workers = [
+            threading.Thread(target=server.shutdown, args=(stop_event,))
+            for _ in range(2)
+        ]
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join(timeout=2)
+        assert all(not worker.is_alive() for worker in workers)
+        assert stop_event.is_set()
+        server.close()
+        assert not socket_path.exists()
+
+
 def test_unix_server_serve_forever_accepts_pre_set_stop_event(tmp_path):
     server = UnixIPCServer(tmp_path / "s.sock", FakeGateway(), expected_uid=0)
     stop_event = threading.Event()

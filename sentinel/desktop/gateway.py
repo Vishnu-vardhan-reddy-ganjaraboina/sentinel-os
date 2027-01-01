@@ -173,7 +173,10 @@ class DesktopAPIGateway:
         encoded = body["audio_base64"]
         max_encoded = ((self._voice_session.max_audio_bytes + 2) // 3) * 4
         if not encoded or len(encoded) > max_encoded:
-            return self._error(HTTPStatus.BAD_REQUEST, "Audio exceeds the configured limit.")
+            return self._error(
+                HTTPStatus.BAD_REQUEST,
+                "Audio exceeds the configured limit.",
+            )
         try:
             audio = base64.b64decode(encoded, validate=True)
         except (binascii.Error, ValueError):

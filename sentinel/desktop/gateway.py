@@ -15,6 +15,7 @@ from sentinel.api.manager import APIManager
 from sentinel.api.response import APIResponse
 from sentinel.security.constants import Permission
 from sentinel.security.manager import SecurityManager
+from sentinel.security.session import SecuritySession
 from sentinel.ui.exceptions import ViewNotFoundError
 from sentinel.ui.service import UIService
 
@@ -76,7 +77,7 @@ class DesktopAPIGateway:
         # Application handlers execute after the security lock is released.
         return self._api.handle(request)
 
-    def _session_for(self, request: Request):
+    def _session_for(self, request: Request) -> SecuritySession | None:
         authorization = request.headers.get("Authorization", "")
         scheme, separator, token = authorization.partition(" ")
         if (

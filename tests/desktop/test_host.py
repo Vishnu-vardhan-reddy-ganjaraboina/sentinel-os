@@ -69,7 +69,7 @@ def test_desktop_host_owns_start_and_stop_lifecycle(monkeypatch, tmp_path):
     assert host.is_running
     server = created[0] if created else host._server
     assert server.started
-    assert server.connection_timeout == 2
+    assert server.connection_timeout == (5.0 if host_module.os.name == "nt" else 2)
 
     host.stop()
     assert not host.is_running

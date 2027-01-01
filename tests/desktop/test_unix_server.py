@@ -1,0 +1,111 @@
+import os
+import socket
+import threading
+from pathlib import Path
+
+import pytest
+
+from sentinel.api.constants import HTTPStatus
+from sentinel.api.response import APIResponse
+from sentinel.desktop.ipc_protocol import receive_frame, send_frame
+from sentinel.desktop.unix_server import UnixIPCServer, UnixIPCServerError
+
+
+class FakeGateway:
+    def handle(self, request):
+        return APIResponse(
+            status_code=HTTPStatus.OK,
+            body={"path": request.path, "method": request.method.value},
+        )
+
+
+@pytest.mark.skipif(not hasattr(socket, "AF_UNIX"), reason="Unix sockets required")
+def test_unix_server_authenticates_peer_and_dispatches_gateway_request(tmp_path):
+    socket_path = tmp_path / "sentinel.sock"
+    server = UnixIPCServer(socket_path, FakeGateway(), connection_timeout=2)
+    server.start()
+    assert server.is_running
+    assert socket_path.exists()
+
+    worker = threading.Thread(target=server.serve_once)
+    worker.start()
+    client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        client.settimeout(2)
+        client.connect(str(socket_path))
+        send_frame(
+            client,
+            {
+                "version": 1,
+                "request_id": "test-1",
+                "type": "request",
+                "payload": {
+                    "method": "GET",
+                    "path": "/v1/desktop/views",
+                    "headers": {},
+                    "body": None,
+                },
+            },
+        )
+        response = receive_frame(client)
+        assert response["type"] == "response"
+        assert response["request_id"] == "test-1"
+        assert response["payload"]["status_code"] == 200
+        assert response["payload"]["body"] == {
+            "path": "/v1/desktop/views",
+            "method": "GET",
+        }
+    finally:
+        client.close()
+        worker.join(timeout=3)
+        server.close()
+
+    assert not worker.is_alive()
+    assert not socket_path.exists()
+
+
+@pytest.mark.skipif(not hasattr(socket, "AF_UNIX"), reason="Unix sockets required")
+def test_unix_server_refuses_existing_socket_path(tmp_path):
+    socket_path = tmp_path / "existing.sock"
+    existing = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    existing.bind(str(socket_path))
+    try:
+        server = UnixIPCServer(socket_path, FakeGateway())
+        with pytest.raises(UnixIPCServerError):
+            server.start()
+    finally:
+        existing.close()
+        socket_path.unlink(missing_ok=True)
+
+
+@pytest.mark.skipif(not hasattr(socket, "AF_UNIX"), reason="Unix sockets required")
+def test_unix_server_close_does_not_unlink_replaced_socket(tmp_path):
+    socket_path = tmp_path / "sentinel.sock"
+    server = UnixIPCServer(socket_path, FakeGateway())
+    server.start()
+    original = os.lstat(socket_path)
+    server.close()
+
+    replacement = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        replacement.bind(str(socket_path))
+        replacement_info = os.lstat(socket_path)
+        assert (replacement_info.st_dev, replacement_info.st_ino) != (
+            original.st_dev,
+            original.st_ino,
+        )
+        # A second close must not remove an endpoint created by another process.
+        server.close()
+        assert socket_path.exists()
+    finally:
+        replacement.close()
+        socket_path.unlink(missing_ok=True)
+
+
+def test_unix_server_rejects_invalid_configuration(tmp_path):
+    with pytest.raises(ValueError):
+        UnixIPCServer(tmp_path / "s.sock", FakeGateway(), connection_timeout=0)
+    with pytest.raises(ValueError):
+        UnixIPCServer(tmp_path / "s.sock", FakeGateway(), backlog=0)
+    with pytest.raises(TypeError):
+        UnixIPCServer(tmp_path / "s.sock", object())

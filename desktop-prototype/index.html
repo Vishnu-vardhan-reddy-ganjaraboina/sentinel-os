@@ -15,5 +15,10 @@
 <section class="panel view-detail" id="view-detail" hidden aria-live="polite"><h2></h2><p></p><span class="status-neutral">Backend integration pending</span>
 <div id="memory-controls" hidden>
 <div class="memory-toolbar"><label for="memory-search">Search your memories</label><input id="memory-search" type="search" maxlength="512" placeholder="Search only your own memories"><button id="memory-refresh" type="button">Refresh</button></div>
-<p id="memory-status" role="status" aria-live="polite"></p><ul id="memory-results" class="status-list" aria-label="Your memories"></ul>
+<p id="memory-status" role="status" aria-live="polite"></p>
+<form id="memory-editor" class="memory-editor">
+<label for="memory-id">Memory ID</label><input id="memory-id" required maxlength="128" pattern="[A-Za-z0-9][A-Za-z0-9_.-]*" placeholder="my-note">
+<label for="memory-content">Memory content (JSON object)</label><textarea id="memory-content" required rows="3" maxlength="8000" placeholder='{"text":"Remember this"}'></textarea>
+<div class="memory-toolbar"><label for="memory-importance">Importance</label><input id="memory-importance" type="number" min="0" max="10" value="1"><label for="memory-type">Type</label><select id="memory-type"><option value="long_term">Long term</option><option value="short_term">Short term</option><option value="episodic">Episodic</option></select><button id="memory-save" type="submit">Save memory</button></div>
+</form><ul id="memory-results" class="status-list" aria-label="Your memories"></ul>
 </div></section><footer>Sentinel OS · Futuristic desktop concept · No live system telemetry or privileged actions in this preview.</footer></main></div><script src="app.js" defer></script></body></html>

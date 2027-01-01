@@ -13,7 +13,11 @@ from sentinel.desktop.unix_server import UnixIPCServer, UnixIPCServerError
 
 
 class FakeGateway:
+    def __init__(self):
+        self.requests = []
+
     def handle(self, request):
+        self.requests.append(request)
         return APIResponse(
             status_code=HTTPStatus.OK,
             body={"path": request.path, "method": request.method.value},
@@ -128,3 +132,84 @@ def test_unix_server_rejects_writable_directory_ancestor(tmp_path):
             server.start()
     finally:
         unsafe.chmod(0o700)
+
+
+
+@pytest.mark.skipif(not hasattr(socket, "AF_UNIX"), reason="Unix sockets required")
+@pytest.mark.parametrize(
+    ("message_type", "payload"),
+    [
+        ("request", {"method": "GET", "path": "/v1/desktop/views"}),
+        (
+            "event",
+            {
+                "method": "GET",
+                "path": "/v1/desktop/views",
+                "headers": {},
+                "body": None,
+            },
+        ),
+    ],
+)
+def test_unix_server_rejects_invalid_messages_without_gateway_dispatch(
+    message_type, payload
+):
+    with short_socket_directory() as directory:
+        socket_path = Path(directory) / "s.sock"
+        gateway = FakeGateway()
+        server = UnixIPCServer(socket_path, gateway, connection_timeout=2)
+        server.start()
+        worker = threading.Thread(target=server.serve_once)
+        worker.start()
+        client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            client.settimeout(2)
+            client.connect(str(socket_path))
+            send_frame(
+                client,
+                {
+                    "version": 1,
+                    "request_id": "invalid-1",
+                    "type": message_type,
+                    "payload": payload,
+                },
+            )
+            assert client.recv(1) == b""
+            worker.join(timeout=3)
+            assert not worker.is_alive()
+            assert gateway.requests == []
+        finally:
+            client.close()
+            worker.join(timeout=3)
+            server.close()
+
+
+@pytest.mark.skipif(not hasattr(socket, "AF_UNIX"), reason="Unix sockets required")
+def test_unix_server_rejects_peer_before_gateway_dispatch(monkeypatch):
+    from sentinel.desktop import unix_server
+    from sentinel.desktop.unix_transport import UnixPeerAuthenticationError
+
+    with short_socket_directory() as directory:
+        socket_path = Path(directory) / "s.sock"
+        gateway = FakeGateway()
+        server = UnixIPCServer(socket_path, gateway, connection_timeout=2)
+        server.start()
+
+        def reject_peer(_connection, *, expected_uid=None):
+            raise UnixPeerAuthenticationError("peer rejected")
+
+        monkeypatch.setattr(unix_server, "verify_peer_uid", reject_peer)
+        worker = threading.Thread(target=server.serve_once)
+        worker.start()
+        client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            client.settimeout(2)
+            client.connect(str(socket_path))
+            assert client.recv(1) == b""
+            worker.join(timeout=3)
+            assert not worker.is_alive()
+            assert gateway.requests == []
+        finally:
+            client.close()
+            worker.join(timeout=3)
+            server.close()

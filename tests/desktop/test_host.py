@@ -139,3 +139,68 @@ def test_desktop_host_rejects_invalid_dependencies():
         DesktopHost(object(), UIService(), socket_path="/tmp/sentinel.sock")
     with pytest.raises(TypeError, match="UIService"):
         DesktopHost(SecurityManager(), object(), socket_path="/tmp/sentinel.sock")
+
+
+def test_desktop_host_authenticates_end_to_end_over_unix_ipc(tmp_path):
+    import socket
+    import threading
+
+    from sentinel.desktop.host import DesktopHost
+    from sentinel.desktop.ipc_protocol import receive_frame, send_frame
+    from sentinel.security.constants import Permission, Role
+    from sentinel.security.credentials import SecurityCredentials
+    from sentinel.security.identity import SecurityIdentity
+    from sentinel.security.manager import SecurityManager
+    from sentinel.ui.service import UIService
+    from sentinel.ui.view import UIView
+
+    if not hasattr(socket, "AF_UNIX"):
+        pytest.skip("Unix-domain sockets required")
+
+    security = SecurityManager()
+    identity = SecurityIdentity("desktop-owner", "Desktop Owner", {Role.USER})
+    security.register_identity(
+        identity,
+        SecurityCredentials("desktop-owner", "test-only-secret"),
+    )
+    security.grant(Role.USER, Permission.READ)
+    security.grant(Role.USER, Permission.WRITE)
+    session = security.create_session_for_identity(identity, ttl_seconds=300)
+
+    ui = UIService()
+    ui.add_view(UIView("home"))
+    ui.add_view(UIView("settings"))
+    ui.activate_view("home")
+
+    socket_path = tmp_path / "sentinel.sock"
+    host = DesktopHost(security, ui, socket_path=socket_path, connection_timeout=1)
+    host.start()
+    try:
+        client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            client.settimeout(2)
+            client.connect(str(socket_path))
+            send_frame(
+                client,
+                {
+                    "version": 1,
+                    "request_id": "desktop-host-e2e",
+                    "type": "request",
+                    "payload": {
+                        "method": "POST",
+                        "path": "/v1/desktop/navigation",
+                        "headers": {"Authorization": f"Bearer {session.token}"},
+                        "body": {"view": "settings"},
+                    },
+                },
+            )
+            response = receive_frame(client)
+            assert response["request_id"] == "desktop-host-e2e"
+            assert response["payload"]["status_code"] == 200
+            assert response["payload"]["body"]["data"]["active_view"] == "settings"
+        finally:
+            client.close()
+    finally:
+        host.stop()
+    assert not host.is_running
+    assert not socket_path.exists()

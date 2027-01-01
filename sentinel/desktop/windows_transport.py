@@ -15,8 +15,8 @@ from ctypes import wintypes
 from typing import Any
 
 if os.name == "nt":
-    _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    _advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined]
+    _advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)  # type: ignore[attr-defined]
     # Explicit pointer-sized return types are mandatory on 64-bit Windows;
     # ctypes otherwise defaults to c_int and truncates HANDLE values.
     _kernel32.CreateNamedPipeW.restype = wintypes.HANDLE
@@ -79,7 +79,7 @@ def _require_windows() -> None:
 
 
 def _raise_last_error(message: str) -> None:
-    code = ctypes.get_last_error()
+    code = ctypes.get_last_error()  # type: ignore[attr-defined]
     raise WindowsPipeError(code, message)
 
 
@@ -108,7 +108,7 @@ def _token_user_sid(token: wintypes.HANDLE) -> str:
     ):
         _raise_last_error("Unable to convert token SID.")
     try:
-        return sid_text.value
+        value = sid_text.value\n        if value is None:\n            raise WindowsPeerAuthenticationError("Token SID conversion returned no value.")\n        return value
     finally:
         _kernel32.LocalFree(ctypes.cast(sid_text, ctypes.c_void_p))
 
@@ -128,7 +128,7 @@ def current_user_sid() -> str:
         _kernel32.CloseHandle(token)
 
 
-def _security_attributes_for_sid(sid: str) -> tuple[Any, ctypes.Array[ctypes.c_char]]:
+def _security_attributes_for_sid(sid: str) -> tuple[Any, ctypes.c_void_p]:
     """Build a protected DACL for SYSTEM and the exact current-user SID."""
     _require_windows()
     assert _advapi32 is not None

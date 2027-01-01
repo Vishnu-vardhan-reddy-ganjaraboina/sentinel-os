@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import pytest
 
-from sentinel.voice import SpeechResult, VoiceRouter
+from sentinel.voice import SpeechResult, VoiceRouter, VoiceSession
 from sentinel.voice.interfaces import SpeechOutput, SpeechRecognizer, SpeechSynthesizer
 
 
@@ -74,3 +74,55 @@ def test_voice_router_rejects_invalid_or_ambiguous_registrations() -> None:
         )
     with pytest.raises(TypeError, match="invalid type"):
         VoiceRouter(outputs={"en": object()})  # type: ignore[dict-item]
+
+
+
+def test_voice_session_bounds_and_normalizes_transcription():
+    recognizer = FakeRecognizer()
+    session = VoiceSession(
+        VoiceRouter(recognizers={"fr": recognizer}),
+        max_audio_bytes=4,
+        max_transcript_chars=20,
+    )
+
+    assert session.transcribe(b"wav!", language="fr") == SpeechResult(
+        "bonjour", "fr", None
+    )
+    with pytest.raises(ValueError, match="byte limit"):
+        session.transcribe(b"too-long", language="fr")
+
+
+def test_voice_session_rejects_invalid_confidence():
+    class InvalidConfidenceRecognizer(SpeechRecognizer):
+        def transcribe(
+            self, audio: bytes, *, language: str | None = None
+        ) -> SpeechResult:
+            return SpeechResult("hello", language, float("nan"))
+
+    session = VoiceSession(
+        VoiceRouter(recognizers={"en": InvalidConfidenceRecognizer()})
+    )
+    with pytest.raises(ValueError, match="confidence"):
+        session.transcribe(b"audio", language="en")
+
+
+def test_voice_session_speaks_accessible_normalized_text():
+    output = FakeOutput()
+    session = VoiceSession(VoiceRouter(outputs={"en": output}))
+
+    session.speak("# Hello **world**", language="en")
+
+    assert output.spoken == ("Hello world", "en")
+
+
+def test_voice_session_rejects_oversized_or_empty_speech():
+    output = FakeOutput()
+    session = VoiceSession(
+        VoiceRouter(outputs={"en": output}),
+        max_speech_chars=5,
+    )
+
+    with pytest.raises(ValueError, match="character limit"):
+        session.speak("hello there", language="en")
+    with pytest.raises(ValueError, match="readable content"):
+        session.speak("   ", language="en")

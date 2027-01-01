@@ -72,6 +72,7 @@ class UnixIPCServer:
         self._connection_timeout = float(connection_timeout)
         self._backlog = backlog
         self._listener: socket.socket | None = None
+        self._active_connections: set[socket.socket] = set()
         self._socket_identity: tuple[int, int] | None = None
         self._lock = threading.RLock()
 
@@ -176,9 +177,12 @@ class UnixIPCServer:
                 return False
             raise UnixIPCServerError("IPC listener failed.") from exc
 
-        with connection:
-            connection.settimeout(self._connection_timeout)
-            try:
+        with self._lock:
+            self._active_connections.add(connection)
+        try:
+            with connection:
+                connection.settimeout(self._connection_timeout)
+                try:
                 verify_peer_uid(connection, expected_uid=self._expected_uid)
                 message = receive_frame(connection)
                 if message["type"] != "request":
@@ -205,24 +209,27 @@ class UnixIPCServer:
                 ):
                     raise IPCFrameError("IPC request fields are invalid.")
 
-                response = self._gateway.handle(
-                    APIRequest(path, method, headers=headers, body=payload["body"])
-                )
-                send_frame(
-                    connection,
-                    {
-                        "version": PROTOCOL_VERSION,
-                        "request_id": message["request_id"],
-                        "type": "response",
-                        "payload": response.to_dict(),
-                    },
-                )
-            except (IPCFrameError, TypeError, ValueError, OSError):
-                # Do not disclose parser, filesystem, or authentication details.
-                return True
-            except UnixPeerAuthenticationError:
-                return True
-        return True
+                    response = self._gateway.handle(
+                        APIRequest(path, method, headers=headers, body=payload["body"])
+                    )
+                    send_frame(
+                        connection,
+                        {
+                            "version": PROTOCOL_VERSION,
+                            "request_id": message["request_id"],
+                            "type": "response",
+                            "payload": response.to_dict(),
+                        },
+                    )
+                except (IPCFrameError, TypeError, ValueError, OSError):
+                    # Do not disclose parser, filesystem, or authentication details.
+                    return True
+                except UnixPeerAuthenticationError:
+                    return True
+            return True
+        finally:
+            with self._lock:
+                self._active_connections.discard(connection)
 
     def serve_forever(self, stop_event: threading.Event) -> None:
         """Process clients until stop_event is set or the listener is closed."""
@@ -252,6 +259,12 @@ class UnixIPCServer:
         with self._lock:
             running = self._listener is not None
             socket_path = self.socket_path
+            active_connections = tuple(self._active_connections)
+        for connection in active_connections:
+            try:
+                connection.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
         if not running:
             return
         try:
@@ -271,6 +284,12 @@ class UnixIPCServer:
         with self._lock:
             listener = self._listener
             self._listener = None
+            active_connections = tuple(self._active_connections)
+            for connection in active_connections:
+                try:
+                    connection.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
             if listener is not None:
                 listener.close()
             self._unlink_if_owned()

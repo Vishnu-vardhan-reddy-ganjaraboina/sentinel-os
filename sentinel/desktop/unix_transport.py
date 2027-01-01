@@ -55,7 +55,9 @@ def verify_peer_uid(connection: Any, *, expected_uid: int | None = None) -> int:
         try:
             peer_uid, _peer_gid = connection.getpeereid()
         except OSError as exc:
-            raise UnixPeerAuthenticationError("Unable to read Unix peer credentials.") from exc
+            raise UnixPeerAuthenticationError(
+                "Unable to read Unix peer credentials."
+            ) from exc
     else:
         raise UnixPeerAuthenticationError(
             "This platform lacks supported Unix peer credentials."

@@ -18,7 +18,7 @@ from contextlib import closing
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from threading import Event, RLock, Thread, current_thread
+from threading import Event, Lock, RLock, Thread, current_thread
 from uuid import uuid4
 
 from sentinel.automation.secure_runtime import (
@@ -87,6 +87,7 @@ class SecureSchedulerRuntimeService(Service):
             raise ValueError("poll_interval must be positive.")
         self._poll_interval = poll_interval
         self._lock = RLock()
+        self._reconcile_lock = Lock()
         self._stop = Event()
         self._thread: Thread | None = None
         self._tokens: dict[str, str] = {}
@@ -852,37 +853,42 @@ class SecureSchedulerRuntimeService(Service):
         return "uncertain"
 
     def _reconcile_running(self) -> None:
-        with closing(self._connect()) as connection, connection:
-            rows = connection.execute(
-                "SELECT occurrence_id, schedule_id, run_id, status "
-                "FROM scheduled_occurrences "
-                "WHERE status IN ('running', 'cancel_requested') "
-                "AND run_id IS NOT NULL"
-            ).fetchall()
-        terminal = {
-            "completed",
-            "failed",
-            "cancelled",
-            "uncertain",
-            "expired",
-            "waiting_for_approval",
-        }
-        for occurrence_id, schedule_id, run_id, status in rows:
-            token = self._tokens.get(str(schedule_id))
-            if status == "cancel_requested" and token is not None:
-                try:
-                    self._workflows.cancel(token, str(run_id))
-                except Exception:
-                    pass
-            run_status = self._workflows.lifecycle_status(str(run_id))
-            if run_status is not None and run_status.value in terminal:
-                self._finish_occurrence(
-                    str(occurrence_id),
-                    run_status.value,
-                    str(run_id),
-                    allow_cancel_requested=True,
-                )
-                self._release_cancelled_schedule_token_if_idle(str(schedule_id))
+        # Only one reconciler may issue cancellation side effects at a time.
+        # Read pending rows after acquiring the lock so a second caller cannot
+        # act on a stale snapshot already completed by the first caller.
+        with self._reconcile_lock:
+            with closing(self._connect()) as connection, connection:
+                rows = connection.execute(
+                    "SELECT occurrence_id, schedule_id, run_id, status "
+                    "FROM scheduled_occurrences "
+                    "WHERE status IN ('running', 'cancel_requested') "
+                    "AND run_id IS NOT NULL"
+                ).fetchall()
+            terminal = {
+                "completed",
+                "failed",
+                "cancelled",
+                "uncertain",
+                "expired",
+                "waiting_for_approval",
+            }
+            for occurrence_id, schedule_id, run_id, status in rows:
+                token = self._tokens.get(str(schedule_id))
+                if status == "cancel_requested" and token is not None:
+                    try:
+                        self._workflows.cancel(token, str(run_id))
+                    except Exception:
+                        pass
+                run_status = self._workflows.lifecycle_status(str(run_id))
+                if run_status is not None and run_status.value in terminal:
+                    self._finish_occurrence(
+                        str(occurrence_id),
+                        run_status.value,
+                        str(run_id),
+                        allow_cancel_requested=True,
+                    )
+                    self._release_cancelled_schedule_token_if_idle(str(schedule_id))
+    
 
     def _release_cancelled_schedule_token_if_idle(self, schedule_id: str) -> None:
         """Drop the rebound token when a cancelled schedule has no pending runs."""

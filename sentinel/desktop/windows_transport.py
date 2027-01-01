@@ -19,8 +19,35 @@ if os.name == "nt":
     _advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)  # type: ignore[attr-defined]
     # Explicit pointer-sized return types are mandatory on 64-bit Windows;
     # ctypes otherwise defaults to c_int and truncates HANDLE values.
+    _kernel32.CreateNamedPipeW.argtypes = [
+        wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD,
+        wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+    ]
     _kernel32.CreateNamedPipeW.restype = wintypes.HANDLE
+    _kernel32.CreateFileW.argtypes = [
+        wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+        wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
+    ]
     _kernel32.CreateFileW.restype = wintypes.HANDLE
+    _kernel32.ReadFile.argtypes = [
+        wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p,
+    ]
+    _kernel32.ReadFile.restype = wintypes.BOOL
+    _kernel32.WriteFile.argtypes = [
+        wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p,
+    ]
+    _kernel32.WriteFile.restype = wintypes.BOOL
+    _kernel32.ConnectNamedPipe.argtypes = [wintypes.HANDLE, ctypes.c_void_p]
+    _kernel32.ConnectNamedPipe.restype = wintypes.BOOL
+    _kernel32.DisconnectNamedPipe.argtypes = [wintypes.HANDLE]
+    _kernel32.DisconnectNamedPipe.restype = wintypes.BOOL
+    _kernel32.SetNamedPipeHandleState.argtypes = [
+        wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD),
+        ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p,
+    ]
+    _kernel32.SetNamedPipeHandleState.restype = wintypes.BOOL
     _kernel32.GetCurrentProcess.restype = wintypes.HANDLE
     _kernel32.GetCurrentThread.restype = wintypes.HANDLE
     _kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
@@ -43,6 +70,13 @@ if os.name == "nt":
         ctypes.c_void_p, ctypes.POINTER(wintypes.LPWSTR)
     ]
     _advapi32.ConvertSidToStringSidW.restype = wintypes.BOOL
+    _advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = [
+        wintypes.LPCWSTR, wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    _advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.restype = (
+        wintypes.BOOL
+    )
     _advapi32.ImpersonateNamedPipeClient.argtypes = [wintypes.HANDLE]
     _advapi32.ImpersonateNamedPipeClient.restype = wintypes.BOOL
     _advapi32.RevertToSelf.argtypes = []
@@ -194,10 +228,13 @@ def _close_security_descriptor(descriptor: ctypes.c_void_p) -> None:
 class WindowsPipeStream:
     """Small socket-like byte stream adapter over a connected pipe handle."""
 
-    def __init__(self, handle: wintypes.HANDLE) -> None:
+    def __init__(
+        self, handle: wintypes.HANDLE, *, prefetched: bytes = b""
+    ) -> None:
         self._handle = handle
         self._lock = threading.Lock()
         self._closed = False
+        self._prefetched = bytearray(prefetched)
 
     def recv(self, size: int) -> bytes:
         if type(size) is not int or size <= 0:
@@ -205,6 +242,10 @@ class WindowsPipeStream:
         with self._lock:
             if self._closed:
                 return b""
+            if self._prefetched:
+                chunk = bytes(self._prefetched[:size])
+                del self._prefetched[:size]
+                return chunk
             buffer = ctypes.create_string_buffer(size)
             read = wintypes.DWORD()
             if not _kernel32.ReadFile(
@@ -326,6 +367,22 @@ class WindowsNamedPipeListener:
                     self._handle = None
             raise WindowsPipeError(code, "Unable to configure connected pipe mode.")
 
+        # Windows associates a pipe client's impersonation context with the
+        # last message read by the server. Read only the first protocol byte
+        # before impersonating; preserve it for the framed-protocol consumer.
+        prefetch = ctypes.create_string_buffer(1)
+        prefetched_count = wintypes.DWORD()
+        if not _kernel32.ReadFile(
+            handle, prefetch, 1, ctypes.byref(prefetched_count), None
+        ) or prefetched_count.value != 1:
+            code = ctypes.get_last_error()  # type: ignore[attr-defined]
+            _kernel32.DisconnectNamedPipe(handle)
+            _kernel32.CloseHandle(handle)
+            with self._lock:
+                if self._handle == handle:
+                    self._handle = None
+            raise WindowsPipeError(code, "Unable to read named-pipe authentication preamble.")
+
         try:
             self._verify_connected_client(handle)
         except Exception:
@@ -343,7 +400,7 @@ class WindowsNamedPipeListener:
                 self._handle = None
                 raise WindowsPipeError("Named-pipe listener closed during accept.")
             self._handle = None
-        return WindowsPipeStream(handle)
+        return WindowsPipeStream(handle, prefetched=prefetch.raw[:1])
 
     def _verify_connected_client(self, handle: wintypes.HANDLE) -> None:
         """Impersonate the peer and compare its effective TokenUser SID."""

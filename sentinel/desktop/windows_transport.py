@@ -11,6 +11,7 @@ from __future__ import annotations
 import ctypes
 import os
 import threading
+import time
 from ctypes import wintypes
 from typing import Any
 
@@ -132,6 +133,10 @@ class WindowsPipeError(OSError):
 
 class WindowsPeerAuthenticationError(PermissionError):
     """Raised when the connected pipe client's Windows identity is rejected."""
+
+
+class WindowsPipeTimeoutError(WindowsPipeError):
+    """Raised when no named-pipe client connects before the accept deadline."""
 
 
 def _require_windows() -> None:
@@ -293,14 +298,29 @@ class WindowsPipeStream:
 class WindowsNamedPipeListener:
     """Create one authenticated local named-pipe instance at a time."""
 
-    def __init__(self, name: str, *, buffer_size: int = 1_048_576) -> None:
+    def __init__(
+        self,
+        name: str,
+        *,
+        buffer_size: int = 1_048_576,
+        connection_timeout: float = 5.0,
+    ) -> None:
         _require_windows()
         if not isinstance(name, str) or not name.startswith("\\\\.\\pipe\\"):
             raise ValueError("name must be a local \\\.\\pipe\\ path.")
         if type(buffer_size) is not int or not 4096 <= buffer_size <= 1_048_576:
             raise ValueError("buffer_size must be between 4096 and 1048576.")
+        if (
+            isinstance(connection_timeout, bool)
+            or not isinstance(connection_timeout, (int, float))
+            or not 0 < connection_timeout <= 60
+        ):
+            raise ValueError(
+                "connection_timeout must be greater than 0 and at most 60."
+            )
         self.name = name
         self.buffer_size = buffer_size
+        self.connection_timeout = float(connection_timeout)
         self._sid = current_user_sid()
         self._attributes, self._descriptor = _security_attributes_for_sid(self._sid)
         self._handle: wintypes.HANDLE | None = None
@@ -334,8 +354,9 @@ class WindowsNamedPipeListener:
             self._handle = handle
             self._first_instance = False
 
-        # PIPE_NOWAIT makes ConnectNamedPipe pollable, so close() can
-        # interrupt an idle accept without leaving a blocked server thread.
+        # PIPE_NOWAIT makes ConnectNamedPipe pollable, so both close() and the
+        # finite deadline can interrupt an idle accept without a blocked thread.
+        deadline = time.monotonic() + self.connection_timeout
         while True:
             with self._handle_io_lock:
                 with self._lock:
@@ -350,7 +371,20 @@ class WindowsNamedPipeListener:
             if connected or code == ERROR_PIPE_CONNECTED:
                 break
             if code == ERROR_PIPE_LISTENING:
-                threading.Event().wait(0.05)
+                if time.monotonic() >= deadline:
+                    with self._handle_io_lock:
+                        with self._lock:
+                            closed = self._closed or self._handle != handle
+                            if self._handle == handle:
+                                self._handle = None
+                        _kernel32.CloseHandle(handle)
+                    if closed:
+                        raise WindowsPipeError("Named-pipe listener was closed.")
+                    raise WindowsPipeTimeoutError(
+                        "Timed out waiting for a named-pipe client."
+                    )
+                wait_time = min(0.05, max(0.0, deadline - time.monotonic()))
+                threading.Event().wait(wait_time)
                 continue
             with self._handle_io_lock:
                 with self._lock:

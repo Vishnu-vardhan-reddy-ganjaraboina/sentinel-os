@@ -1186,7 +1186,8 @@ def test_scheduler_dispatch_exception_is_marked_uncertain(
     )
     with closing(sqlite3.connect(secure_runtime.database)) as connection, connection:
         connection.execute(
-            "UPDATE secure_schedules SET next_run_at=? WHERE schedule_id=?",
+            "UPDATE secure_schedules SET next_run_at=?, interval_seconds=3600 "
+            "WHERE schedule_id=?",
             (
                 (datetime.now(UTC) - timedelta(milliseconds=500)).isoformat(),
                 schedule.schedule_id,

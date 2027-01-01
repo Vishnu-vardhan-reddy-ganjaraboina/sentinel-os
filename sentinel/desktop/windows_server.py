@@ -22,6 +22,7 @@ from sentinel.desktop.windows_transport import (
     WindowsNamedPipeListener,
     WindowsPeerAuthenticationError,
     WindowsPipeError,
+    WindowsPipeTimeoutError,
 )
 
 
@@ -66,6 +67,8 @@ class WindowsIPCServer:
             connection = self._listener.accept()
         except WindowsPeerAuthenticationError:
             return True
+        except WindowsPipeTimeoutError:
+            return False
         except WindowsPipeError as exc:
             with self._lock:
                 if self._closed:

@@ -5,13 +5,13 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from sentinel.agent.contracts import AgentStep
-from sentinel.security.action_policy import ActionApproval, ActionPolicy, ActionType, ProposedAction
+from sentinel.security.action_policy import ActionPolicy, ActionType, ProposedAction
 from sentinel.security.identity import SecurityIdentity
 
 
 @dataclass(frozen=True, slots=True)
 class AgentStepPolicyPreview:
-    """Immutable policy decision for one exact agent step."""
+    """Non-authoritative policy preview for one exact agent step."""
 
     allowed_by_preview: bool
     approval_required: bool

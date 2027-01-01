@@ -270,7 +270,7 @@ def test_voice_transcription_uses_authenticated_bounded_session():
     import base64
 
     from sentinel.voice import SpeechResult, VoiceRouter, VoiceSession
-    from sentinel.voice.interfaces import SpeechRecognizer, SpeechResult
+    from sentinel.voice.interfaces import SpeechRecognizer
 
     class Recognizer(SpeechRecognizer):
         def transcribe(

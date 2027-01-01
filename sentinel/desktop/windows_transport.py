@@ -305,6 +305,9 @@ class WindowsNamedPipeListener:
         self._attributes, self._descriptor = _security_attributes_for_sid(self._sid)
         self._handle: wintypes.HANDLE | None = None
         self._lock = threading.Lock()
+        # Serialize native operations against close(); closing a HANDLE while
+        # another thread is inside ConnectNamedPipe is an unsafe race.
+        self._handle_io_lock = threading.Lock()
         self._closed = False
         self._first_instance = True
 
@@ -334,23 +337,27 @@ class WindowsNamedPipeListener:
         # PIPE_NOWAIT makes ConnectNamedPipe pollable, so close() can
         # interrupt an idle accept without leaving a blocked server thread.
         while True:
-            connected = _kernel32.ConnectNamedPipe(handle, None)
-            if connected:
-                break
-            code = ctypes.get_last_error()  # type: ignore[attr-defined]
-            if code == ERROR_PIPE_CONNECTED:
-                break
-            if code == ERROR_PIPE_LISTENING:
+            with self._handle_io_lock:
                 with self._lock:
                     if self._closed or self._handle != handle:
                         raise WindowsPipeError("Named-pipe listener was closed.")
+                connected = _kernel32.ConnectNamedPipe(handle, None)
+                code = (
+                    0
+                    if connected
+                    else ctypes.get_last_error()  # type: ignore[attr-defined]
+                )
+            if connected or code == ERROR_PIPE_CONNECTED:
+                break
+            if code == ERROR_PIPE_LISTENING:
                 threading.Event().wait(0.05)
                 continue
-            with self._lock:
-                closed = self._closed or self._handle != handle
-                if self._handle == handle:
-                    self._handle = None
-            _kernel32.CloseHandle(handle)
+            with self._handle_io_lock:
+                with self._lock:
+                    closed = self._closed or self._handle != handle
+                    if self._handle == handle:
+                        self._handle = None
+                _kernel32.CloseHandle(handle)
             if closed:
                 raise WindowsPipeError("Named-pipe listener was closed.")
             raise WindowsPipeError(code, "Named-pipe connection failed.")
@@ -439,8 +446,9 @@ class WindowsNamedPipeListener:
             handle = self._handle
             self._handle = None
         if handle:
-            _kernel32.DisconnectNamedPipe(handle)
-            _kernel32.CloseHandle(handle)
+            with self._handle_io_lock:
+                _kernel32.DisconnectNamedPipe(handle)
+                _kernel32.CloseHandle(handle)
         _close_security_descriptor(self._descriptor)
         self._descriptor = ctypes.c_void_p()
 

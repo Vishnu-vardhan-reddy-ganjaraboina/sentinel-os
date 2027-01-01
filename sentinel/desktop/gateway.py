@@ -7,6 +7,8 @@ host must never expose this object directly to an unauthenticated network.
 
 from __future__ import annotations
 
+import base64
+import binascii
 from typing import Any
 
 from sentinel.api.constants import HTTPMethod, HTTPStatus, ResponseStatus
@@ -18,6 +20,7 @@ from sentinel.security.manager import SecurityManager
 from sentinel.security.session import SecuritySession
 from sentinel.ui.exceptions import ViewNotFoundError
 from sentinel.ui.service import UIService
+from sentinel.voice.session import VoiceSession
 
 
 class DesktopAPIGateway:
@@ -25,23 +28,37 @@ class DesktopAPIGateway:
 
     NAVIGATION_PATH = "/v1/desktop/navigation"
     VIEWS_PATH = "/v1/desktop/views"
+    VOICE_TRANSCRIBE_PATH = "/v1/desktop/voice/transcribe"
+    VOICE_SYNTHESIZE_PATH = "/v1/desktop/voice/synthesize"
 
     def __init__(
         self,
         security: SecurityManager,
         ui: UIService,
+        voice_session: VoiceSession | None = None,
     ) -> None:
         if not isinstance(security, SecurityManager):
             raise TypeError("security must be a SecurityManager")
         if not isinstance(ui, UIService):
             raise TypeError("ui must be a UIService")
 
+        if voice_session is not None and not isinstance(voice_session, VoiceSession):
+            raise TypeError("voice_session must be a VoiceSession or None")
+
         self._security = security
         self._ui = ui
+        self._voice_session = voice_session
         self._api = APIManager()
         self._api.add_route(HTTPMethod.GET, self.NAVIGATION_PATH, self._get_navigation)
         self._api.add_route(HTTPMethod.GET, self.VIEWS_PATH, self._get_views)
         self._api.add_route(HTTPMethod.POST, self.NAVIGATION_PATH, self._activate_view)
+        if self._voice_session is not None:
+            self._api.add_route(
+                HTTPMethod.POST, self.VOICE_TRANSCRIBE_PATH, self._transcribe_voice
+            )
+            self._api.add_route(
+                HTTPMethod.POST, self.VOICE_SYNTHESIZE_PATH, self._synthesize_voice
+            )
 
     def handle(self, request: Request) -> Response:
         """Authenticate and authorize a request before dispatching its handler."""
@@ -137,6 +154,89 @@ class DesktopAPIGateway:
                 "data": {
                     "active_view": view.name,
                     "navigation": self._ui.navigation_state(),
+                },
+            },
+        )
+
+    def _voice_body(self, request: Request) -> tuple[str, bytes] | APIResponse:
+        body: Any = request.body
+        if (
+            not isinstance(body, dict)
+            or set(body) != {"language", "audio_base64"}
+            or not isinstance(body.get("language"), str)
+            or not isinstance(body.get("audio_base64"), str)
+        ):
+            return self._error(
+                HTTPStatus.BAD_REQUEST,
+                "Request body must contain language and audio_base64.",
+            )
+        encoded = body["audio_base64"]
+        max_encoded = ((self._voice_session.max_audio_bytes + 2) // 3) * 4
+        if not encoded or len(encoded) > max_encoded:
+            return self._error(HTTPStatus.BAD_REQUEST, "Audio exceeds the configured limit.")
+        try:
+            audio = base64.b64decode(encoded, validate=True)
+        except (binascii.Error, ValueError):
+            return self._error(HTTPStatus.BAD_REQUEST, "Audio encoding is invalid.")
+        if not audio or len(audio) > self._voice_session.max_audio_bytes:
+            return self._error(HTTPStatus.BAD_REQUEST, "Audio exceeds the configured limit.")
+        return body["language"], audio
+
+    def _transcribe_voice(self, request: Request) -> APIResponse:
+        if self._voice_session is None:
+            return self._error(HTTPStatus.NOT_FOUND, "Voice service is unavailable.")
+        parsed = self._voice_body(request)
+        if isinstance(parsed, APIResponse):
+            return parsed
+        language, audio = parsed
+        try:
+            result = self._voice_session.transcribe(audio, language=language)
+        except LookupError:
+            return self._error(HTTPStatus.BAD_REQUEST, "Voice language is unavailable.")
+        except (TypeError, ValueError):
+            return self._error(HTTPStatus.BAD_REQUEST, "Voice input was rejected.")
+        return APIResponse(
+            status_code=HTTPStatus.OK,
+            body={
+                "status": ResponseStatus.SUCCESS.value,
+                "data": {
+                    "text": result.text,
+                    "language": result.language,
+                    "confidence": result.confidence,
+                },
+            },
+        )
+
+    def _synthesize_voice(self, request: Request) -> APIResponse:
+        if self._voice_session is None:
+            return self._error(HTTPStatus.NOT_FOUND, "Voice service is unavailable.")
+        body: Any = request.body
+        if (
+            not isinstance(body, dict)
+            or set(body) != {"language", "text"}
+            or not isinstance(body.get("language"), str)
+            or not isinstance(body.get("text"), str)
+        ):
+            return self._error(
+                HTTPStatus.BAD_REQUEST,
+                "Request body must contain language and text.",
+            )
+        try:
+            audio = self._voice_session.synthesize(
+                body["text"],
+                language=body["language"],
+            )
+        except LookupError:
+            return self._error(HTTPStatus.BAD_REQUEST, "Voice language is unavailable.")
+        except (TypeError, ValueError):
+            return self._error(HTTPStatus.BAD_REQUEST, "Voice output was rejected.")
+        return APIResponse(
+            status_code=HTTPStatus.OK,
+            body={
+                "status": ResponseStatus.SUCCESS.value,
+                "data": {
+                    "audio_base64": base64.b64encode(audio).decode("ascii"),
+                    "encoding": "base64",
                 },
             },
         )

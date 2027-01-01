@@ -38,25 +38,34 @@ def verify_peer_uid(connection: Any, *, expected_uid: int | None = None) -> int:
                 socket.SO_PEERCRED,
                 struct.calcsize("3i"),
             )
-            if not isinstance(credentials, bytes) or len(credentials) != struct.calcsize("3i"):
-                raise UnixPeerAuthenticationError("Kernel returned malformed peer credentials.")
+            credential_size = struct.calcsize("3i")
+            if not isinstance(credentials, bytes) or len(credentials) != credential_size:
+                raise UnixPeerAuthenticationError(
+                    "Kernel returned malformed peer credentials."
+                )
             _pid, peer_uid, _gid = struct.unpack("3i", credentials)
         except OSError as exc:
-            raise UnixPeerAuthenticationError("Unable to read Unix peer credentials.") from exc
+            raise UnixPeerAuthenticationError(
+                "Unable to read Unix peer credentials."
+            ) from exc
     elif hasattr(connection, "getpeereid"):
         try:
             peer_uid, _peer_gid = connection.getpeereid()
         except OSError as exc:
             raise UnixPeerAuthenticationError("Unable to read Unix peer credentials.") from exc
     else:
-        raise UnixPeerAuthenticationError("This platform lacks supported Unix peer credentials.")
+        raise UnixPeerAuthenticationError(
+            "This platform lacks supported Unix peer credentials."
+        )
 
     if type(peer_uid) is not int or peer_uid != target_uid:
         raise UnixPeerAuthenticationError("Unix socket peer UID is not authorized.")
     return peer_uid
 
 
-def verify_socket_path(path: str | os.PathLike[str], *, expected_uid: int | None = None) -> os.stat_result:
+def verify_socket_path(
+    path: str | os.PathLike[str], *, expected_uid: int | None = None
+) -> os.stat_result:
     """Require a private, owner-controlled Unix socket filesystem entry.
 
     The caller must create and bind the socket inside a private directory.
@@ -68,7 +77,9 @@ def verify_socket_path(path: str | os.PathLike[str], *, expected_uid: int | None
     try:
         metadata = os.lstat(path)
     except OSError as exc:
-        raise UnixPeerAuthenticationError("Unable to inspect Unix socket path.") from exc
+        raise UnixPeerAuthenticationError(
+            "Unable to inspect Unix socket path."
+        ) from exc
     if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISSOCK(metadata.st_mode):
         raise UnixPeerAuthenticationError("Unix socket path is not a socket.")
     if metadata.st_uid != target_uid:

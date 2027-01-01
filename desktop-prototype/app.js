@@ -199,18 +199,15 @@ async function startVoiceCapture() {
         response.textContent = "Recording was empty or exceeded the audio size limit.";
         return;
       }
-      response.textContent = "Sending recorded audio to the authenticated local speech provider…";
+      response.textContent = "Converting microphone audio to bounded PCM WAV…";
       try {
-        const bytes = new Uint8Array(await blob.arrayBuffer());
-        let binary = "";
-        const chunkSize = 0x8000;
-        for (let offset = 0; offset < bytes.length; offset += chunkSize) {
-          binary += String.fromCharCode(...bytes.subarray(offset, offset + chunkSize));
-        }
+        const wavBytes = await convertRecordingToWav(blob);
+        const audioBase64 = bytesToBase64(wavBytes);
+        response.textContent = "Sending recorded audio to the authenticated local speech provider…";
         const data = await authenticatedDesktopRequest(
           "POST",
           "/v1/desktop/voice/transcribe",
-          { language: languageSelect.value, audio_base64: btoa(binary) }
+          { language: languageSelect.value, audio_base64: audioBase64 }
         );
         if (!data || typeof data.text !== "string") {
           throw new Error("Speech provider returned an invalid transcript.");
@@ -242,6 +239,96 @@ if (microphoneButton && languageSelect) {
   microphoneButton.addEventListener("click", startVoiceCapture);
   window.addEventListener("pagehide", stopMicrophoneTracks);
 }
+
+async function convertRecordingToWav(blob) {
+  const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+  if (!AudioContextClass) throw new Error("Audio decoding is unavailable.");
+  const context = new AudioContextClass();
+  try {
+    const decoded = await context.decodeAudioData(await blob.arrayBuffer());
+    const sampleRate = 16000;
+    const frameCount = Math.ceil(decoded.duration * sampleRate);
+    if (frameCount <= 0 || frameCount > sampleRate * 60) {
+      throw new Error("Recording exceeds the 60-second voice limit.");
+    }
+    const offline = new OfflineAudioContext(1, frameCount, sampleRate);
+    const source = offline.createBufferSource();
+    source.buffer = decoded;
+    source.connect(offline.destination);
+    source.start(0);
+    const rendered = await offline.startRendering();
+    const samples = rendered.getChannelData(0);
+    const bytes = new Uint8Array(44 + samples.length * 2);
+    const view = new DataView(bytes.buffer);
+    const writeText = (offset, value) => {
+      for (let i = 0; i < value.length; i += 1) {
+        view.setUint8(offset + i, value.charCodeAt(i));
+      }
+    };
+    writeText(0, "RIFF");
+    view.setUint32(4, 36 + samples.length * 2, true);
+    writeText(8, "WAVE");
+    writeText(12, "fmt ");
+    view.setUint32(16, 16, true);
+    view.setUint16(20, 1, true);
+    view.setUint16(22, 1, true);
+    view.setUint32(24, sampleRate, true);
+    view.setUint32(28, sampleRate * 2, true);
+    view.setUint16(32, 2, true);
+    view.setUint16(34, 16, true);
+    writeText(36, "data");
+    view.setUint32(40, samples.length * 2, true);
+    for (let i = 0; i < samples.length; i += 1) {
+      const sample = Math.max(-1, Math.min(1, samples[i]));
+      view.setInt16(44 + i * 2, sample < 0 ? sample * 32768 : sample * 32767, true);
+    }
+    return bytes;
+  } finally {
+    await context.close();
+  }
+}
+
+function bytesToBase64(bytes) {
+  let binary = "";
+  const chunkSize = 0x8000;
+  for (let offset = 0; offset < bytes.length; offset += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(offset, offset + chunkSize));
+  }
+  return btoa(binary);
+}
+
+async function readResponseAloud() {
+  const textToSpeak = response.textContent.trim();
+  if (!textToSpeak || !desktopBridge || typeof desktopBridge.request !== "function") {
+    response.textContent = "Speech output requires an authenticated desktop service.";
+    return;
+  }
+  const button = document.querySelector("#speak-button");
+  button.disabled = true;
+  try {
+    const data = await authenticatedDesktopRequest(
+      "POST",
+      "/v1/desktop/voice/synthesize",
+      { language: languageSelect.value, text: textToSpeak.slice(0, 8000) }
+    );
+    if (!data || typeof data.audio_base64 !== "string") {
+      throw new Error("Speech provider returned invalid audio.");
+    }
+    const binary = atob(data.audio_base64);
+    const bytes = Uint8Array.from(binary, (character) => character.charCodeAt(0));
+    const audio = new Audio(URL.createObjectURL(new Blob([bytes], { type: "audio/wav" })));
+    audio.addEventListener("ended", () => URL.revokeObjectURL(audio.src), { once: true });
+    audio.addEventListener("error", () => URL.revokeObjectURL(audio.src), { once: true });
+    await audio.play();
+  } catch (error) {
+    response.textContent = error instanceof Error
+      ? error.message
+      : "Speech output failed.";
+  } finally {
+    button.disabled = false;
+  }
+}
+document.querySelector("#speak-button")?.addEventListener("click", readResponseAloud);
 
 function updateClock() {
   document.querySelector("#clock").textContent = new Date().toLocaleTimeString([], {

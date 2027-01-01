@@ -281,7 +281,8 @@ def test_keyboard_shortcut_dispatch(key: str, expected: str) -> None:
     else:
         manager.activate_view("home")
         manager.activate_view("settings")
-        manager.go_back()
+        if key == "Alt+Right":
+            manager.go_back()
 
     result = manager.handle_key(key)
 

@@ -381,3 +381,85 @@ def test_voice_routes_are_not_registered_without_voice_session():
         )
     )
     assert response.status_code == 404
+
+
+def test_memory_routes_are_session_scoped_and_authenticated():
+    from sentinel.memory.service import MemoryService
+
+    gateway, session, _ui = make_gateway()
+    memory = MemoryService()
+    gateway = DesktopAPIGateway(
+        gateway._security,
+        gateway._ui,
+        memory_service=memory,
+    )
+    payload = {
+        "id": "desktop-note-1",
+        "content": {"note": "private owner note"},
+        "importance": 2,
+        "memory_type": "long_term",
+    }
+
+    denied = gateway.handle(
+        request(HTTPMethod.POST, gateway.MEMORY_PATH, body=payload)
+    )
+    assert denied.status_code == 401
+
+    created = gateway.handle(
+        request(HTTPMethod.POST, gateway.MEMORY_PATH, session.token, payload)
+    )
+    assert created.status_code == 201
+    assert created.body["data"]["id"] == "desktop-note-1"
+    assert created.body["data"]["content"] == {"note": "private owner note"}
+
+    listed = gateway.handle(
+        request(HTTPMethod.GET, gateway.MEMORY_PATH, session.token)
+    )
+    assert listed.status_code == 200
+    assert [item["id"] for item in listed.body["data"]["memories"]] == [
+        "desktop-note-1"
+    ]
+
+    assert gateway._security.revoke_session(session.token)
+    revoked = gateway.handle(
+        request(HTTPMethod.GET, gateway.MEMORY_PATH, session.token)
+    )
+    assert revoked.status_code == 401
+
+
+def test_memory_routes_are_not_registered_without_service():
+    gateway, session, _ui = make_gateway()
+    response = gateway.handle(
+        request(HTTPMethod.GET, gateway.MEMORY_PATH, session.token)
+    )
+    assert response.status_code == 404
+
+
+def test_memory_create_rejects_boolean_importance_and_extra_fields():
+    from sentinel.memory.service import MemoryService
+
+    gateway, session, _ui = make_gateway()
+    gateway = DesktopAPIGateway(
+        gateway._security,
+        gateway._ui,
+        memory_service=MemoryService(),
+    )
+    for payload in (
+        {
+            "id": "bad-bool",
+            "content": "note",
+            "importance": True,
+            "memory_type": "long_term",
+        },
+        {
+            "id": "bad-extra",
+            "content": "note",
+            "importance": 1,
+            "memory_type": "long_term",
+            "owner_id": "another-user",
+        },
+    ):
+        response = gateway.handle(
+            request(HTTPMethod.POST, gateway.MEMORY_PATH, session.token, payload)
+        )
+        assert response.status_code == 400

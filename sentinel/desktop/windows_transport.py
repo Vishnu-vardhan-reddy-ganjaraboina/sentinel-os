@@ -34,6 +34,20 @@ if os.name == "nt":
         ctypes.POINTER(wintypes.HANDLE),
     ]
     _advapi32.OpenThreadToken.restype = wintypes.BOOL
+    _advapi32.GetTokenInformation.argtypes = [
+        wintypes.HANDLE, wintypes.DWORD, ctypes.c_void_p,
+        wintypes.DWORD, ctypes.POINTER(wintypes.DWORD),
+    ]
+    _advapi32.GetTokenInformation.restype = wintypes.BOOL
+    _advapi32.ConvertSidToStringSidW.argtypes = [
+        ctypes.c_void_p, ctypes.POINTER(wintypes.LPWSTR)
+    ]
+    _advapi32.ConvertSidToStringSidW.restype = wintypes.BOOL
+    _advapi32.ImpersonateNamedPipeClient.argtypes = [wintypes.HANDLE]
+    _advapi32.ImpersonateNamedPipeClient.restype = wintypes.BOOL
+    _advapi32.RevertToSelf.argtypes = []
+    _advapi32.RevertToSelf.restype = wintypes.BOOL
+    _kernel32.LocalFree.argtypes = [ctypes.c_void_p]
     _kernel32.LocalFree.restype = ctypes.c_void_p
     _kernel32.CloseHandle.restype = wintypes.BOOL
     _kernel32.ReadFile.restype = wintypes.BOOL

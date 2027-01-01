@@ -620,3 +620,57 @@ def test_agent_route_is_not_registered_without_coordinator():
         )
     )
     assert response.status_code == 404
+
+
+def test_desktop_session_can_be_provisioned_through_local_gateway():
+    gateway, _session, _ui = make_gateway()
+    response = gateway.handle(
+        request(
+            HTTPMethod.POST,
+            gateway.SESSION_PATH,
+            body={"username": "desktop-owner", "password": "test-only-secret"},
+        )
+    )
+    assert response.status_code == 201
+    token = response.body["data"]["session_token"]
+    assert isinstance(token, str) and token
+    assert gateway._security.resolve_session(token) is not None
+
+
+def test_desktop_session_rejects_invalid_credentials_without_issuing_token():
+    gateway, _session, _ui = make_gateway()
+    response = gateway.handle(
+        request(
+            HTTPMethod.POST,
+            gateway.SESSION_PATH,
+            body={"username": "desktop-owner", "password": "wrong-secret"},
+        )
+    )
+    assert response.status_code == 401
+    assert "session_token" not in response.body.get("data", {})
+
+
+def test_desktop_session_rejects_extra_fields():
+    gateway, _session, _ui = make_gateway()
+    response = gateway.handle(
+        request(
+            HTTPMethod.POST,
+            gateway.SESSION_PATH,
+            body={
+                "username": "desktop-owner",
+                "password": "test-only-secret",
+                "role": "admin",
+            },
+        )
+    )
+    assert response.status_code == 400
+
+
+def test_desktop_session_can_be_revoked_by_its_bearer_token():
+    gateway, session, _ui = make_gateway()
+    response = gateway.handle(
+        request(HTTPMethod.POST, gateway.SESSION_REVOKE_PATH, session.token)
+    )
+    assert response.status_code == 200
+    assert response.body["data"]["revoked"] is True
+    assert gateway._security.resolve_session(session.token) is None

@@ -277,24 +277,31 @@ class UnixIPCServer:
 
     def _unlink_if_owned(self) -> None:
         identity = self._socket_identity
-        self._socket_identity = None
         if identity is None:
             return
         try:
             metadata = os.lstat(self.socket_path)
         except FileNotFoundError:
+            self._socket_identity = None
             return
         except OSError:
+            # Preserve the identity so a later close() can retry cleanup after
+            # a transient metadata failure.
             return
-        if (
+        if not (
             stat.S_ISSOCK(metadata.st_mode)
             and metadata.st_uid == self._expected_uid
             and (metadata.st_dev, metadata.st_ino) == identity
         ):
-            try:
-                self.socket_path.unlink()
-            except OSError:
-                pass
+            # The path is absent or belongs to another endpoint; never unlink it.
+            self._socket_identity = None
+            return
+        try:
+            self.socket_path.unlink()
+        except OSError:
+            # Keep the identity for a later best-effort cleanup attempt.
+            return
+        self._socket_identity = None
 
     def __enter__(self) -> UnixIPCServer:
         self.start()

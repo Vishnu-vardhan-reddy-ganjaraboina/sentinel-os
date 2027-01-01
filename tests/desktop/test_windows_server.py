@@ -11,7 +11,7 @@ import pytest
 from sentinel.api.constants import HTTPStatus
 from sentinel.api.response import APIResponse
 from sentinel.desktop.ipc_protocol import receive_frame, send_frame
-from sentinel.desktop.windows_server import WindowsIPCServer, WindowsIPCServerError
+from sentinel.desktop.windows_server import WindowsIPCServer
 from sentinel.desktop.windows_transport import (
     WindowsNamedPipeClient,
     WindowsPipeError,

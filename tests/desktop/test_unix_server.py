@@ -240,7 +240,7 @@ def test_unix_server_closes_listener_when_endpoint_validation_raises(
 
 
 def test_unix_server_serve_forever_accepts_pre_set_stop_event(tmp_path):
-    server = UnixIPCServer(tmp_path / "s.sock", FakeGateway())
+    server = UnixIPCServer(tmp_path / "s.sock", FakeGateway(), expected_uid=0)
     stop_event = threading.Event()
     stop_event.set()
 
@@ -250,7 +250,7 @@ def test_unix_server_serve_forever_accepts_pre_set_stop_event(tmp_path):
 
 
 def test_unix_server_serve_forever_rejects_non_event(tmp_path):
-    server = UnixIPCServer(tmp_path / "s.sock", FakeGateway())
+    server = UnixIPCServer(tmp_path / "s.sock", FakeGateway(), expected_uid=0)
 
     with pytest.raises(TypeError, match="threading.Event"):
         server.serve_forever(object())

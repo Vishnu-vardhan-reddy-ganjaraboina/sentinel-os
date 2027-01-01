@@ -18,8 +18,8 @@ from typing import Any
 from sentinel.api.constants import HTTPMethod
 from sentinel.api.request import APIRequest
 from sentinel.desktop.ipc_protocol import (
-    IPCFrameError,
     PROTOCOL_VERSION,
+    IPCFrameError,
     receive_frame,
     send_frame,
 )
@@ -53,7 +53,9 @@ class UnixIPCServer:
             or not isinstance(connection_timeout, (int, float))
             or not 0 < connection_timeout <= 60
         ):
-            raise ValueError("connection_timeout must be greater than 0 and at most 60.")
+            raise ValueError(
+                "connection_timeout must be greater than 0 and at most 60."
+            )
         if type(backlog) is not int or not 1 <= backlog <= 128:
             raise ValueError("backlog must be an integer between 1 and 128.")
         if expected_uid is None:
@@ -92,14 +94,18 @@ class UnixIPCServer:
                 parent.mkdir(mode=0o700, parents=True, exist_ok=True)
                 parent_info = os.lstat(parent)
             except OSError as exc:
-                raise UnixIPCServerError("Unable to prepare the IPC directory.") from exc
+                raise UnixIPCServerError(
+                    "Unable to prepare the IPC directory."
+                ) from exc
             if (
                 not stat.S_ISDIR(parent_info.st_mode)
                 or stat.S_ISLNK(parent_info.st_mode)
                 or parent_info.st_uid != self._expected_uid
                 or stat.S_IMODE(parent_info.st_mode) & 0o077
             ):
-                raise UnixIPCServerError("IPC directory must be private and owner-controlled.")
+                raise UnixIPCServerError(
+                    "IPC directory must be private and owner-controlled."
+                )
             if os.path.lexists(self.socket_path):
                 raise UnixIPCServerError("IPC socket path already exists.")
 
@@ -123,7 +129,9 @@ class UnixIPCServer:
             except (OSError, UnixPeerAuthenticationError) as exc:
                 listener.close()
                 self._unlink_if_owned()
-                raise UnixIPCServerError("Unable to establish a secure IPC socket.") from exc
+                raise UnixIPCServerError(
+                    "Unable to establish a secure IPC socket."
+                ) from exc
 
             self._socket_identity = (metadata.st_dev, metadata.st_ino)
             self._listener = listener
@@ -136,7 +144,7 @@ class UnixIPCServer:
             raise UnixIPCServerError("Unix IPC server is not running.")
         try:
             connection, _address = listener.accept()
-        except socket.timeout:
+        except TimeoutError:
             return False
         except OSError as exc:
             if not self.is_running:

@@ -133,7 +133,9 @@ class DesktopHost:
         with self._lock:
             self._thread = None
         if self._failure is not None:
-            raise DesktopHostError("Desktop host serving loop failed") from self._failure
+            raise DesktopHostError(
+                "Desktop host serving loop failed"
+            ) from self._failure
 
     def __enter__(self) -> DesktopHost:
         self.start()

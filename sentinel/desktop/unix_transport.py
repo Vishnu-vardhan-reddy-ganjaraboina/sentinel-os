@@ -39,7 +39,10 @@ def verify_peer_uid(connection: Any, *, expected_uid: int | None = None) -> int:
                 struct.calcsize("3i"),
             )
             credential_size = struct.calcsize("3i")
-            if not isinstance(credentials, bytes) or len(credentials) != credential_size:
+            if (
+                not isinstance(credentials, bytes)
+                or len(credentials) != credential_size
+            ):
                 raise UnixPeerAuthenticationError(
                     "Kernel returned malformed peer credentials."
                 )

@@ -69,7 +69,7 @@ def verify_peer_uid(connection: Any, *, expected_uid: int | None = None) -> int:
         # CPython does not expose Darwin/BSD getpeereid(3) on socket objects.
         # Call the OS libc API directly; never infer identity from peer data.
         try:
-            getpeereid = getattr(ctypes.CDLL(None), "getpeereid", None)
+            getpeereid = getattr(ctypes.CDLL(None, use_errno=True), "getpeereid", None)
             fileno = getattr(connection, "fileno", None)
             if not callable(getpeereid) or not callable(fileno):
                 raise UnixPeerAuthenticationError(

@@ -92,14 +92,31 @@ class UnixIPCServer:
             parent = self.socket_path.parent
             try:
                 parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                # Canonicalize once so legitimate platform aliases (for example
+                # macOS /var -> /private/var) do not remain in the bind path.
+                parent = parent.resolve(strict=True)
+                self.socket_path = parent / self.socket_path.name
                 parent_info = os.lstat(parent)
+                current = Path(parent.anchor)
+                for component in parent.parts[1:]:
+                    current = current / component
+                    component_info = os.lstat(current)
+                    if not stat.S_ISDIR(component_info.st_mode):
+                        raise UnixIPCServerError(
+                            "IPC directory ancestry contains a non-directory."
+                        )
+                    if stat.S_IMODE(component_info.st_mode) & 0o022:
+                        sticky = bool(component_info.st_mode & stat.S_ISVTX)
+                        if not sticky:
+                            raise UnixIPCServerError(
+                                "IPC directory ancestry is writable by other users."
+                            )
             except OSError as exc:
                 raise UnixIPCServerError(
                     "Unable to prepare the IPC directory."
                 ) from exc
             if (
                 not stat.S_ISDIR(parent_info.st_mode)
-                or stat.S_ISLNK(parent_info.st_mode)
                 or parent_info.st_uid != self._expected_uid
                 or stat.S_IMODE(parent_info.st_mode) & 0o077
             ):

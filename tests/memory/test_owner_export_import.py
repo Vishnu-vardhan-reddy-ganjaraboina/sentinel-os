@@ -1206,7 +1206,9 @@ def test_owner_import_rejects_non_integer_version_even_when_checksum_is_valid(
 def test_owner_encrypted_export_import_round_trip(tmp_path):
     session, _audit, service = _service()
     source_backend = SQLiteBackend(tmp_path / "encrypted-export-source.sqlite3")
-    destination_backend = SQLiteBackend(tmp_path / "encrypted-export-destination.sqlite3")
+    destination_backend = SQLiteBackend(
+        tmp_path / "encrypted-export-destination.sqlite3"
+    )
     source_store = PersistentMemoryStore(source_backend)
     destination_store = PersistentMemoryStore(destination_backend)
 
@@ -1216,7 +1218,10 @@ def test_owner_encrypted_export_import_round_trip(tmp_path):
         )
         export_path = tmp_path / "encrypted-owner-export.json"
         service.export_owner(
-            session, source_store, export_path, passphrase="correct horse battery staple"
+            session,
+            source_store,
+            export_path,
+            passphrase="correct horse battery staple",
         )
 
         raw = export_path.read_bytes()

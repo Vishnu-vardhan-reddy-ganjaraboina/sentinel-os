@@ -281,7 +281,8 @@ def test_keyboard_shortcut_dispatch(key: str, expected: str) -> None:
     else:
         manager.activate_view("home")
         manager.activate_view("settings")
-        manager.go_back()
+        if key == "Alt+Right":
+            manager.go_back()
 
     result = manager.handle_key(key)
 
@@ -388,3 +389,62 @@ def test_clear_discards_pending_accessibility_events() -> None:
     manager.clear()
 
     assert manager.drain_accessibility_events() == []
+
+
+def test_navigation_state_preserves_cursor_with_repeated_views() -> None:
+    manager = SentinelUIManager()
+    home = UIView("home")
+    settings = UIView("settings")
+    manager.add_view(home)
+    manager.add_view(settings)
+
+    manager.activate_view("home")
+    manager.activate_view("settings")
+    manager.activate_view("home")
+
+    snapshot = manager.navigation_state()
+
+    assert snapshot == {
+        "active_view": "home",
+        "history": ["home", "settings", "home"],
+        "history_index": 2,
+    }
+
+    assert manager.go_back() is settings
+    assert manager.navigation_state()["history_index"] == 1
+    assert manager.go_forward() is home
+    assert manager.navigation_state()["history_index"] == 2
+
+
+def test_removing_active_view_clears_its_focus() -> None:
+    manager = SentinelUIManager()
+    home = UIView("home")
+    settings = UIView("settings")
+    manager.add_view(home)
+    manager.add_view(settings)
+    manager.activate_view("settings")
+
+    manager.remove_view("settings")
+
+    assert settings.focused is False
+    assert manager.navigation_state()["active_view"] is None
+    assert manager.navigation_state()["history"] == ["home"]
+    assert manager.go_back() is home
+
+
+def test_removed_view_history_is_not_restored_when_name_is_reused() -> None:
+    manager = SentinelUIManager()
+    home = UIView("home")
+    settings = UIView("settings")
+    manager.add_view(home)
+    manager.add_view(settings)
+    manager.activate_view("home")
+    manager.activate_view("settings")
+
+    manager.remove_view("settings")
+    replacement = UIView("settings")
+    manager.add_view(replacement)
+
+    assert manager.go_back() is home
+    with pytest.raises(NoNavigableViewsError):
+        manager.go_forward()

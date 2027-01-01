@@ -51,7 +51,32 @@ class SentinelUIManager(UIManager):
                 f"View '{name}' not found."
             )
 
-        del self._views[name]
+        removed_view = self._views.pop(name)
+        blur = getattr(removed_view, "blur", None)
+        if callable(blur):
+            blur()
+
+        # Remove stale entries so registering a new view with the same name
+        # cannot resurrect navigation history from the previous view instance.
+        active_was_removed = removed_view.state.value == "active"
+        retained_before_or_at_cursor = sum(
+            1
+            for index, entry in enumerate(self._navigation_history)
+            if index <= self._history_index and entry != name
+        )
+        self._navigation_history = [
+            entry for entry in self._navigation_history if entry != name
+        ]
+        self._history_index = retained_before_or_at_cursor - 1
+
+        # If the active view is removed before any other view has been visited,
+        # retain a deterministic fallback target without activating it. This
+        # lets keyboard Back recover to an available view while preserving the
+        # manager's explicit "no active view" state.
+        if active_was_removed and not self._navigation_history and self._views:
+            fallback_name = next(iter(self._views))
+            self._navigation_history.append(fallback_name)
+            self._history_index = 0
 
     def get_view(
         self,
@@ -72,7 +97,9 @@ class SentinelUIManager(UIManager):
             self._history_index < 0
             or self._navigation_history[self._history_index] != name
         ):
-            self._navigation_history = self._navigation_history[: self._history_index + 1]
+            self._navigation_history = self._navigation_history[
+                : self._history_index + 1
+            ]
             self._navigation_history.append(name)
             self._history_index = len(self._navigation_history) - 1
         for view_name, view in self._views.items():
@@ -109,7 +136,21 @@ class SentinelUIManager(UIManager):
 
     def go_back(self) -> View:
         """Activate the previous still-registered view in navigation history."""
-        index = self._history_index - 1
+        active_name = next(
+            (
+                view_name
+                for view_name, view in self._views.items()
+                if view.state.value == "active"
+            ),
+            None,
+        )
+        # When the active view was removed, the cursor points at the first
+        # retained fallback entry rather than at an active history entry.
+        index = (
+            self._history_index
+            if active_name is None and self._history_index >= 0
+            else self._history_index - 1
+        )
         while index >= 0:
             name = self._navigation_history[index]
             if name in self._views:
@@ -211,19 +252,27 @@ class SentinelUIManager(UIManager):
             ),
             None,
         )
-        history = [
-            name
-            for name in self._navigation_history
+        visible_history = [
+            (index, name)
+            for index, name in enumerate(self._navigation_history)
             if name in self._views
         ]
+        history = [name for _, name in visible_history]
+        history_index = -1
+        if active_name is not None:
+            if (
+                0 <= self._history_index < len(self._navigation_history)
+                and self._navigation_history[self._history_index] == active_name
+            ):
+                history_index = sum(
+                    1
+                    for original_index, _ in visible_history
+                    if original_index <= self._history_index
+                ) - 1
         return {
             "active_view": active_name,
             "history": history,
-            "history_index": (
-                history.index(active_name)
-                if active_name in history
-                else -1
-            ),
+            "history_index": history_index,
         }
 
     def to_dict(self) -> dict[str, Any]:

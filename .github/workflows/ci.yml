@@ -65,7 +65,12 @@ jobs:
         run: mypy sentinel
 
       - name: Run test suite
-        run: pytest -q --junitxml=pytest-results.xml
+        run: |
+          if ($env:RUNNER_OS -eq "Windows") {
+            pytest -x -vv --tb=short --junitxml=pytest-results.xml
+          } else {
+            pytest -q --junitxml=pytest-results.xml
+          }
 
       - name: Publish pytest failure details
         if: always()

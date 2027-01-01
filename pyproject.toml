@@ -24,9 +24,6 @@ dependencies = [
 sentinel = "sentinel.cli.main:main"
 sentinel-migrate-operational-db = "sentinel.migrations.legacy_operational:main"
 
-[project.gui-scripts]
-sentinel-desktop = "sentinel.desktop_launcher:main"
-
 [project.optional-dependencies]
 semantic = [
     "sentence-transformers>=5,<6",
@@ -34,9 +31,6 @@ semantic = [
 voice-offline = [
     "vosk>=0.3.45,<1",
     "pyttsx3>=2.98,<3",
-]
-desktop = [
-    "pystray>=0.19.5,<1; platform_system == 'Windows'",
 ]
 dev = [
     "pytest>=9.0",

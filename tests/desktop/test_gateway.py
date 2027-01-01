@@ -264,3 +264,114 @@ def test_gateway_uses_atomic_session_authorization(monkeypatch):
 
     assert response.status_code == 200
     assert calls["authorize"] == 1
+
+
+def test_voice_transcription_uses_authenticated_bounded_session():
+    import base64
+
+    from sentinel.voice import SpeechResult, VoiceRouter, VoiceSession
+    from sentinel.voice.interfaces import SpeechRecognizer
+
+    class Recognizer(SpeechRecognizer):
+        def transcribe(self, audio: bytes, *, language: str | None = None):
+            assert audio == b"audio"
+            return SpeechResult("recognized text", language, 0.9)
+
+    gateway, session, _ui = make_gateway()
+    gateway = DesktopAPIGateway(
+        gateway._security,
+        gateway._ui,
+        VoiceSession(VoiceRouter(recognizers={"en": Recognizer()})),
+    )
+    payload = {
+        "language": "en",
+        "audio_base64": base64.b64encode(b"audio").decode("ascii"),
+    }
+
+    denied = gateway.handle(
+        request(HTTPMethod.POST, gateway.VOICE_TRANSCRIBE_PATH, body=payload)
+    )
+    assert denied.status_code == 401
+
+    response = gateway.handle(
+        request(
+            HTTPMethod.POST,
+            gateway.VOICE_TRANSCRIBE_PATH,
+            session.token,
+            payload,
+        )
+    )
+    assert response.status_code == 200
+    assert response.body["data"]["text"] == "recognized text"
+    assert response.body["data"]["language"] == "en"
+    assert response.body["data"]["confidence"] == 0.9
+
+
+def test_voice_transcription_rejects_invalid_and_oversized_base64():
+    from sentinel.voice import VoiceRouter, VoiceSession
+    from sentinel.voice.interfaces import SpeechRecognizer, SpeechResult
+
+    class Recognizer(SpeechRecognizer):
+        def transcribe(self, audio: bytes, *, language: str | None = None):
+            return SpeechResult("ok", language)
+
+    gateway, session, _ui = make_gateway()
+    gateway = DesktopAPIGateway(
+        gateway._security,
+        gateway._ui,
+        VoiceSession(
+            VoiceRouter(recognizers={"en": Recognizer()}),
+            max_audio_bytes=3,
+        ),
+    )
+    for encoded in ("not base64!", "YWJjZA=="):
+        response = gateway.handle(
+            request(
+                HTTPMethod.POST,
+                gateway.VOICE_TRANSCRIBE_PATH,
+                session.token,
+                {"language": "en", "audio_base64": encoded},
+            )
+        )
+        assert response.status_code == 400
+
+
+def test_voice_synthesis_uses_authenticated_bounded_session():
+    from sentinel.voice import VoiceRouter, VoiceSession
+    from sentinel.voice.interfaces import SpeechSynthesizer
+
+    class Synthesizer(SpeechSynthesizer):
+        def synthesize(self, text: str, *, language: str | None = None) -> bytes:
+            assert text == "hello"
+            return b"audio-output"
+
+    gateway, session, _ui = make_gateway()
+    gateway = DesktopAPIGateway(
+        gateway._security,
+        gateway._ui,
+        VoiceSession(VoiceRouter(synthesizers={"en": Synthesizer()})),
+    )
+    response = gateway.handle(
+        request(
+            HTTPMethod.POST,
+            gateway.VOICE_SYNTHESIZE_PATH,
+            session.token,
+            {"language": "en", "text": "hello"},
+        )
+    )
+    assert response.status_code == 200
+    assert response.body["data"]["audio_base64"] == "YXVkaW8tb3V0cHV0"
+    assert response.body["data"]["encoding"] == "base64"
+
+
+def test_voice_routes_are_not_registered_without_voice_session():
+    gateway, session, _ui = make_gateway()
+    response = gateway.handle(
+        request(
+            HTTPMethod.POST,
+            gateway.VOICE_TRANSCRIBE_PATH,
+            session.token,
+            {"language": "en", "audio_base64": "YQ=="},
+        )
+    )
+    assert response.status_code == 404

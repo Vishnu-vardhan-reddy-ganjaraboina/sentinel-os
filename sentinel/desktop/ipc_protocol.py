@@ -60,6 +60,10 @@ def validate_message(message: Mapping[str, Any]) -> dict[str, Any]:
     payload = message["payload"]
     if not isinstance(payload, dict):
         raise IPCFrameError("IPC message payload must be an object.")
+    try:
+        json.dumps(payload, ensure_ascii=False, allow_nan=False)
+    except (TypeError, ValueError, UnicodeEncodeError, RecursionError) as exc:
+        raise IPCFrameError("IPC payload must contain strict JSON values.") from exc
     return {
         "version": PROTOCOL_VERSION,
         "request_id": request_id,

@@ -141,7 +141,9 @@ def test_verify_peer_uid_fails_closed_without_posix_uid_support(monkeypatch):
     not hasattr(socket, "AF_UNIX"),
     reason="Unix sockets required",
 )
-def test_verify_socket_path_fails_closed_without_posix_uid_support(monkeypatch, tmp_path):
+def test_verify_socket_path_fails_closed_without_posix_uid_support(
+    monkeypatch, tmp_path
+):
     from sentinel.desktop.unix_transport import verify_socket_path
 
     monkeypatch.setattr(os, "getuid", None, raising=False)

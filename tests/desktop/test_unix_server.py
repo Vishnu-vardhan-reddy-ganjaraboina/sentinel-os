@@ -121,6 +121,9 @@ def test_unix_server_retries_socket_cleanup_after_transient_lstat_failure(
         socket_path = Path(directory) / "s.sock"
         server = UnixIPCServer(socket_path, FakeGateway())
         server.start()
+        # start() canonicalizes the parent directory (notably /var -> /private/var
+        # on macOS), so assert against the exact path the server now owns.
+        socket_path = server.socket_path
         original_lstat = unix_server.os.lstat
         failed = False
 

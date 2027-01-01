@@ -158,9 +158,9 @@ def test_desktop_host_rejects_invalid_dependencies():
 
 @pytest.mark.skipif(__import__("os").name == "nt", reason="Unix IPC integration test")
 def test_desktop_host_authenticates_end_to_end_over_unix_ipc():
+    import os
     import socket
     import tempfile
-    import os
 
     from sentinel.desktop.host import DesktopHost
     from sentinel.desktop.ipc_protocol import receive_frame, send_frame
@@ -189,7 +189,9 @@ def test_desktop_host_authenticates_end_to_end_over_unix_ipc():
     ui.add_view(UIView("settings"))
     ui.activate_view("home")
 
-    with tempfile.TemporaryDirectory(prefix="s-", dir=tempfile.gettempdir()) as directory:
+    with tempfile.TemporaryDirectory(
+        prefix="s-", dir=tempfile.gettempdir()
+    ) as directory:
         os.chmod(directory, 0o700)
         socket_path = __import__("pathlib").Path(directory) / "s.sock"
         host = DesktopHost(

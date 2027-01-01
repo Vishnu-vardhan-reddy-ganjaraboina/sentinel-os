@@ -270,10 +270,12 @@ def test_voice_transcription_uses_authenticated_bounded_session():
     import base64
 
     from sentinel.voice import SpeechResult, VoiceRouter, VoiceSession
-    from sentinel.voice.interfaces import SpeechRecognizer
+    from sentinel.voice.interfaces import SpeechRecognizer, SpeechResult
 
     class Recognizer(SpeechRecognizer):
-        def transcribe(self, audio: bytes, *, language: str | None = None):
+        def transcribe(
+            self, audio: bytes, *, language: str | None = None
+        ) -> SpeechResult:
             assert audio == b"audio"
             return SpeechResult("recognized text", language, 0.9)
 
@@ -312,7 +314,9 @@ def test_voice_transcription_rejects_invalid_and_oversized_base64():
     from sentinel.voice.interfaces import SpeechRecognizer, SpeechResult
 
     class Recognizer(SpeechRecognizer):
-        def transcribe(self, audio: bytes, *, language: str | None = None):
+        def transcribe(
+            self, audio: bytes, *, language: str | None = None
+        ) -> SpeechResult:
             return SpeechResult("ok", language)
 
     gateway, session, _ui = make_gateway()
@@ -341,7 +345,9 @@ def test_voice_synthesis_uses_authenticated_bounded_session():
     from sentinel.voice.interfaces import SpeechSynthesizer
 
     class Synthesizer(SpeechSynthesizer):
-        def synthesize(self, text: str, *, language: str | None = None) -> bytes:
+        def synthesize(
+            self, text: str, *, language: str | None = None
+        ) -> bytes:
             assert text == "hello"
             return b"audio-output"
 

@@ -785,7 +785,7 @@ def test_scheduler_waits_for_current_occurrence_approval(
     )
     with closing(sqlite3.connect(secure_runtime.database)) as connection, connection:
         connection.execute(
-            "UPDATE secure_schedules SET next_run_at=? WHERE schedule_id=?,
+            "UPDATE secure_schedules SET next_run_at=? WHERE schedule_id=?",
             (
                 (datetime.now(UTC) - timedelta(milliseconds=500)).isoformat(),
                 schedule.schedule_id,

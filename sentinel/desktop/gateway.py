@@ -20,6 +20,7 @@ from sentinel.api.response import APIResponse
 from sentinel.memory.constants import MemoryType
 from sentinel.memory.service import MemoryService
 from sentinel.security.constants import Permission
+from sentinel.security.credentials import SecurityCredentials
 from sentinel.security.manager import SecurityManager
 from sentinel.security.session import SecuritySession
 from sentinel.ui.exceptions import ViewNotFoundError
@@ -40,6 +41,8 @@ class DesktopAPIGateway:
     MEMORY_UPSERT_PATH = "/v1/desktop/memory/upsert"
     MEMORY_DELETE_PATH = "/v1/desktop/memory/delete"
     AGENT_RUN_PATH = "/v1/desktop/agent/run"
+    SESSION_PATH = "/v1/desktop/session"
+    SESSION_REVOKE_PATH = "/v1/desktop/session/revoke"
 
     def __init__(
         self,
@@ -73,6 +76,9 @@ class DesktopAPIGateway:
         if self._memory_service is not None:
             self._memory_service.bind_security_manager(security)
         self._api = APIManager()
+        self._api.add_route(
+            HTTPMethod.POST, self.SESSION_REVOKE_PATH, self._revoke_session
+        )
         self._api.add_route(HTTPMethod.GET, self.NAVIGATION_PATH, self._get_navigation)
         self._api.add_route(HTTPMethod.GET, self.VIEWS_PATH, self._get_views)
         self._api.add_route(HTTPMethod.POST, self.NAVIGATION_PATH, self._activate_view)
@@ -103,6 +109,14 @@ class DesktopAPIGateway:
         """Authenticate and authorize a request before dispatching its handler."""
         if not isinstance(request, Request):
             return self._error(HTTPStatus.BAD_REQUEST, "Invalid API request.")
+
+        # Session creation is the only unauthenticated route. The local IPC
+        # transport authenticates the OS peer before the request reaches here;
+        # this handler additionally verifies account credentials.
+        if request.path == self.SESSION_PATH:
+            if request.method is not HTTPMethod.POST:
+                return self._error(HTTPStatus.METHOD_NOT_ALLOWED, "Method not allowed.")
+            return self._create_session(request)
 
         session = self._session_for(request)
         if session is None:
@@ -146,6 +160,61 @@ class DesktopAPIGateway:
         ):
             return None
         return self._security.resolve_session(token)
+
+    def _create_session(self, request: Request) -> APIResponse:
+        body: Any = request.body
+        if (
+            not isinstance(body, dict)
+            or set(body) != {"username", "password"}
+            or not isinstance(body["username"], str)
+            or not isinstance(body["password"], str)
+            or not body["username"].strip()
+            or len(body["username"]) > 128
+            or not body["password"]
+            or len(body["password"]) > 1024
+        ):
+            return self._error(
+                HTTPStatus.BAD_REQUEST,
+                "Request body must contain a valid username and password.",
+            )
+        try:
+            session = self._security.create_session(
+                SecurityCredentials(body["username"], body["password"]),
+                ttl_seconds=3600,
+            )
+        except (TypeError, ValueError):
+            return self._error(
+                HTTPStatus.UNAUTHORIZED, "Credentials were not accepted."
+            )
+        if session is None:
+            return self._error(
+                HTTPStatus.UNAUTHORIZED, "Credentials were not accepted."
+            )
+        return APIResponse(
+            status_code=HTTPStatus.CREATED,
+            body={
+                "status": ResponseStatus.SUCCESS.value,
+                "data": {
+                    "session_token": session.token,
+                    "session_id": session.session_id,
+                    "expires_at": session.expires_at.isoformat(),
+                },
+            },
+        )
+
+    def _revoke_session(self, request: Request) -> APIResponse:
+        session = self._session_for(request)
+        if session is None:
+            return self._error(HTTPStatus.UNAUTHORIZED, "Authentication required.")
+        if not self._security.revoke_session(session.token):
+            return self._error(HTTPStatus.UNAUTHORIZED, "Authentication required.")
+        return APIResponse(
+            status_code=HTTPStatus.OK,
+            body={
+                "status": ResponseStatus.SUCCESS.value,
+                "data": {"revoked": True},
+            },
+        )
 
     def _get_navigation(self, _request: Request) -> APIResponse:
         return APIResponse(

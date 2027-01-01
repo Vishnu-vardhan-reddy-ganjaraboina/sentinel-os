@@ -381,7 +381,9 @@ class WindowsNamedPipeListener:
             with self._lock:
                 if self._handle == handle:
                     self._handle = None
-            raise WindowsPipeError(code, "Unable to read named-pipe authentication preamble.")
+            raise WindowsPipeError(
+                code, "Unable to read named-pipe authentication preamble."
+            )
 
         try:
             self._verify_connected_client(handle)

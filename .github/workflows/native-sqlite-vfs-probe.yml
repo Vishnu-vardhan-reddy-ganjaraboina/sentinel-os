@@ -46,7 +46,12 @@ jobs:
           python -c "import zipfile; zipfile.ZipFile('sqlite-amalgamation.zip').extractall('sqlite-headers')"
           echo "SQLITE_INCLUDE_DIR=$PWD/sqlite-headers/sqlite-amalgamation-3500400" >> "$GITHUB_ENV"
 
-      - name: Configure native probe
+      - name: Configure native probe (Windows)
+        if: runner.os == 'Windows'
+        run: cmake -S scripts/native -B build/native-vfs -G "Visual Studio 17 2022" -A x64 -DSQLITE_INCLUDE_DIR="${{ env.SQLITE_INCLUDE_DIR }}"
+
+      - name: Configure native probe (Unix)
+        if: runner.os != 'Windows'
         run: cmake -S scripts/native -B build/native-vfs -DSQLITE_INCLUDE_DIR="${{ env.SQLITE_INCLUDE_DIR }}" -DCMAKE_BUILD_TYPE=Release
 
       - name: Build native probe

@@ -307,7 +307,7 @@ class WindowsNamedPipeListener:
     ) -> None:
         _require_windows()
         if not isinstance(name, str) or not name.startswith("\\\\.\\pipe\\"):
-            raise ValueError("name must be a local \\\.\\pipe\\ path.")
+            raise ValueError(r"name must be a local \\\.\\pipe\\ path.")
         if type(buffer_size) is not int or not 4096 <= buffer_size <= 1_048_576:
             raise ValueError("buffer_size must be between 4096 and 1048576.")
         if (
@@ -493,7 +493,7 @@ class WindowsNamedPipeClient:
     def __init__(self, name: str) -> None:
         _require_windows()
         if not isinstance(name, str) or not name.startswith("\\\\.\\pipe\\"):
-            raise ValueError("name must be a local \\\.\\pipe\\ path.")
+            raise ValueError(r"name must be a local \\\.\\pipe\\ path.")
         self.name = name
 
     def connect(self) -> WindowsPipeStream:

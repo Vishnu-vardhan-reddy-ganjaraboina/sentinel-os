@@ -64,5 +64,15 @@ jobs:
         if: runner.os == 'Linux'
         run: mypy sentinel
 
-      - name: Run test suite
-        run: pytest -q
+      - name: Run test suite (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: pytest -x -vv --tb=short --junitxml=pytest-results.xml
+
+      - name: Run test suite (Unix)
+        if: runner.os != 'Windows'
+        run: pytest -q --junitxml=pytest-results.xml
+
+      - name: Publish pytest failure details
+        if: always()
+        run: python scripts/summarize_pytest_junit.py

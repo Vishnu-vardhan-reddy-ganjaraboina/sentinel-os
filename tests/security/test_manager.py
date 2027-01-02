@@ -1202,3 +1202,43 @@ def test_is_registered_identity_becomes_false_after_unregister():
     assert manager.is_registered_identity(identity) is True
     manager.unregister_identity(identity.id, "owner")
     assert manager.is_registered_identity(identity) is False
+
+
+def test_authorize_session_requires_active_session():
+    manager = SecurityManager()
+    identity = make_identity(901)
+    manager.register_identity(identity, make_credentials(901))
+    manager.grant(Role.USER, Permission.READ)
+    session = manager.create_session_for_identity(identity, ttl_seconds=300)
+
+    assert manager.authorize_session(session, Permission.READ) is True
+    assert manager.authorize_session(session, Permission.WRITE) is False
+
+    assert manager.revoke_session(session.token) is True
+    assert manager.authorize_session(session, Permission.READ) is False
+
+
+def test_authorize_session_rejects_token_mismatch():
+    from dataclasses import replace
+
+    manager = SecurityManager()
+    identity = make_identity(902)
+    manager.register_identity(identity, make_credentials(902))
+    manager.grant(Role.USER, Permission.READ)
+    session = manager.create_session_for_identity(identity, ttl_seconds=300)
+
+    forged = replace(session, token=session.token + "x")
+
+    assert manager.authorize_session(forged, Permission.READ) is False
+
+
+def test_authorize_session_rejects_unregistered_identity():
+    manager = SecurityManager()
+    identity = make_identity(903)
+    manager.register_identity(identity, make_credentials(903))
+    manager.grant(Role.USER, Permission.READ)
+    session = manager.create_session_for_identity(identity, ttl_seconds=300)
+
+    manager.unregister_identity(identity.id, "user-903")
+
+    assert manager.authorize_session(session, Permission.READ) is False

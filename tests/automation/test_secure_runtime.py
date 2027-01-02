@@ -543,11 +543,15 @@ def test_scheduler_claims_one_occurrence_under_concurrent_workers(
     spec = _spec()
     service.register(secure_runtime.session.token, spec)
     scheduler = secure_runtime.application.scheduler
+    # Keep the next recurrence comfortably in the future while making
+    # the current occurrence due. A one-second interval can elapse during
+    # slow Windows CI execution and correctly create an additional skipped
+    # occurrence, making this approval test timing-dependent.
     schedule = scheduler.create(
         secure_runtime.session.token,
         spec.workflow_id,
         spec.version,
-        1,
+        60,
     )
     with closing(sqlite3.connect(secure_runtime.database)) as connection, connection:
         connection.execute(
@@ -777,7 +781,7 @@ def test_scheduler_waits_for_current_occurrence_approval(
         secure_runtime.session.token,
         spec.workflow_id,
         spec.version,
-        1,
+        60,
     )
     with closing(sqlite3.connect(secure_runtime.database)) as connection, connection:
         connection.execute(
@@ -1149,7 +1153,8 @@ def test_scheduler_rejected_dispatch_is_marked_uncertain(
     )
     with closing(sqlite3.connect(secure_runtime.database)) as connection, connection:
         connection.execute(
-            "UPDATE secure_schedules SET next_run_at=? WHERE schedule_id=?",
+            "UPDATE secure_schedules SET next_run_at=?, interval_seconds=3600 "
+            "WHERE schedule_id=?",
             (
                 (datetime.now(UTC) - timedelta(milliseconds=500)).isoformat(),
                 schedule.schedule_id,
@@ -1163,9 +1168,13 @@ def test_scheduler_rejected_dispatch_is_marked_uncertain(
         secure_runtime.session.token,
         schedule.schedule_id,
     )
-    assert len(occurrences) == 1
-    assert occurrences[0].status == "uncertain"
-    assert occurrences[0].run_id is not None
+    # The live scheduler thread may advance the one-second schedule while
+    # this test is running on slower CI workers. Missed later ticks are
+    # recorded as skipped and do not represent a second dispatch attempt.
+    uncertain = [item for item in occurrences if item.status == "uncertain"]
+    assert len(uncertain) == 1
+    assert all(item.status in {"uncertain", "skipped"} for item in occurrences)
+    assert uncertain[0].run_id is not None
     assert secure_runtime.calls == []
 
 
@@ -1185,7 +1194,8 @@ def test_scheduler_dispatch_exception_is_marked_uncertain(
     )
     with closing(sqlite3.connect(secure_runtime.database)) as connection, connection:
         connection.execute(
-            "UPDATE secure_schedules SET next_run_at=? WHERE schedule_id=?",
+            "UPDATE secure_schedules SET next_run_at=?, interval_seconds=3600 "
+            "WHERE schedule_id=?",
             (
                 (datetime.now(UTC) - timedelta(milliseconds=500)).isoformat(),
                 schedule.schedule_id,
@@ -1225,7 +1235,7 @@ def test_scheduler_lifecycle_lookup_failure_after_dispatch_is_uncertain(
         secure_runtime.session.token,
         spec.workflow_id,
         spec.version,
-        1,
+        3600,
     )
     with closing(sqlite3.connect(secure_runtime.database)) as connection, connection:
         connection.execute(

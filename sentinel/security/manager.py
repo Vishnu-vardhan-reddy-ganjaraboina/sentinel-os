@@ -384,6 +384,38 @@ class SecurityManager:
 
             return self._authorizer.authorize(identity, permission)
 
+    def authorize_session(
+        self,
+        session: SecuritySession,
+        permission: Permission,
+    ) -> bool:
+        """Atomically admit a request using an active session and permission.
+
+        The successful check under the security lock is the request-admission
+        linearization point. Revocation or identity removal that acquires the
+        lock first prevents admission. A request admitted first may finish
+        after a concurrent revocation; callers must not treat revocation as
+        cancellation of already-admitted application work.
+        """
+        if not isinstance(session, SecuritySession):
+            return False
+        try:
+            candidate = hashlib.sha256(session.token.encode("ascii")).digest()
+        except (AttributeError, UnicodeEncodeError):
+            return False
+
+        with self._lock:
+            self._expire_sessions_locked()
+            record = self._sessions.get(session.session_id)
+            if (
+                record is None
+                or not hmac.compare_digest(candidate, record.token_digest)
+                or record.identity is not session.identity
+                or self._identities.get(session.identity.id) is not session.identity
+            ):
+                return False
+            return self._authorizer.authorize(session.identity, permission)
+
     def authorize_and_admit(
         self,
         identity: SecurityIdentity,

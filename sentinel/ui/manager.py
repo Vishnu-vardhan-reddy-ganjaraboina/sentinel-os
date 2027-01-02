@@ -52,6 +52,7 @@ class SentinelUIManager(UIManager):
             )
 
         removed_view = self._views.pop(name)
+        was_active = removed_view.state.value == "active"
         blur = getattr(removed_view, "blur", None)
         if callable(blur):
             blur()
@@ -67,7 +68,13 @@ class SentinelUIManager(UIManager):
         self._navigation_history = [
             entry for entry in self._navigation_history if entry != name
         ]
-        self._history_index = retained_before_or_at_cursor - 1
+        # When the active entry is removed, leave the cursor immediately after
+        # the preceding retained entry so go_back() can reach that view.
+        self._history_index = (
+            retained_before_or_at_cursor
+            if was_active
+            else retained_before_or_at_cursor - 1
+        )
 
         # If the active view is removed before any other view has been visited,
         # retain a deterministic fallback target without activating it. This
@@ -93,10 +100,15 @@ class SentinelUIManager(UIManager):
     def activate_view(self, name: str) -> View:
         """Show one registered view and hide all other registered views."""
         active_view = self.get_view(name)
-        if (
-            self._history_index < 0
-            or self._navigation_history[self._history_index] != name
-        ):
+        # Removing the active view can leave the history cursor one past the
+        # shortened list so go_back() can reach the preceding entry. Treat
+        # that sentinel as an invalid current entry instead of indexing it.
+        current_history_entry = (
+            self._navigation_history[self._history_index]
+            if 0 <= self._history_index < len(self._navigation_history)
+            else None
+        )
+        if current_history_entry != name:
             self._navigation_history = self._navigation_history[
                 : self._history_index + 1
             ]

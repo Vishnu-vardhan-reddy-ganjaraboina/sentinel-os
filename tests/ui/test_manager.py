@@ -278,6 +278,9 @@ def test_keyboard_shortcut_dispatch(key: str, expected: str) -> None:
         manager.activate_view("home")
     elif key == "Shift+Tab":
         manager.activate_view("settings")
+    elif key == "Alt+Left":
+        manager.activate_view("home")
+        manager.activate_view("settings")
     else:
         manager.activate_view("home")
         manager.activate_view("settings")
@@ -422,6 +425,7 @@ def test_removing_active_view_clears_its_focus() -> None:
     settings = UIView("settings")
     manager.add_view(home)
     manager.add_view(settings)
+    manager.activate_view("home")
     manager.activate_view("settings")
 
     manager.remove_view("settings")

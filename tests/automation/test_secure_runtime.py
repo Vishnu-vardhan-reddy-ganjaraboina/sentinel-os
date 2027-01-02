@@ -1149,7 +1149,8 @@ def test_scheduler_rejected_dispatch_is_marked_uncertain(
     )
     with closing(sqlite3.connect(secure_runtime.database)) as connection, connection:
         connection.execute(
-            "UPDATE secure_schedules SET next_run_at=? WHERE schedule_id=?",
+            "UPDATE secure_schedules SET next_run_at=?, interval_seconds=3600 "
+            "WHERE schedule_id=?",
             (
                 (datetime.now(UTC) - timedelta(milliseconds=500)).isoformat(),
                 schedule.schedule_id,
@@ -1185,7 +1186,8 @@ def test_scheduler_dispatch_exception_is_marked_uncertain(
     )
     with closing(sqlite3.connect(secure_runtime.database)) as connection, connection:
         connection.execute(
-            "UPDATE secure_schedules SET next_run_at=? WHERE schedule_id=?",
+            "UPDATE secure_schedules SET next_run_at=?, interval_seconds=3600 "
+            "WHERE schedule_id=?",
             (
                 (datetime.now(UTC) - timedelta(milliseconds=500)).isoformat(),
                 schedule.schedule_id,
@@ -1444,6 +1446,8 @@ def test_cancelled_schedule_can_rebind_only_to_finish_pending_cancellation(
 
     # Simulate process restart: bearer tokens are not retained.
     scheduler.shutdown()
+    # Keep the scheduler thread from racing the explicit reconciliation below.
+    monkeypatch.setattr(scheduler, "run_due_once", lambda **_kwargs: 0)
     scheduler.initialize()
     try:
         rebound = scheduler.rebind(

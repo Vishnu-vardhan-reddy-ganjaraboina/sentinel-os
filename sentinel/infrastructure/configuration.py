@@ -192,7 +192,11 @@ class Configuration:
 
             text = content.decode("utf-8")
             _preflight_yaml(text)
-            data = yaml.load(text, Loader=_UniqueKeySafeLoader)
+            loader = _UniqueKeySafeLoader(text)
+            try:
+                data = loader.get_single_data()
+            finally:
+                loader.dispose()
 
         except yaml.YAMLError as exc:
             raise ConfigurationError(

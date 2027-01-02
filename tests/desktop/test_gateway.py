@@ -524,7 +524,8 @@ def test_memory_search_get_upsert_delete_are_owner_scoped():
         )
     )
     assert deleted.status_code == 200
-    assert deleted.body["data"]["status"] == "deleted"
+    assert deleted.body["status"] == "success"
+    assert deleted.body["data"]["id"] == "owner-note"
 
 
 def test_memory_search_rejects_empty_and_extra_fields():

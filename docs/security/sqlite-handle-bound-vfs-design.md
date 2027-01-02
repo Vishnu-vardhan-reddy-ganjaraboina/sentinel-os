@@ -37,7 +37,16 @@ The implementation must bind each opened SQLite file object to a validated OS ha
 
 ### Alternative to evaluate: APSW VFS integration
 
-APSW exposes SQLite VFS integration and may reduce binding work. It is only acceptable if the chosen implementation can preserve the same native handle-bound security contract, uses the intended SQLite library consistently, and passes the full adversarial test matrix. A Python VFS wrapper is not automatically secure; every callback and OS handle lifetime must be reviewed.
+APSW exposes the SQLite VFS callbacks to Python. Its VFS API permits overriding `xOpen`; its `VFSFile` helper can also inherit from a registered base VFS. That distinction is security-critical:
+
+- A subclass that delegates file I/O to the default VFS or constructs the default `VFSFile` for the supplied pathname has not achieved handle-bound opening.
+- A hardened implementation must open the target itself relative to a trusted directory handle, retain the resulting OS handle, and implement every file operation against that retained handle.
+- It must also implement or securely provide SQLite locking, WAL shared-memory methods, sidecar creation/deletion, temporary-file handling and crash recovery. No callback may fall through to a path-based default implementation for protected files.
+- Python-level callbacks add interpreter/runtime and packaging complexity; they do not make the OS handle safe by themselves. The complete implementation needs code review, stress testing and native adversarial tests.
+
+APSW's VFS API may be a useful prototype route, but do not assume its base-VFS inheritance is safe for this threat model. A proof-of-concept must demonstrate, with OS file-identity tracing, that the default VFS is never asked to reopen a protected database or sidecar by pathname.
+
+There is also a library-integration decision: APSW PyPI wheels bundle their own SQLite library, while CPython's `sqlite3` uses its linked SQLite runtime. The APSW and stdlib connections must not be casually mixed against the same live database in one process; APSW documents platform-specific hazards for multiple SQLite libraries. A production migration must route every connection, migration, backup, audit store, scheduler, workflow and test tool through one selected SQLite library/VFS boundary, or prove an explicitly supported interoperability model.
 
 ### Rejected shortcut
 

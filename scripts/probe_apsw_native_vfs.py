@@ -25,8 +25,12 @@ def main() -> int:
         bootstrap_path = Path(folder) / "bootstrap.sqlite3"
         bootstrap = apsw.Connection(str(bootstrap_path))
         try:
-            previous = bootstrap.config(apsw.SQLITE_DBCONFIG_ENABLE_LOAD_EXTENSION, -1)
-            bootstrap.config(apsw.SQLITE_DBCONFIG_ENABLE_LOAD_EXTENSION, 1)
+            previous = bootstrap.config(
+                apsw.SQLITE_DBCONFIG_ENABLE_LOAD_EXTENSION, -1
+            )
+            bootstrap.config(
+                apsw.SQLITE_DBCONFIG_ENABLE_LOAD_EXTENSION, 1
+            )
             try:
                 # Explicit entry point: it does not depend on the output filename.
                 bootstrap.load_extension(
@@ -34,7 +38,9 @@ def main() -> int:
                     entrypoint="sqlite3_sentinelvfs_init",
                 )
             finally:
-                bootstrap.config(apsw.SQLITE_DBCONFIG_ENABLE_LOAD_EXTENSION, previous)
+                bootstrap.config(
+                    apsw.SQLITE_DBCONFIG_ENABLE_LOAD_EXTENSION, previous
+                )
         finally:
             bootstrap.close()
 

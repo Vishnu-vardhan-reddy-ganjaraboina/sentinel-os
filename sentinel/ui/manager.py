@@ -90,10 +90,15 @@ class SentinelUIManager(UIManager):
     def activate_view(self, name: str) -> View:
         """Show one registered view and hide all other registered views."""
         active_view = self.get_view(name)
-        if (
-            self._history_index < 0
-            or self._navigation_history[self._history_index] != name
-        ):
+        # Removing the active view can leave the history cursor one past the
+        # shortened list so go_back() can reach the preceding entry. Treat
+        # that sentinel as an invalid current entry instead of indexing it.
+        current_history_entry = (
+            self._navigation_history[self._history_index]
+            if 0 <= self._history_index < len(self._navigation_history)
+            else None
+        )
+        if current_history_entry != name:
             self._navigation_history = self._navigation_history[
                 : self._history_index + 1
             ]

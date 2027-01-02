@@ -2,9 +2,11 @@
 
 ## Status
 
-Design baseline for the Windows named-pipe transport. This document does not
-claim that a Windows transport is implemented. The current desktop IPC server
-is Unix-domain-socket-only.
+Implementation and security acceptance baseline for the Windows named-pipe
+transport. The repository now contains a Windows named-pipe client, listener,
+server, peer-token SID verification, restrictive DACL construction, remote-client
+rejection, and Windows-only integration tests. This is implementation evidence,
+not a production security sign-off; the gates below remain required.
 
 ## Security objectives
 
@@ -61,19 +63,21 @@ It must:
 
 ## Implementation and verification gates
 
-The implementation is not complete until all of these are true:
+The implementation now exists in `sentinel/desktop/windows_transport.py` and
+`sentinel/desktop/windows_server.py`, with native integration coverage in
+`tests/desktop/test_windows_server.py`. The remaining acceptance gates are:
 
-- A Windows-only server and client transport exist and use the shared framing.
-- DACL construction is tested against the current user SID and LocalSystem,
+- [x] A Windows-only server and client transport exist and use the shared framing.
+- [ ] DACL construction is tested against the current user SID and LocalSystem,
   and rejects broad or inherited access.
-- Token authentication accepts the same SID and rejects a different SID.
-- Token query, impersonation, and revert failures fail closed.
-- Remote-client rejection is configured at pipe creation.
-- Tests cover malformed/oversized/truncated frames, idle timeout, disconnect,
+- [ ] Token authentication accepts the same SID and rejects a different SID.
+- [ ] Token query, impersonation, and revert failures fail closed.
+- [x] Remote-client rejection is configured at pipe creation.
+- [ ] Tests cover malformed/oversized/truncated frames, idle timeout, disconnect,
   shutdown while waiting, repeated shutdown, and handle cleanup.
-- Windows CI executes native named-pipe integration tests (not just mocked
-  unit tests); Linux and macOS suites remain green.
-- Static analysis and security checks pass.
+- [x] Windows CI executes a native named-pipe integration test; Linux and macOS
+  suites remain required for the complete cross-platform change.
+- [ ] Static analysis and security checks pass for the final integrated commit.
 
 ## Explicit non-goals
 

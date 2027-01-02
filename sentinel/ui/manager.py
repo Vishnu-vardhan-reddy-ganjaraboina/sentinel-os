@@ -138,8 +138,11 @@ class SentinelUIManager(UIManager):
 
     def go_back(self) -> View:
         """Activate the previous still-registered view in navigation history."""
-        index = self._history_index - 1
-        while index >= 0:
+        # A removed active view leaves the cursor one past the shortened
+        # history. Clamp that sentinel to the final retained entry so the
+        # previous view remains reachable without indexing beyond the list.
+        index = min(self._history_index - 1, len(self._navigation_history) - 1)
+        while 0 <= index < len(self._navigation_history):
             name = self._navigation_history[index]
             if name in self._views:
                 self._history_index = index

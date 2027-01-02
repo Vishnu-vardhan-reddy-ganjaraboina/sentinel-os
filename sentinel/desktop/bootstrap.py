@@ -6,6 +6,7 @@ import os
 from collections.abc import Mapping
 
 from sentinel.desktop.host import DesktopHost
+from sentinel.security.audit import SQLiteActionAuditRecorder
 from sentinel.security.constants import Permission, Role
 from sentinel.security.production_bootstrap import create_production_security_service
 from sentinel.ui.service import UIService
@@ -21,7 +22,17 @@ def create_desktop_host(
     created. The caller owns starting and stopping the returned host.
     """
     source = os.environ if environ is None else environ
-    security_service = create_production_security_service(source)
+    audit_database = source.get("SENTINEL_AUDIT_DATABASE", "")
+    if not isinstance(audit_database, str) or not audit_database.strip():
+        raise RuntimeError("Desktop startup requires SENTINEL_AUDIT_DATABASE.")
+    if not os.path.isabs(os.path.expanduser(audit_database)):
+        raise RuntimeError("SENTINEL_AUDIT_DATABASE must be an absolute path.")
+
+    audit_recorder = SQLiteActionAuditRecorder(os.path.expanduser(audit_database))
+    security_service = create_production_security_service(
+        source,
+        audit_recorder=audit_recorder,
+    )
     identity = security_service.get_identity("sentinel-production-admin")
     if identity is None:
         raise RuntimeError("Production desktop administrator was not provisioned.")

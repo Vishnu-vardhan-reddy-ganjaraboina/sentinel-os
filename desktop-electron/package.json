@@ -24,7 +24,8 @@
       "main.cjs",
       "preload.cjs",
       "renderer/**",
-      "package.json"
+      "package.json",
+      "trusted-renderer.cjs"
     ],
     "asar": true,
     "win": {

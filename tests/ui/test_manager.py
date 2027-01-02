@@ -451,3 +451,40 @@ def test_removed_view_history_is_not_restored_when_name_is_reused() -> None:
     assert manager.go_back() is home
     with pytest.raises(NoNavigableViewsError):
         manager.go_forward()
+
+def test_removing_first_active_view_preserves_back_fallback() -> None:
+    manager = SentinelUIManager()
+    home = UIView("home")
+    settings = UIView("settings")
+    manager.add_view(home)
+    manager.add_view(settings)
+
+    manager.activate_view("home")
+    manager.remove_view("home")
+
+    assert manager.navigation_state() == {
+        "active_view": None,
+        "history": ["settings"],
+        "history_index": -1,
+    }
+    assert manager.go_back() is settings
+    assert settings.state.value == "active"
+    assert settings.focused is True
+
+
+def test_removing_only_active_view_leaves_no_back_destination() -> None:
+    manager = SentinelUIManager()
+    home = UIView("home")
+    manager.add_view(home)
+    manager.activate_view("home")
+
+    manager.remove_view("home")
+
+    assert manager.navigation_state() == {
+        "active_view": None,
+        "history": [],
+        "history_index": -1,
+    }
+    with pytest.raises(NoNavigableViewsError):
+        manager.go_back()
+

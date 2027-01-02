@@ -486,7 +486,7 @@ function setAuthenticated(value) {
   homeSections.forEach((section) => { section.hidden = !value; });
   if (memoryControls) memoryControls.hidden = true;
   document.querySelectorAll("[data-view]").forEach((item) => { item.disabled = !value; });
-  if (value) setAuthenticated(false);
+  if (value) activateView(location.hash.slice(1) || "home", false);
 }
 loginForm?.addEventListener("submit", async (event) => {
   event.preventDefault();

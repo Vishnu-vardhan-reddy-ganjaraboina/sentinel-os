@@ -1446,6 +1446,8 @@ def test_cancelled_schedule_can_rebind_only_to_finish_pending_cancellation(
 
     # Simulate process restart: bearer tokens are not retained.
     scheduler.shutdown()
+    # Keep the scheduler thread from racing the explicit reconciliation below.
+    monkeypatch.setattr(scheduler, "run_due_once", lambda **_kwargs: 0)
     scheduler.initialize()
     try:
         rebound = scheduler.rebind(

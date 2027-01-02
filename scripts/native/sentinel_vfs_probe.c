@@ -14,9 +14,15 @@ SQLITE_EXTENSION_INIT1
 static sqlite3_vfs sentinel_vfs;
 static int sentinel_vfs_registered = 0;
 
-#ifdef _WIN32
-__declspec(dllexport)
+#if defined(_WIN32)
+#define SENTINEL_EXTENSION_EXPORT __declspec(dllexport)
+#elif defined(__GNUC__) || defined(__clang__)
+#define SENTINEL_EXTENSION_EXPORT __attribute__((visibility("default")))
+#else
+#define SENTINEL_EXTENSION_EXPORT
 #endif
+
+SENTINEL_EXTENSION_EXPORT
 int sqlite3_sentinelvfs_init(
     sqlite3 *db,
     char **error_message,

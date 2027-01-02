@@ -1201,3 +1201,70 @@ def test_owner_import_rejects_non_integer_version_even_when_checksum_is_valid(
     finally:
         source_backend.close()
         destination_backend.close()
+
+
+def test_owner_encrypted_export_import_round_trip(tmp_path):
+    session, _audit, service = _service()
+    source_backend = SQLiteBackend(tmp_path / "encrypted-export-source.sqlite3")
+    destination_backend = SQLiteBackend(
+        tmp_path / "encrypted-export-destination.sqlite3"
+    )
+    source_store = PersistentMemoryStore(source_backend)
+    destination_store = PersistentMemoryStore(destination_backend)
+
+    try:
+        _add_user_memory(
+            source_store, session.identity.id, "encrypted-round-trip", "private-value"
+        )
+        export_path = tmp_path / "encrypted-owner-export.json"
+        service.export_owner(
+            session,
+            source_store,
+            export_path,
+            passphrase="correct horse battery staple",
+        )
+
+        raw = export_path.read_bytes()
+        assert b"private-value" not in raw
+        assert b'"ciphertext"' in raw
+
+        with pytest.raises(ValueError, match="authentication failed"):
+            service.import_owner(
+                session,
+                destination_store,
+                export_path,
+                passphrase="incorrect passphrase",
+            )
+        assert destination_store.list_for_owner(session.identity.id) == []
+
+        assert service.import_owner(
+            session,
+            destination_store,
+            export_path,
+            passphrase="correct horse battery staple",
+        ) == 1
+        imported = destination_store.list_for_owner(session.identity.id)
+        assert [(entry.id, entry.content) for entry in imported] == [
+            ("encrypted-round-trip", {"value": "private-value"})
+        ]
+    finally:
+        source_backend.close()
+        destination_backend.close()
+
+
+def test_owner_encrypted_export_rejects_empty_passphrase_without_publishing(tmp_path):
+    session, _audit, service = _service()
+    backend = SQLiteBackend(tmp_path / "encrypted-export-invalid.sqlite3")
+    store = PersistentMemoryStore(backend)
+    destination = tmp_path / "invalid-passphrase-export.json"
+
+    try:
+        _add_user_memory(store, session.identity.id, "one-record", "private")
+        with pytest.raises(ValueError, match="passphrase length"):
+            service.export_owner(
+                session, store, destination, passphrase=""
+            )
+        assert not destination.exists()
+        assert list(tmp_path.glob(".invalid-passphrase-export.json.*")) == []
+    finally:
+        backend.close()

@@ -20,6 +20,10 @@ if TYPE_CHECKING:
     from sentinel.memory.persistent_store import PersistentMemoryStore
 
 from sentinel.memory.entry import BaseMemoryEntry
+from sentinel.memory.export_crypto import (
+    decrypt_owner_export,
+    encrypt_owner_export,
+)
 from sentinel.memory.ownership import (
     SYSTEM_OWNER_ID,
     MemoryOwnershipStatus,
@@ -995,9 +999,14 @@ class MemoryMaintenanceService:
         store: PersistentMemoryStore,
         destination: str | Path,
         *,
+        passphrase: str | None = None,
         approval: ActionApproval | None = None,
     ) -> Path:
-        """Export only the authenticated owner's assigned memories to JSON."""
+        """Export this owner's assigned memories, optionally encrypted.
+
+        A passphrase requests portable authenticated encryption. Omitting it
+        preserves the version-1 plaintext JSON format for backwards compatibility.
+        """
         from sentinel.memory.persistent_store import PersistentMemoryStore
         if not isinstance(store, PersistentMemoryStore):
             raise TypeError("store must be a PersistentMemoryStore")
@@ -1027,6 +1036,8 @@ class MemoryMaintenanceService:
             staged: Path | None = None
             try:
                 document = self._owner_export_document(owner_id, records)
+                if passphrase is not None:
+                    document = encrypt_owner_export(document, passphrase)
                 staged = self._temporary_path(target)
                 parent_before = target.parent.lstat()
                 if not stat.S_ISDIR(parent_before.st_mode):
@@ -1100,9 +1111,15 @@ class MemoryMaintenanceService:
         store: PersistentMemoryStore,
         source: str | Path,
         *,
+        passphrase: str | None = None,
         approval: ActionApproval | None = None,
     ) -> int:
-        """Validate and atomically import this owner's memories without overwrites."""
+        """Validate and atomically import owner memories without overwrites.
+
+        When passphrase is supplied, the source must be a supported encrypted
+        owner-export envelope. Approval binds to the exact on-disk bytes before
+        decryption.
+        """
         from sentinel.memory.persistent_store import PersistentMemoryStore
         if not isinstance(store, PersistentMemoryStore):
             raise TypeError("store must be a PersistentMemoryStore")
@@ -1127,7 +1144,12 @@ class MemoryMaintenanceService:
                 approval=approval,
             )
             try:
-                entries = self._validate_owner_import(raw, owner_id)
+                plaintext = (
+                    decrypt_owner_export(raw, passphrase)
+                    if passphrase is not None
+                    else raw
+                )
+                entries = self._validate_owner_import(plaintext, owner_id)
                 receipt_key = self._owner_import_receipt_key(fingerprint)
 
                 with store.backend.atomic():

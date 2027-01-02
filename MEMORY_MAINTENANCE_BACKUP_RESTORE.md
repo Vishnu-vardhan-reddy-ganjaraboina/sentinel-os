@@ -43,3 +43,38 @@ unscoped entry points after downstream callers have migrated to
 This increment does not implement in-place restore, pre-restore snapshots,
 export/import, compaction authorization, retention authorization, or migration
 authorization. Those operations remain separate work items.
+
+
+## Owner-scoped memory export and import
+
+The owner-scoped operations are available through `MemoryMaintenanceService`:
+
+- `export_owner(session, store, destination, passphrase=None, approval=None)`
+- `import_owner(session, store, source, passphrase=None, approval=None)`
+
+Without a passphrase, the existing version-1 JSON export remains supported. When a
+passphrase is supplied, the export is wrapped in a version-2 authenticated
+encryption envelope using Fernet with a per-export random salt and
+PBKDF2-HMAC-SHA256 (900,000 iterations). The encrypted envelope authenticates
+its ciphertext; the inner owner export also retains its SHA-256 structural
+integrity check and strict owner/record validation.
+
+The import approval is bound to the exact on-disk encrypted bytes before
+decryption. Import remains atomic: owner records and the idempotency receipt are
+committed inside one storage transaction. Existing owner memory IDs are never
+overwritten. Wrong passphrases, malformed envelopes, tampering, owner mismatch,
+duplicate IDs, and failed validation must leave the destination unchanged.
+
+Example:
+
+```python
+maintenance.export_owner(
+    session, store, "owner-memory.smem", passphrase=export_passphrase
+)
+maintenance.import_owner(
+    session, destination_store, "owner-memory.smem", passphrase=export_passphrase
+)
+```
+
+Treat the passphrase like a recovery secret. Sentinel does not store it in the
+database or export file, and cannot recover an encrypted export if it is lost.

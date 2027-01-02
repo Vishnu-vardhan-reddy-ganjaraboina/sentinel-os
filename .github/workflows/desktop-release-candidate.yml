@@ -1,0 +1,66 @@
+name: Desktop Release Candidate (unsigned)
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "desktop-v*"
+
+permissions:
+  contents: read
+  id-token: write
+  attestations: write
+
+jobs:
+  build:
+    name: Unsigned desktop package (\${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            artifact: windows
+          - os: macos-latest
+            artifact: macos
+          - os: ubuntu-latest
+            artifact: linux
+    runs-on: \${{ matrix.os }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: desktop-electron
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+
+      - name: Install dependencies
+        run: npm install --no-audit --no-fund
+
+      - name: Run desktop security unit tests
+        run: npm test
+
+      - name: Build unsigned packages
+        run: npm run pack
+
+      - name: Generate desktop dependency SBOM
+        run: npm sbom --sbom-format cyclonedx --sbom-file dist/desktop-sbom.cdx.json
+
+      - name: Upload unsigned candidate and SBOM
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: sentinel-desktop-\${{ matrix.artifact }}-unsigned
+          path: desktop-electron/dist/*
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Attest unsigned candidate artifacts
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with:
+          subject-path: desktop-electron/dist/*

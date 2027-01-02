@@ -21,7 +21,50 @@ const views = {
   settings: { title: "Settings", description: "Desktop preferences and trusted local service configuration will be managed here." }
 };
 
-function activateView(name, updateHistory = true) {
+
+// The native desktop host injects this narrow bridge from its trusted preload.
+// Bearer credentials remain in the host process and are never exposed to DOM JS.
+const desktopBridge = window.sentinelDesktop;
+let backendConnected = false;
+
+async function bridgeRequest(method, path, body) {
+  if (!desktopBridge || typeof desktopBridge.request !== "function") {
+    throw new Error("Authenticated desktop service is unavailable.");
+  }
+  const result = await desktopBridge.request({
+    method,
+    path,
+    ...(body === undefined ? {} : { body })
+  });
+  if (!result || typeof result !== "object" || !Number.isInteger(result.status_code)) {
+    throw new Error("Desktop service returned an invalid response.");
+  }
+  if (result.status_code < 200 || result.status_code >= 300) {
+    throw new Error(result.status_code === 401
+      ? "Desktop session expired. Re-authenticate in the trusted host."
+      : "Desktop request was rejected.");
+  }
+  return result.body && typeof result.body === "object" ? result.body.data : null;
+}
+
+async function refreshDesktopState() {
+  if (!desktopBridge || typeof desktopBridge.request !== "function") return;
+  try {
+    const data = await bridgeRequest("GET", "/v1/desktop/navigation");
+    if (data && typeof data.active_view === "string" && Object.hasOwn(views, data.active_view)) {
+      backendConnected = true;
+      activateView(data.active_view, false, false);
+      response.textContent = "Connected to Sentinel's authenticated local desktop service.";
+      const pill = document.querySelector(".preview-pill");
+      if (pill) pill.textContent = "LOCAL SERVICE";
+    }
+  } catch (_error) {
+    backendConnected = false;
+    response.textContent = "Local service unavailable. No command was sent.";
+  }
+}
+
+function activateView(name, updateHistory = true, syncBackend = true) {
   if (!Object.hasOwn(views, name)) name = "home";
   const view = views[name];
   title.textContent = view.title;
@@ -43,6 +86,12 @@ function activateView(name, updateHistory = true) {
     ? "Preview mode — no AI service, microphone, privileged action or system telemetry is connected."
     : "Preview screen — " + view.description;
   if (updateHistory && location.hash !== "#" + name) history.pushState({ view: name }, "", "#" + name);
+  if (syncBackend && backendConnected) {
+    bridgeRequest("POST", "/v1/desktop/navigation", { view: name }).catch(() => {
+      backendConnected = false;
+      response.textContent = "Local service connection lost. Navigation is local-only until reconnected.";
+    });
+  }
 }
 
 document.querySelectorAll("[data-view]").forEach((item) => {
@@ -69,7 +118,9 @@ function submitCommand() {
     commandInput.focus();
     return;
   }
-  response.textContent = "Not sent: Sentinel's authenticated AI service is not connected. Your text remains in this browser preview.";
+  response.textContent = backendConnected
+    ? "The desktop navigation service is connected, but the AI command endpoint is not enabled. Your command was not sent."
+    : "Not sent: Sentinel's authenticated local service is not connected. Your text remains in this browser.";
   commandInput.value = "";
 }
 document.querySelector("#send-command").addEventListener("click", submitCommand);
@@ -84,4 +135,5 @@ function updateClock() {
 }
 updateClock();
 window.setInterval(updateClock, 30000);
-activateView(location.hash.slice(1) || "home", false);
+activateView(location.hash.slice(1) || "home", false, false);
+void refreshDesktopState();

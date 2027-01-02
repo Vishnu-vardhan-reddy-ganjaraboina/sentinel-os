@@ -425,6 +425,9 @@ class DesktopAPIGateway:
         session = self._memory_request_session(request)
         if isinstance(session, APIResponse):
             return session
+        memory_service = self._memory_service
+        if memory_service is None:
+            return self._error(HTTPStatus.NOT_FOUND, "Memory service is unavailable.")
         body: Any = request.body
         if not isinstance(body, dict) or set(body) != {"keyword"}:
             return self._error(
@@ -434,7 +437,7 @@ class DesktopAPIGateway:
         if not isinstance(keyword, str) or not keyword.strip() or len(keyword) > 512:
             return self._error(HTTPStatus.BAD_REQUEST, "Invalid memory search keyword.")
         try:
-            entries = self._memory_service.search_for_session(session, keyword)
+            entries = memory_service.search_for_session(session, keyword)
         except PermissionError:
             return self._error(HTTPStatus.UNAUTHORIZED, "Memory session is invalid.")
         return APIResponse(status_code=HTTPStatus.OK, body={
@@ -446,6 +449,9 @@ class DesktopAPIGateway:
         session = self._memory_request_session(request)
         if isinstance(session, APIResponse):
             return session
+        memory_service = self._memory_service
+        if memory_service is None:
+            return self._error(HTTPStatus.NOT_FOUND, "Memory service is unavailable.")
         body: Any = request.body
         if not isinstance(body, dict) or set(body) != {"id"}:
             return self._error(HTTPStatus.BAD_REQUEST, "Request body must contain id.")
@@ -453,7 +459,7 @@ class DesktopAPIGateway:
         if not isinstance(memory_id, str) or not memory_id.strip():
             return self._error(HTTPStatus.BAD_REQUEST, "Invalid memory ID.")
         try:
-            entry = self._memory_service.get_for_session(session, memory_id)
+            entry = memory_service.get_for_session(session, memory_id)
         except (KeyError, LookupError):
             return self._error(HTTPStatus.NOT_FOUND, "Memory not found.")
         except PermissionError:
@@ -467,6 +473,9 @@ class DesktopAPIGateway:
         session = self._memory_request_session(request)
         if isinstance(session, APIResponse):
             return session
+        memory_service = self._memory_service
+        if memory_service is None:
+            return self._error(HTTPStatus.NOT_FOUND, "Memory service is unavailable.")
         body: Any = request.body
         required = {"id", "content", "importance", "memory_type"}
         if not isinstance(body, dict) or set(body) != required:
@@ -479,7 +488,7 @@ class DesktopAPIGateway:
         ):
             return self._error(HTTPStatus.BAD_REQUEST, "Invalid memory update fields.")
         try:
-            entry = self._memory_service.upsert_for_session(
+            entry = memory_service.upsert_for_session(
                 session, body["id"], body["content"],
                 importance=body["importance"],
                 memory_type=MemoryType(body["memory_type"]),
@@ -497,6 +506,9 @@ class DesktopAPIGateway:
         session = self._memory_request_session(request)
         if isinstance(session, APIResponse):
             return session
+        memory_service = self._memory_service
+        if memory_service is None:
+            return self._error(HTTPStatus.NOT_FOUND, "Memory service is unavailable.")
         body: Any = request.body
         if not isinstance(body, dict) or set(body) != {"id"}:
             return self._error(HTTPStatus.BAD_REQUEST, "Request body must contain id.")
@@ -504,7 +516,7 @@ class DesktopAPIGateway:
         if not isinstance(memory_id, str) or not memory_id.strip():
             return self._error(HTTPStatus.BAD_REQUEST, "Invalid memory ID.")
         try:
-            entry = self._memory_service.delete_for_session(session, memory_id)
+            entry = memory_service.delete_for_session(session, memory_id)
         except (KeyError, LookupError):
             return self._error(HTTPStatus.NOT_FOUND, "Memory not found.")
         except PermissionError:
@@ -515,6 +527,9 @@ class DesktopAPIGateway:
         })
 
     def _voice_body(self, request: Request) -> tuple[str, bytes] | APIResponse:
+        voice_session = self._voice_session
+        if voice_session is None:
+            return self._error(HTTPStatus.NOT_FOUND, "Voice service is unavailable.")
         body: Any = request.body
         if (
             not isinstance(body, dict)
@@ -527,7 +542,7 @@ class DesktopAPIGateway:
                 "Request body must contain language and audio_base64.",
             )
         encoded = body["audio_base64"]
-        max_encoded = ((self._voice_session.max_audio_bytes + 2) // 3) * 4
+        max_encoded = ((voice_session.max_audio_bytes + 2) // 3) * 4
         if not encoded or len(encoded) > max_encoded:
             return self._error(
                 HTTPStatus.BAD_REQUEST,
@@ -537,7 +552,7 @@ class DesktopAPIGateway:
             audio = base64.b64decode(encoded, validate=True)
         except (binascii.Error, ValueError):
             return self._error(HTTPStatus.BAD_REQUEST, "Audio encoding is invalid.")
-        if not audio or len(audio) > self._voice_session.max_audio_bytes:
+        if not audio or len(audio) > voice_session.max_audio_bytes:
             return self._error(
                 HTTPStatus.BAD_REQUEST,
                 "Audio exceeds the configured limit.",

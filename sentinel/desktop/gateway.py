@@ -122,6 +122,9 @@ class DesktopAPIGateway:
         if session is None:
             return self._error(HTTPStatus.UNAUTHORIZED, "Authentication required.")
 
+        if request.path == self.AGENT_RUN_PATH and self._agent_coordinator is None:
+            return self._error(HTTPStatus.NOT_FOUND, "Agent service is unavailable.")
+
         permission = (
             Permission.READ
             if request.method is HTTPMethod.GET

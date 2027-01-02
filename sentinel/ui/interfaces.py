@@ -29,6 +29,19 @@ class View(ABC):
     def state(self) -> ViewState:
         ...
 
+    @property
+    def focused(self) -> bool:
+        """Return whether this view currently owns logical keyboard focus."""
+        return False
+
+    def focus(self) -> None:
+        """Optional focus hook for views without a native focus implementation."""
+        return None
+
+    def blur(self) -> None:
+        """Optional focus-clear hook for views without a native focus implementation."""
+        return None
+
     @abstractmethod
     def show(self) -> None:
         ...

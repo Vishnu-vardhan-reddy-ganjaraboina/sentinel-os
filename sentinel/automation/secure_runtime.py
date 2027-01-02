@@ -19,7 +19,7 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
 from threading import Event, RLock, Thread
-from typing import Any
+from typing import Any, cast
 from uuid import uuid4
 
 from sentinel.execution.constants import TaskStatus
@@ -41,6 +41,7 @@ from sentinel.security.action_policy import (
     ActionType,
     ProposedAction,
 )
+from sentinel.security.audit import SQLiteActionAuditRecorder
 from sentinel.security.identity import SecurityIdentity
 from sentinel.security.service import SecurityService
 
@@ -405,14 +406,13 @@ class SecureWorkflowRuntimeService(Service):
                     raise RuntimeError("workflow service is shutting down.")
                 if self._specs.get((workflow_id, version)) != (identity.id, spec):
                     raise PermissionError("workflow changed before submission.")
-                self._record_event(
+                self._record_event_and_save_run(
                     identity,
                     "workflow.submitted",
                     f"workflow:{workflow_id}@{version}",
                     spec.fingerprint,
-                    run_id,
+                    run,
                 )
-                self._save_run(run)
                 self._active[run_id] = active
                 self._runs[run_id] = run
 
@@ -1121,40 +1121,169 @@ class SecureWorkflowRuntimeService(Service):
             )
             if self._policy is None:
                 raise PermissionError("workflow auditing is unavailable.")
-            self._policy.audit_recorder.record(
-                ActionAuditEvent(
-                    timestamp=updated.updated_at,
-                    principal_id=updated.owner_id,
-                    action_type=ActionType.WORKFLOW.value,
-                    operation=f"workflow.run.{status.value}",
-                    resource=f"run:{run_id}",
-                    action_fingerprint=workflow_fingerprint,
-                    phase=status.value,
-                    allowed=status
-                    not in {
-                        WorkflowRunStatus.FAILED,
-                        WorkflowRunStatus.CANCELLED,
-                    },
-                    correlation_id=run_id,
-                )
+            event = ActionAuditEvent(
+                timestamp=updated.updated_at,
+                principal_id=updated.owner_id,
+                action_type=ActionType.WORKFLOW.value,
+                operation=f"workflow.run.{status.value}",
+                resource=f"run:{run_id}",
+                action_fingerprint=workflow_fingerprint,
+                phase=status.value,
+                allowed=status
+                not in {
+                    WorkflowRunStatus.FAILED,
+                    WorkflowRunStatus.CANCELLED,
+                },
+                correlation_id=run_id,
             )
+            recorder = self._policy.audit_recorder
+            shared_sqlite = (
+                self._database is not None
+                and isinstance(recorder, SQLiteActionAuditRecorder)
+                and recorder.database == self._database
+            )
+            if shared_sqlite:
+                sqlite_recorder = cast(SQLiteActionAuditRecorder, recorder)
+                with closing(self._connect()) as connection:
+                    try:
+                        connection.execute("BEGIN IMMEDIATE")
+                        if not sqlite_recorder.verify_in_transaction(connection):
+                            raise RuntimeError(
+                                "workflow audit chain verification failed."
+                            )
+                        sqlite_recorder.record_in_transaction(connection, event)
+                        connection.execute(
+                            "INSERT INTO workflow_history "
+                            "(run_id, owner_id, operation, resource, "
+                            "fingerprint, created_at) "
+                            "VALUES (?, ?, ?, ?, ?, ?)",
+                            (
+                                run_id,
+                                updated.owner_id,
+                                f"workflow.run.{status.value}",
+                                f"run:{run_id}",
+                                workflow_fingerprint,
+                                updated.updated_at.isoformat(),
+                            ),
+                        )
+                        connection.execute(
+                            "INSERT INTO workflow_runs "
+                            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                            "ON CONFLICT(run_id) DO UPDATE SET status=excluded.status, "
+                            "completed_steps=excluded.completed_steps, "
+                            "updated_at=excluded.updated_at, task_id=excluded.task_id",
+                            (
+                                updated.run_id,
+                                updated.workflow_id,
+                                updated.workflow_version,
+                                updated.owner_id,
+                                updated.status.value,
+                                updated.completed_steps,
+                                updated.created_at.isoformat(),
+                                updated.updated_at.isoformat(),
+                                updated.task_id,
+                            ),
+                        )
+                        connection.commit()
+                    except BaseException:
+                        connection.rollback()
+                        raise
+            else:
+                recorder.record(event)
+                with closing(self._connect()) as connection, connection:
+                    connection.execute(
+                        "INSERT INTO workflow_history "
+                        "(run_id, owner_id, operation, resource, "
+                        "fingerprint, created_at) "
+                        "VALUES (?, ?, ?, ?, ?, ?)",
+                        (
+                            run_id,
+                            updated.owner_id,
+                            f"workflow.run.{status.value}",
+                            f"run:{run_id}",
+                            workflow_fingerprint,
+                            updated.updated_at.isoformat(),
+                        ),
+                    )
+                self._save_run(updated)
             self._runs[run_id] = updated
-        with closing(self._connect()) as connection, connection:
-            connection.execute(
-                "INSERT INTO workflow_history "
-                "(run_id, owner_id, operation, resource, fingerprint, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?)",
-                (
-                    run_id,
-                    updated.owner_id,
-                    f"workflow.run.{status.value}",
-                    f"run:{run_id}",
-                    workflow_fingerprint,
-                    updated.updated_at.isoformat(),
-                ),
-            )
-        self._save_run(updated)
         return updated
+
+    def _record_event_and_save_run(
+        self,
+        identity: SecurityIdentity,
+        operation: str,
+        resource: str,
+        fingerprint: str,
+        run: WorkflowRun,
+    ) -> None:
+        """Persist submission audit, history, and run state as one SQLite unit."""
+        if self._policy is None:
+            raise PermissionError("workflow auditing is unavailable.")
+        event = ActionAuditEvent(
+            timestamp=_utcnow(),
+            principal_id=identity.id,
+            action_type=ActionType.WORKFLOW.value,
+            operation=operation,
+            resource=resource,
+            action_fingerprint=fingerprint,
+            phase="workflow_lifecycle",
+            allowed=True,
+            correlation_id=run.run_id,
+        )
+        recorder = self._policy.audit_recorder
+        shared_sqlite = (
+            self._database is not None
+            and isinstance(recorder, SQLiteActionAuditRecorder)
+            and recorder.database == self._database
+        )
+        if not shared_sqlite:
+            self._record_event(
+                identity, operation, resource, fingerprint, run.run_id
+            )
+            self._save_run(run)
+            return
+        sqlite_recorder = cast(SQLiteActionAuditRecorder, recorder)
+        with closing(self._connect()) as connection:
+            try:
+                connection.execute("BEGIN IMMEDIATE")
+                if not sqlite_recorder.verify_in_transaction(connection):
+                    raise RuntimeError(
+                        "workflow audit chain verification failed."
+                    )
+                sqlite_recorder.record_in_transaction(connection, event)
+                connection.execute(
+                    "INSERT INTO workflow_history "
+                    "(run_id, owner_id, operation, resource, fingerprint, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?)",
+                    (
+                        run.run_id,
+                        identity.id,
+                        operation,
+                        resource,
+                        fingerprint,
+                        _now(),
+                    ),
+                )
+                connection.execute(
+                    "INSERT INTO workflow_runs "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        run.run_id,
+                        run.workflow_id,
+                        run.workflow_version,
+                        run.owner_id,
+                        run.status.value,
+                        run.completed_steps,
+                        run.created_at.isoformat(),
+                        run.updated_at.isoformat(),
+                        run.task_id,
+                    ),
+                )
+                connection.commit()
+            except BaseException:
+                connection.rollback()
+                raise
 
     def _record_event(
         self,
@@ -1177,15 +1306,40 @@ class SecureWorkflowRuntimeService(Service):
             allowed=True,
             correlation_id=run_id or uuid4().hex,
         )
-        self._policy.audit_recorder.record(event)
-        if self._database is not None:
-            with closing(self._connect()) as connection, connection:
-                connection.execute(
-                    "INSERT INTO workflow_history "
-                    "(run_id, owner_id, operation, resource, fingerprint, created_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?)",
-                    (run_id, identity.id, operation, resource, fingerprint, _now()),
-                )
+        recorder = self._policy.audit_recorder
+        shared_sqlite = (
+            self._database is not None
+            and isinstance(recorder, SQLiteActionAuditRecorder)
+            and recorder.database == self._database
+        )
+        if shared_sqlite:
+            sqlite_recorder = cast(SQLiteActionAuditRecorder, recorder)
+            with closing(self._connect()) as connection:
+                try:
+                    connection.execute("BEGIN IMMEDIATE")
+                    sqlite_recorder.record_in_transaction(connection, event)
+                    connection.execute(
+                        "INSERT INTO workflow_history "
+                        "(run_id, owner_id, operation, resource, "
+                        "fingerprint, created_at) "
+                        "VALUES (?, ?, ?, ?, ?, ?)",
+                        (run_id, identity.id, operation, resource, fingerprint, _now()),
+                    )
+                    connection.commit()
+                except BaseException:
+                    connection.rollback()
+                    raise
+        else:
+            recorder.record(event)
+            if self._database is not None:
+                with closing(self._connect()) as connection, connection:
+                    connection.execute(
+                        "INSERT INTO workflow_history "
+                        "(run_id, owner_id, operation, resource, "
+                        "fingerprint, created_at) "
+                        "VALUES (?, ?, ?, ?, ?, ?)",
+                        (run_id, identity.id, operation, resource, fingerprint, _now()),
+                    )
 
 
 def _with_workflow_metadata(

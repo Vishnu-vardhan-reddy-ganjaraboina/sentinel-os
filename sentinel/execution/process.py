@@ -10,7 +10,7 @@ import subprocess
 import threading
 from collections.abc import Collection, Sequence
 from pathlib import Path
-from threading import RLock
+from threading import Condition, RLock
 from typing import Any
 
 from sentinel.execution.constants import (
@@ -20,6 +20,7 @@ from sentinel.execution.constants import (
 )
 from sentinel.execution.exceptions import ProcessError
 from sentinel.execution.invocation import normalize_invocation
+from sentinel.execution.windows_job import WindowsProcessTreeJob
 from sentinel.security.action_policy import (
     ActionApproval,
     ActionPolicy,
@@ -64,7 +65,10 @@ class ProcessManager:
             None if environment_allowlist is None else frozenset(environment_allowlist)
         )
         self._process: subprocess.Popen[str] | None = None
+        self._windows_job: WindowsProcessTreeJob | None = None
         self._lock = RLock()
+        self._outcome_condition = Condition(self._lock)
+        self._termination_lock = threading.Lock()
         self._shutdown = False
         self._stdout = bytearray()
         self._stderr = bytearray()
@@ -74,6 +78,7 @@ class ProcessManager:
         self._identity: SecurityIdentity | None = None
         self._approval: ActionApproval | None = None
         self._outcome_recorded = False
+        self._outcome_recording = False
 
     @property
     def action_policy(self) -> ActionPolicy | None:
@@ -137,6 +142,9 @@ class ProcessManager:
                     raise ProcessError("A process is already running.")
                 self._close_streams(self._process)
                 self._process = None
+                if self._windows_job is not None:
+                    self._windows_job.close()
+                    self._windows_job = None
 
             try:
                 receipt = policy.authorize_and_issue_receipt(
@@ -165,6 +173,7 @@ class ProcessManager:
                     executable=invocation.executable_path,
                     shell=False,
                     start_new_session=(os.name == "posix"),
+                    creationflags=(0x00000004 if os.name == "nt" else 0),
                 )
             except ActionPolicyError:
                 raise
@@ -178,6 +187,27 @@ class ProcessManager:
                 )
                 raise ProcessError("Process could not be started.") from exc
 
+            if os.name == "nt":
+                try:
+                    self._windows_job = WindowsProcessTreeJob(process.pid)
+                except BaseException as exc:
+                    try:
+                        if process.poll() is None:
+                            process.kill()
+                        process.wait()
+                    finally:
+                        self._close_streams(process)
+                    policy.record_outcome(
+                        identity,
+                        action,
+                        succeeded=False,
+                        detail="containment_setup_error",
+                        approval=approval,
+                    )
+                    raise ProcessError(
+                        "Windows process containment could not be established."
+                    ) from exc
+
             self._process = process
             self._stdout = bytearray()
             self._stderr = bytearray()
@@ -186,6 +216,7 @@ class ProcessManager:
             self._approval = approval
             self._action = action
             self._outcome_recorded = False
+            self._outcome_recording = False
             self._readers = [
                 threading.Thread(
                     target=self._drain,
@@ -201,18 +232,65 @@ class ProcessManager:
             try:
                 for reader in self._readers:
                     reader.start()
-            except BaseException:
-                if process.poll() is None:
-                    process.kill()
-                process.wait()
-                self._close_streams(process)
+            except BaseException as exc:
+                # A partially started reader set must not leave the child or
+                # its descendants alive, and the admitted execution must have
+                # a terminal audit outcome. Preserve the startup exception if
+                # any best-effort cleanup or audit operation also fails.
+                cleanup_errors: list[BaseException] = []
+                job = self._windows_job
+                if job is not None:
+                    try:
+                        job.terminate()
+                    except BaseException as cleanup_exc:
+                        cleanup_errors.append(cleanup_exc)
+                else:
+                    try:
+                        self._terminate_process_tree(process)
+                    except BaseException as cleanup_exc:
+                        cleanup_errors.append(cleanup_exc)
+                if cleanup_errors and process.poll() is None:
+                    try:
+                        process.kill()
+                    except BaseException as cleanup_exc:
+                        cleanup_errors.append(cleanup_exc)
+                try:
+                    process.wait()
+                except BaseException as cleanup_exc:
+                    cleanup_errors.append(cleanup_exc)
+                try:
+                    self._close_streams(process)
+                except BaseException as cleanup_exc:
+                    cleanup_errors.append(cleanup_exc)
                 for reader in self._readers:
-                    if reader.is_alive():
-                        reader.join(timeout=2.0)
-                self._process = None
-                self._identity = None
-                self._approval = None
-                self._action = None
+                    try:
+                        if reader.is_alive():
+                            reader.join(timeout=2.0)
+                    except BaseException as cleanup_exc:
+                        cleanup_errors.append(cleanup_exc)
+                try:
+                    self._record_outcome(
+                        succeeded=False,
+                        detail="execution_failed",
+                    )
+                except BaseException as cleanup_exc:
+                    cleanup_errors.append(cleanup_exc)
+                finally:
+                    self._process = None
+                    self._windows_job = None
+                    if job is not None:
+                        try:
+                            job.close()
+                        except BaseException as cleanup_exc:
+                            cleanup_errors.append(cleanup_exc)
+                    self._identity = None
+                    self._approval = None
+                    self._action = None
+                for cleanup_error in cleanup_errors:
+                    exc.add_note(
+                        "Process startup cleanup failed: "
+                        f"{type(cleanup_error).__name__}: {cleanup_error}"
+                    )
                 raise
             return process.pid
 
@@ -261,16 +339,35 @@ class ProcessManager:
         if process is None:
             return
 
-        try:
-            self._terminate_process_tree(process)
-        finally:
+        # Serialize process-tree teardown. Concurrent callers may otherwise
+        # signal a process group after the first caller has already removed it.
+        with self._termination_lock:
             with self._lock:
-                if self._process is process:
-                    self._close_streams(process)
-                    self._process = None
-            for reader in self._readers:
-                reader.join(timeout=2.0)
-            self._record_outcome(succeeded=False, detail="terminated")
+                if self._process is not process:
+                    return
+            try:
+                if os.name == "nt" and self._windows_job is not None:
+                    self._windows_job.terminate()
+                    process.wait()
+                else:
+                    self._terminate_process_tree(process)
+            finally:
+                # A handle-close failure must not skip manager-state cleanup or
+                # outcome recording. Detach the job first so later cleanup
+                # cannot accidentally reuse a partially closed handle.
+                job = self._windows_job
+                self._windows_job = None
+                try:
+                    if job is not None:
+                        job.close()
+                finally:
+                    with self._lock:
+                        if self._process is process:
+                            self._close_streams(process)
+                            self._process = None
+                    for reader in self._readers:
+                        reader.join(timeout=2.0)
+                    self._record_outcome(succeeded=False, detail="terminated")
 
     def read_output(
         self,
@@ -286,7 +383,11 @@ class ProcessManager:
             raise ProcessError("No process has been started.")
 
         try:
-            process.wait()
+            returncode = process.wait()
+            self._record_outcome(
+                succeeded=(returncode == 0),
+                detail=f"exit_code:{returncode}",
+            )
             for reader in self._readers:
                 reader.join(timeout=2.0)
             suffix = "\n[Sentinel: output truncated]" if self._output_truncated else ""
@@ -296,9 +397,13 @@ class ProcessManager:
         finally:
             if process.poll() is not None:
                 with self._lock:
-                    if self._process is process:
+                    outcome_recorded = self._outcome_recorded
+                    if self._process is process and outcome_recorded:
                         self._close_streams(process)
                         self._process = None
+                        if self._windows_job is not None:
+                            self._windows_job.close()
+                            self._windows_job = None
 
     def shutdown(self) -> None:
         """Prevent future starts and clean up any managed process."""
@@ -326,6 +431,9 @@ class ProcessManager:
                     with self._lock:
                         if self._process is process:
                             self._process = None
+                        if self._windows_job is not None:
+                            self._windows_job.close()
+                            self._windows_job = None
             raise
 
     @staticmethod
@@ -349,8 +457,11 @@ class ProcessManager:
             # The leader may exit while descendants retain the process group.
             try:
                 killpg(process.pid, sigkill)
-            except ProcessLookupError:
-                pass
+            except (ProcessLookupError, PermissionError):
+                # A concurrent terminator may have already reaped the group.
+                # Do not suppress permission errors while the leader is alive.
+                if process.poll() is None:
+                    raise
             if process.poll() is None:
                 process.wait()
             return
@@ -396,22 +507,34 @@ class ProcessManager:
             raise PermissionError("Identity does not own the managed process.")
 
     def _record_outcome(self, *, succeeded: bool, detail: str) -> None:
-        with self._lock:
+        with self._outcome_condition:
+            while self._outcome_recording:
+                self._outcome_condition.wait()
             if (
                 self._outcome_recorded
                 or self._action_policy is None
                 or self._action is None
             ):
                 return
-            self._outcome_recorded = True
+            self._outcome_recording = True
             identity = self._identity
             action = self._action
             approval = self._approval
+        try:
+            self._action_policy.record_outcome(
+                identity,
+                action,
+                succeeded=succeeded,
+                detail=detail,
+                approval=approval,
+            )
+        except BaseException:
+            with self._outcome_condition:
+                self._outcome_recording = False
+                self._outcome_condition.notify_all()
+            raise
+        with self._outcome_condition:
+            self._outcome_recorded = True
+            self._outcome_recording = False
             self._approval = None
-        self._action_policy.record_outcome(
-            identity,
-            action,
-            succeeded=succeeded,
-            detail=detail,
-            approval=approval,
-        )
+            self._outcome_condition.notify_all()

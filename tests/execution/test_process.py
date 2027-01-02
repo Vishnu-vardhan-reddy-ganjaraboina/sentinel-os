@@ -37,6 +37,98 @@ def test_process_output_is_bounded() -> None:
         manager.shutdown()
 
 
+def test_read_output_records_outcome_without_prior_wait() -> None:
+    command = [sys.executable, "-c", "print('captured')"]
+    recorder = InMemoryActionAuditRecorder()
+    policy = policy_for(*host_rules(command), audit_recorder=recorder)
+    manager = ProcessManager(action_policy=policy)
+
+    try:
+        manager.start(command, identity=identity)
+        stdout, stderr = manager.read_output(identity=identity)
+
+        assert stdout.strip() == "captured"
+        assert stderr == ""
+        outcomes = [event for event in recorder.events if event.phase == "completed"]
+        assert len(outcomes) == 1
+        assert outcomes[0].detail == "exit_code:0"
+    finally:
+        manager.shutdown()
+
+
+def test_failed_outcome_audit_can_be_retried_after_read_output(
+) -> None:
+    class FailFirstOutcome(InMemoryActionAuditRecorder):
+        def __init__(self) -> None:
+            super().__init__()
+            self.failed = False
+
+        def record(self, event: ActionAuditEvent) -> None:
+            if event.phase == "completed" and not self.failed:
+                self.failed = True
+                raise OSError("audit temporarily unavailable")
+            super().record(event)
+
+    command = [sys.executable, "-c", "print('retryable')"]
+    recorder = FailFirstOutcome()
+    policy = policy_for(*host_rules(command), audit_recorder=recorder)
+    manager = ProcessManager(action_policy=policy)
+
+    try:
+        manager.start(command, identity=identity)
+        with pytest.raises(ActionPolicyError, match="outcome audit recording failed"):
+            manager.read_output(identity=identity)
+
+        assert manager.pid is not None
+        assert manager.is_running is False
+        assert manager.wait(identity=identity) == 0
+        completed = [event for event in recorder.events if event.phase == "completed"]
+        assert len(completed) == 1
+        stdout, _ = manager.read_output(identity=identity)
+        assert stdout.strip() == "retryable"
+    finally:
+        manager.shutdown()
+
+
+def test_concurrent_outcome_recording_waits_for_single_audit_write() -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    class SlowRecorder(InMemoryActionAuditRecorder):
+        def __init__(self) -> None:
+            super().__init__()
+            self.entered = Event()
+            self.release = Event()
+
+        def record(self, event: ActionAuditEvent) -> None:
+            if event.phase == "completed":
+                self.entered.set()
+                assert self.release.wait(timeout=5)
+            super().record(event)
+
+    command = [sys.executable, "-c", "print('once')"]
+    recorder = SlowRecorder()
+    policy = policy_for(*host_rules(command), audit_recorder=recorder)
+    manager = ProcessManager(action_policy=policy)
+    try:
+        manager.start(command, identity=identity)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first = pool.submit(manager.wait, identity=identity)
+            assert recorder.entered.wait(timeout=5)
+            second = pool.submit(
+                manager._record_outcome, succeeded=True, detail="exit_code:0"
+            )
+            recorder.release.set()
+            assert first.result(timeout=5) == 0
+            second.result(timeout=5)
+
+        completed = [event for event in recorder.events if event.phase == "completed"]
+        assert len(completed) == 1
+    finally:
+        recorder.release.set()
+        manager.shutdown()
+
+
 def test_process_start_without_policy_is_rejected() -> None:
     manager = ProcessManager()
 
@@ -87,6 +179,36 @@ def test_execution_start_audit_failure_prevents_process_launch(
     )
     with pytest.raises(ActionPolicyError, match="Execution start audit"):
         manager.start(command, identity=identity)
+
+
+def test_reader_start_failure_terminates_process_and_records_outcome(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    command = [sys.executable, "-c", "import time; time.sleep(30)"]
+    recorder = InMemoryActionAuditRecorder()
+    policy = policy_for(*host_rules(command), audit_recorder=recorder)
+    manager = ProcessManager(action_policy=policy)
+    original_start = __import__("threading").Thread.start
+
+    def fail_reader_start(thread: Any) -> None:
+        if getattr(thread, "_target", None) == manager._drain:
+            raise RuntimeError("reader thread unavailable")
+        original_start(thread)
+
+    monkeypatch.setattr(
+        "sentinel.execution.process.threading.Thread.start", fail_reader_start
+    )
+
+    with pytest.raises(RuntimeError, match="reader thread unavailable"):
+        manager.start(command, identity=identity)
+
+    assert manager.is_running is False
+    assert manager.pid is None
+    assert manager.owner_id is None
+    outcomes = [event for event in recorder.events if event.phase == "failed"]
+    assert len(outcomes) == 1
+    assert outcomes[0].detail == "execution_failed"
+    assert [event.phase for event in recorder.events].count("execution_started") == 1
 
 
 def test_different_identity_cannot_manage_another_owners_process() -> None:
@@ -394,12 +516,51 @@ def test_terminate_kills_descendant_after_parent_exits(tmp_path) -> None:
                 break
             stat_path = f"/proc/{child_pid}/stat"
             if os.path.exists(stat_path):
-                with open(stat_path, encoding="ascii") as stat_file:
-                    state = stat_file.read().split()[2]
+                try:
+                    with open(stat_path, encoding="ascii") as stat_file:
+                        state = stat_file.read().split()[2]
+                except (FileNotFoundError, ProcessLookupError):
+                    break
                 if state == "Z":
                     break
             time.sleep(0.05)
         else:
             pytest.fail("Managed descendant remained alive after termination.")
+    finally:
+        manager.shutdown()
+
+
+
+@pytest.mark.skipif(
+    sys.platform != "win32", reason="Windows Job Object integration test"
+)
+def test_windows_job_terminates_descendant_after_parent_exits(tmp_path) -> None:
+    import ctypes
+    import time
+
+    pid_file = tmp_path / "child.pid"
+    command = [
+        sys.executable,
+        "-c",
+        "import pathlib,subprocess,sys; "
+        "child=subprocess.Popen([sys.executable,'-c','import time;time.sleep(60)']); "
+        f"pathlib.Path({str(pid_file)!r}).write_text(str(child.pid))",
+    ]
+    manager = ProcessManager(action_policy=policy_for(*host_rules(command)))
+    try:
+        manager.start(command, identity=identity)
+        assert manager.wait(identity=identity) == 0
+        child_pid = int(pid_file.read_text(encoding="ascii"))
+        manager.terminate(identity=identity)
+
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            handle = ctypes.windll.kernel32.OpenProcess(0x1000, False, child_pid)
+            if not handle:
+                break
+            ctypes.windll.kernel32.CloseHandle(handle)
+            time.sleep(0.05)
+        else:
+            pytest.fail("Managed Windows descendant remained alive after termination.")
     finally:
         manager.shutdown()

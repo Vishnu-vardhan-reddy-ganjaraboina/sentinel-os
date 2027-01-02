@@ -152,7 +152,7 @@ def _bubblewrap_profile(
 
     # Resolve aliases before rejecting dangerous writable bind destinations.
     cwd = cwd.resolve()
-    if cwd in {Path("/"), Path("/tmp")}:
+    if cwd in {Path("/"), Path("/tmp")}:  # nosec B108 -- reject unsafe writable roots
         raise ProcessError(
             "Bubblewrap worker cwd must not be the filesystem root or /tmp."
         )
@@ -215,13 +215,13 @@ def _bubblewrap_profile(
 
     args = [str(bubblewrap), "--die-with-parent", "--new-session", "--unshare-net"]
     # Establish private /tmp before creating any mount destinations beneath it.
-    args.extend(("--dir", "/tmp", "--tmpfs", "/tmp"))
+    args.extend(("--dir", "/tmp", "--tmpfs", "/tmp"))  # nosec B108 -- private sandbox tmpfs target
     destinations = {destination for _, destination, _ in mounts}
     directories: set[Path] = set()
     for destination in destinations:
         directories.update(destination.parents)
     for directory in sorted(
-        (item for item in directories if item not in {Path("/"), Path("/tmp")}),
+        (item for item in directories if item not in {Path("/"), Path("/tmp")}),  # nosec B108 -- canonical sandbox destination
         key=lambda item: (len(item.parts), str(item)),
     ):
         args.extend(("--dir", str(directory)))
@@ -870,7 +870,9 @@ class IsolatedWorker:
                 raise ProcessError("Worker returned an invalid protocol response.")
             if not response["ok"]:
                 raise ProcessError("Worker execution failed.")
-            result = response.get("result")
+            if "result" not in response:
+                raise ProcessError("Worker returned an invalid protocol response.")
+            result = response["result"]
         except ExecutionTimeoutError:
             policy.record_outcome(
                 identity, action, succeeded=False, detail="timeout", approval=approval
@@ -921,9 +923,9 @@ class IsolatedWorker:
                 if active_error is not None:
                     if termination_failed:
                         _mark_workspace_retention(active_error)
-                    for cleanup_error in cleanup_errors:
+                    for cleanup_detail in cleanup_errors:
                         active_error.add_note(
-                            f"Worker cleanup also failed: {cleanup_error!r}"
+                            f"Worker cleanup also failed: {cleanup_detail!r}"
                         )
                 else:
                     cleanup_failure = ProcessError(
@@ -931,8 +933,8 @@ class IsolatedWorker:
                     )
                     if termination_failed:
                         _mark_workspace_retention(cleanup_failure)
-                    for cleanup_error in cleanup_errors:
-                        cleanup_failure.add_note(repr(cleanup_error))
+                    for cleanup_detail in cleanup_errors:
+                        cleanup_failure.add_note(repr(cleanup_detail))
                     raise cleanup_failure from cleanup_errors[0]
         policy.record_outcome(
             identity, action, succeeded=True, detail="completed", approval=approval
@@ -991,10 +993,14 @@ class IsolatedWorker:
 
         writer = Thread(target=write_request, name="sentinel-worker-stdin", daemon=True)
         reader = Thread(target=drain_output, name="sentinel-worker-stdout", daemon=True)
-        writer.start()
-        reader.start()
+        writer_started = False
+        reader_started = False
         deadline = time.monotonic() + timeout
         try:
+            writer.start()
+            writer_started = True
+            reader.start()
+            reader_started = True
             while process.poll() is None:
                 if cancel_event is not None and cancel_event.is_set():
                     self._terminate(process, job, grace)
@@ -1018,15 +1024,64 @@ class IsolatedWorker:
                 except subprocess.TimeoutExpired:
                     continue
         finally:
+            active_error = sys.exception()
             try:
-                if process.poll() is not None:
+                if process.poll() is not None or not (
+                    writer_started and reader_started
+                ):
                     self._terminate(process, job, grace)
+            except Exception as cleanup_error:
+                if active_error is None:
+                    raise
+                active_error.add_note(
+                    f"Worker termination during I/O cleanup also failed: "
+                    f"{cleanup_error!r}"
+                )
             finally:
-                writer.join(timeout=grace + 1.0)
-                reader.join(timeout=grace + 1.0)
-                if not reader.is_alive():
-                    worker_stdout.close()
-        if reader.is_alive() or writer.is_alive():
+                io_cleanup_errors: list[Exception] = []
+                if writer_started:
+                    try:
+                        writer.join(timeout=grace + 1.0)
+                    except Exception as exc:
+                        io_cleanup_errors.append(exc)
+                else:
+                    try:
+                        if not worker_stdin.closed:
+                            worker_stdin.close()
+                    except Exception as exc:
+                        io_cleanup_errors.append(exc)
+                if reader_started:
+                    try:
+                        reader.join(timeout=grace + 1.0)
+                    except Exception as exc:
+                        io_cleanup_errors.append(exc)
+                else:
+                    try:
+                        if not worker_stdout.closed:
+                            worker_stdout.close()
+                    except Exception as exc:
+                        io_cleanup_errors.append(exc)
+                if reader_started and not reader.is_alive():
+                    try:
+                        worker_stdout.close()
+                    except Exception as exc:
+                        io_cleanup_errors.append(exc)
+                if io_cleanup_errors:
+                    if active_error is not None:
+                        for cleanup_detail in io_cleanup_errors:
+                            active_error.add_note(
+                                f"Worker pipe cleanup also failed: {cleanup_detail!r}"
+                            )
+                    else:
+                        cleanup_failure = ProcessError(
+                            "Worker I/O cleanup failed."
+                        )
+                        for cleanup_detail in io_cleanup_errors:
+                            cleanup_failure.add_note(repr(cleanup_detail))
+                        raise cleanup_failure from io_cleanup_errors[0]
+        if (reader_started and reader.is_alive()) or (
+            writer_started and writer.is_alive()
+        ):
             raise ProcessError("Worker I/O did not stop after process termination.")
         if termination_errors:
             raise ProcessError(
@@ -1123,8 +1178,11 @@ class IsolatedWorker:
         elif os.name == "posix":
             try:
                 getattr(os, "killpg")(process.pid, signal.SIGTERM)  # noqa: B009
-            except ProcessLookupError:
-                pass
+            except (ProcessLookupError, PermissionError):
+                # macOS can report EPERM when the worker leader has exited
+                # and the process group is no longer signalable.
+                if process.poll() is None:
+                    raise
             if process.poll() is None:
                 try:
                     process.wait(timeout=grace)
@@ -1132,8 +1190,11 @@ class IsolatedWorker:
                     pass
             try:
                 getattr(os, "killpg")(process.pid, getattr(signal, "SIGKILL"))  # noqa: B009
-            except ProcessLookupError:
-                pass
+            except (ProcessLookupError, PermissionError):
+                # macOS may deny a second signal after the worker leader has
+                # exited and the process group is no longer signalable.
+                if process.poll() is None:
+                    raise
         elif process.poll() is None:
             process.terminate()
 

@@ -39,3 +39,6 @@ class WindowNotFoundError(UIError):
     """
     Raised when a requested window cannot be found.
     """
+
+class NoNavigableViewsError(UIError):
+    """Raised when keyboard navigation has no registered views to visit."""

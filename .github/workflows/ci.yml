@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'remediation/**', 'features/**']
   pull_request:
   workflow_dispatch:
 
@@ -34,6 +34,9 @@ jobs:
       - name: Install project and development dependencies
         run: python -m pip install -e ".[dev]"
 
+      - name: Probe SQLite runtime VFS compatibility
+        run: python -m scripts.probe_sqlite_vfs_runtime
+
       - name: Install Bubblewrap for Linux isolation tests
         if: runner.os == 'Linux'
         run: |
@@ -47,6 +50,12 @@ jobs:
           python -B -m pytest tests/execution/test_bubblewrap_profile.py::test_bubblewrap_generated_profile_executes_worker_from_readonly_snapshot -q -p no:cacheprovider -p no:cov --junitxml=/tmp/sentinel-bubblewrap.xml
           python -c "import xml.etree.ElementTree as ET; root = ET.parse('/tmp/sentinel-bubblewrap.xml').getroot(); assert not root.findall('.//skipped'), 'Bubblewrap integration was skipped'"
 
+      - name: Require native Linux OFD lock bridge evidence
+        if: runner.os == 'Linux'
+        run: |
+          python -B -m pytest tests/storage/test_native_ofd_lock_probe.py -q -p no:cacheprovider -p no:cov --junitxml=/tmp/sentinel-ofd-native.xml
+          python -c "import xml.etree.ElementTree as ET; root = ET.parse('/tmp/sentinel-ofd-native.xml').getroot(); assert not root.findall('.//skipped'), 'Native OFD bridge tests must not be skipped on Linux'"
+
       - name: Run Ruff
         if: runner.os == 'Linux'
         run: ruff check sentinel tests scripts
@@ -55,5 +64,15 @@ jobs:
         if: runner.os == 'Linux'
         run: mypy sentinel
 
-      - name: Run test suite
-        run: pytest -q
+      - name: Run test suite (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: pytest -x -vv --tb=short --junitxml=pytest-results.xml
+
+      - name: Run test suite (Unix)
+        if: runner.os != 'Windows'
+        run: pytest -q --junitxml=pytest-results.xml
+
+      - name: Publish pytest failure details
+        if: always()
+        run: python scripts/summarize_pytest_junit.py

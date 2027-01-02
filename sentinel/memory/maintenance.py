@@ -7,6 +7,7 @@ import hmac
 import json
 import os
 import sqlite3
+import stat
 import tempfile
 from contextlib import AbstractContextManager
 from datetime import UTC, datetime
@@ -200,11 +201,38 @@ class MemoryMaintenanceService:
 
     @staticmethod
     def _path(value: str | Path, name: str) -> Path:
+        """Build a lexical absolute file path without following reparse points."""
         if not isinstance(value, (str, Path)):
             raise TypeError(f"{name} must be a path")
-        path = Path(value).expanduser().resolve()
+        path = Path(value).expanduser()
+        if not path.is_absolute():
+            path = Path.cwd() / path
+        path = Path(os.path.abspath(path))
         if not path.name or path == path.parent:
             raise ValueError(f"{name} must identify a file")
+
+        current = Path(path.parts[0])
+        reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+        for part in path.parts[1:]:
+            current = current / part
+            try:
+                info = current.lstat()
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                raise ValueError(
+                    f"{name} path contains a component that cannot be inspected"
+                ) from exc
+            if stat.S_ISLNK(info.st_mode) or (
+                getattr(info, "st_file_attributes", 0) & reparse_flag
+            ):
+                raise ValueError(
+                    f"{name} path must not contain symlinks or reparse points"
+                )
+            if current != path and not stat.S_ISDIR(info.st_mode):
+                raise ValueError(
+                    f"{name} path parent components must be directories"
+                )
         return path
 
     @staticmethod
@@ -223,7 +251,7 @@ class MemoryMaintenanceService:
             visited.add(marker)
             database = getattr(backend, "_database", None)
             if isinstance(database, (str, Path)):
-                path = Path(database).expanduser().resolve()
+                path = MemoryMaintenanceService._path(database, "database")
                 if not path.is_file():
                     raise FileNotFoundError(
                         "The underlying SQLite memory database does not exist"
@@ -327,16 +355,42 @@ class MemoryMaintenanceService:
             connection.close()
 
     @staticmethod
-    def _temporary_path(destination: Path) -> Path:
+    def _temporary_path(
+        destination: Path, *, reserve_empty: bool = True
+    ) -> Path:
+        destination = MemoryMaintenanceService._path(destination, "destination")
         destination.parent.mkdir(parents=True, exist_ok=True)
-        descriptor, name = tempfile.mkstemp(
-            prefix=f".{destination.name}.",
-            suffix=".maintenance-tmp",
-            dir=destination.parent,
+        destination = MemoryMaintenanceService._path(destination, "destination")
+        staging_directory = Path(
+            tempfile.mkdtemp(
+                prefix=f".{destination.name}.",
+                suffix=".maintenance-staging",
+                dir=destination.parent,
+            )
         )
-        os.close(descriptor)
-        os.unlink(name)
-        return Path(name)
+        try:
+            descriptor, name = tempfile.mkstemp(
+                prefix="payload-",
+                suffix=".tmp",
+                dir=staging_directory,
+            )
+            # SQLite creates its destination by pathname and requires the
+            # name to be absent. Other callers retain the exclusive file.
+            os.close(descriptor)
+            if not reserve_empty:
+                Path(name).unlink()
+            return Path(name)
+        except Exception:
+            staging_directory.rmdir()
+            raise
+
+    @staticmethod
+    def _cleanup_temporary(staged: Path) -> None:
+        staged.unlink(missing_ok=True)
+        try:
+            staged.parent.rmdir()
+        except OSError:
+            pass
 
     @staticmethod
     def _publish_without_overwrite(staged: Path, destination: Path) -> None:
@@ -355,7 +409,7 @@ class MemoryMaintenanceService:
                 f"Maintenance destination already exists: {destination.name}"
             ) from exc
         finally:
-            staged.unlink(missing_ok=True)
+            MemoryMaintenanceService._cleanup_temporary(staged)
 
     def backup_database(
         self,
@@ -380,13 +434,13 @@ class MemoryMaintenanceService:
             target_fingerprint=self._fingerprint(source, target),
             approval=approval,
         )
-        staged = self._temporary_path(target)
+        staged = self._temporary_path(target, reserve_empty=False)
         try:
             MemoryLifecycle.backup(source, staged)
             self._validate_database(staged)
             self._publish_without_overwrite(staged, target)
         except Exception:
-            staged.unlink(missing_ok=True)
+            self._cleanup_temporary(staged)
             self._authorizer.policy.record_outcome(
                 session.identity,
                 action,
@@ -427,13 +481,12 @@ class MemoryMaintenanceService:
             target_fingerprint=self._fingerprint(source, target),
             approval=approval,
         )
-        staged = self._temporary_path(target)
         try:
-            MemoryLifecycle.restore(source, staged)
-            self._validate_database(staged)
-            self._publish_without_overwrite(staged, target)
+            # MemoryLifecycle.restore already stages, validates, and publishes
+            # atomically without overwriting. Avoid a second staging layer.
+            MemoryLifecycle.restore(source, target)
+            self._validate_database(target)
         except Exception:
-            staged.unlink(missing_ok=True)
             self._authorizer.policy.record_outcome(
                 session.identity,
                 action,
@@ -753,10 +806,59 @@ class MemoryMaintenanceService:
 
     @classmethod
     def _read_owner_import(cls, source: Path) -> tuple[bytes, str]:
-        if not source.is_file():
-            raise FileNotFoundError("Owner memory import file does not exist.")
-        with source.open("rb") as handle:
-            raw = handle.read(cls._OWNER_EXPORT_MAX_BYTES + 1)
+        source = cls._path(source, "source")
+        parent_before = source.parent.lstat()
+        if not stat.S_ISDIR(parent_before.st_mode):
+            raise ValueError("Owner memory import parent must be a directory.")
+        parent_identity = (parent_before.st_dev, parent_before.st_ino)
+        try:
+            before = source.lstat()
+        except FileNotFoundError:
+            raise FileNotFoundError(
+                "Owner memory import file does not exist."
+            ) from None
+        reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+        if stat.S_ISLNK(before.st_mode) or (
+            getattr(before, "st_file_attributes", 0) & reparse_flag
+        ):
+            raise ValueError(
+                "Owner memory import source must not be a symlink or reparse point."
+            )
+        if not stat.S_ISREG(before.st_mode):
+            raise ValueError("Owner memory import source must be a regular file.")
+
+        flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
+        flags |= getattr(os, "O_NOFOLLOW", 0)
+        descriptor = os.open(source, flags)
+        try:
+            opened = os.fstat(descriptor)
+            if (
+                not stat.S_ISREG(opened.st_mode)
+                or (before.st_dev, before.st_ino)
+                != (opened.st_dev, opened.st_ino)
+            ):
+                raise ValueError("Owner memory import source changed while opening.")
+            with os.fdopen(descriptor, "rb", closefd=False) as handle:
+                raw = handle.read(cls._OWNER_EXPORT_MAX_BYTES + 1)
+            after = source.lstat()
+            parent_after = source.parent.lstat()
+            if (
+                stat.S_ISLNK(after.st_mode)
+                or getattr(after, "st_file_attributes", 0) & reparse_flag
+                or (opened.st_dev, opened.st_ino)
+                != (after.st_dev, after.st_ino)
+            ):
+                raise ValueError("Owner memory import source changed while reading.")
+            if (
+                not stat.S_ISDIR(parent_after.st_mode)
+                or (parent_after.st_dev, parent_after.st_ino) != parent_identity
+            ):
+                raise ValueError(
+                    "Owner memory import parent changed while reading."
+                )
+        finally:
+            os.close(descriptor)
+
         if len(raw) > cls._OWNER_EXPORT_MAX_BYTES:
             raise ValueError("Owner memory import exceeds the file size limit.")
         return raw, hashlib.sha256(raw).hexdigest()
@@ -799,6 +901,7 @@ class MemoryMaintenanceService:
             raise ValueError("Unsupported owner memory export format.")
         if (
             isinstance(envelope["version"], bool)
+            or not isinstance(envelope["version"], int)
             or envelope["version"] != cls._OWNER_EXPORT_VERSION
         ):
             raise ValueError("Unsupported owner memory export version.")
@@ -925,14 +1028,29 @@ class MemoryMaintenanceService:
             try:
                 document = self._owner_export_document(owner_id, records)
                 staged = self._temporary_path(target)
-                with staged.open("xb") as handle:
+                parent_before = target.parent.lstat()
+                if not stat.S_ISDIR(parent_before.st_mode):
+                    raise ValueError(
+                        "Owner export destination parent must be a directory."
+                    )
+                parent_identity = (parent_before.st_dev, parent_before.st_ino)
+                with staged.open("wb") as handle:
                     handle.write(document)
                     handle.flush()
                     os.fsync(handle.fileno())
+                target = self._path(target, "destination")
+                parent_after = target.parent.lstat()
+                if (
+                    not stat.S_ISDIR(parent_after.st_mode)
+                    or (parent_after.st_dev, parent_after.st_ino) != parent_identity
+                ):
+                    raise RuntimeError(
+                        "Owner export destination parent changed before publication."
+                    )
                 self._publish_without_overwrite(staged, target)
             except Exception:
                 if staged is not None:
-                    staged.unlink(missing_ok=True)
+                    self._cleanup_temporary(staged)
                 self._authorizer.policy.record_outcome(
                     session.identity, action, succeeded=False,
                     detail="execution_failed", approval=approval,

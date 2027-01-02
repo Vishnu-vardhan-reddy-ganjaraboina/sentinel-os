@@ -28,6 +28,10 @@ sentinel-migrate-operational-db = "sentinel.migrations.legacy_operational:main"
 semantic = [
     "sentence-transformers>=5,<6",
 ]
+voice-offline = [
+    "vosk>=0.3.45,<0.4",
+    "pyttsx3>=2.99,<3",
+]
 dev = [
     "pytest>=9.0",
     "pytest-cov>=7.0",
@@ -35,6 +39,7 @@ dev = [
     "mypy>=1.17",
     "types-jsonschema>=4.25",
     "types-PyYAML>=6.0",
+    "apsw>=3.50.0.0,<4",
 ]
 
 # -------------------------------------------------------------------

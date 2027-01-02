@@ -1,0 +1,51 @@
+{
+  "name": "sentinel-os-desktop",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Sentinel OS native desktop shell",
+  "main": "main.cjs",
+  "scripts": {
+    "start": "electron .",
+    "dist": "electron-builder --dir",
+    "pack": "electron-builder",
+    "test": "node --test test/*.test.cjs"
+  },
+  "devDependencies": {
+    "electron": "41.0.0",
+    "electron-builder": "26.7.0"
+  },
+  "build": {
+    "appId": "org.sentinel.os",
+    "productName": "Sentinel OS",
+    "directories": {
+      "output": "dist"
+    },
+    "files": [
+      "main.cjs",
+      "preload.cjs",
+      "renderer/**",
+      "package.json",
+      "trusted-renderer.cjs",
+      "host-environment.cjs"
+    ],
+    "asar": true,
+    "win": {
+      "target": [
+        "nsis",
+        "zip"
+      ]
+    },
+    "mac": {
+      "target": [
+        "dmg",
+        "zip"
+      ]
+    },
+    "linux": {
+      "target": [
+        "AppImage",
+        "deb"
+      ]
+    }
+  }
+}

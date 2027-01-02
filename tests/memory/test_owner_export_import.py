@@ -1151,3 +1151,53 @@ def test_cross_process_owner_imports_share_database(
 
         result_queue.close()
         result_queue.join_thread()
+
+def test_owner_import_rejects_non_integer_version_even_when_checksum_is_valid(
+    tmp_path,
+):
+    session, _audit, service = _service()
+    source_backend = SQLiteBackend(tmp_path / "version-source.sqlite3")
+    destination_backend = SQLiteBackend(tmp_path / "version-destination.sqlite3")
+    source_store = PersistentMemoryStore(source_backend)
+    destination_store = PersistentMemoryStore(destination_backend)
+
+    try:
+        _add_user_memory(source_store, session.identity.id, "version-1", "private")
+        export_path = tmp_path / "version-export.json"
+        service.export_owner(session, source_store, export_path)
+
+        document = json.loads(export_path.read_text(encoding="utf-8"))
+        body = {key: value for key, value in document.items() if key != "sha256"}
+        body["version"] = 1.0
+        document["version"] = 1.0
+        document["sha256"] = hashlib.sha256(
+            json.dumps(
+                body,
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(",", ":"),
+                allow_nan=False,
+            ).encode("utf-8")
+        ).hexdigest()
+        export_path.write_text(
+            json.dumps(
+                document,
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(",", ":"),
+                allow_nan=False,
+            ),
+            encoding="utf-8",
+        )
+
+        # Exercise the envelope validator directly so this regression test
+        # isolates version typing from approval/fingerprint lifecycle behavior.
+        with pytest.raises(ValueError, match="version"):
+            service._validate_owner_import(
+                export_path.read_bytes(), session.identity.id
+            )
+
+        assert destination_store.list_for_owner(session.identity.id) == []
+    finally:
+        source_backend.close()
+        destination_backend.close()

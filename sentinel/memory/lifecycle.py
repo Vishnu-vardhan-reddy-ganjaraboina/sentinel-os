@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import sqlite3
+import stat
 import tempfile
 import time
 from dataclasses import dataclass
@@ -25,12 +26,70 @@ def _restore_publication_lock(target: Path) -> Lock:
         return lock
 
 
+def _validated_restore_path(value: str | Path, *, allow_missing: bool) -> Path:
+    """Return an absolute lexical path after rejecting symlink/reparse components."""
+    path = Path(value).expanduser()
+    if not path.is_absolute():
+        path = Path.cwd() / path
+    path = Path(os.path.abspath(path))
+    parts = path.parts
+    current = Path(parts[0])
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+    for part in parts[1:]:
+        current = current / part
+        try:
+            info = current.lstat()
+        except FileNotFoundError:
+            if allow_missing:
+                continue
+            raise ValueError(
+                "restore source path contains a missing component"
+            ) from None
+        except OSError as exc:
+            raise ValueError(
+                "restore path contains a component that cannot be inspected"
+            ) from exc
+        if stat.S_ISLNK(info.st_mode) or (
+            getattr(info, "st_file_attributes", 0) & reparse_flag
+        ):
+            raise ValueError(
+                "restore paths must not contain symlinks or reparse points"
+            )
+        if current != path and not stat.S_ISDIR(info.st_mode):
+            raise ValueError("restore path parent components must be directories")
+    return path
+
+
+
+def _regular_file_identity(path: Path, label: str) -> tuple[int, int]:
+    """Return a regular file identity without following the final component."""
+    try:
+        info = path.lstat()
+    except OSError as exc:
+        raise RuntimeError(f"{label} changed or became inaccessible") from exc
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+    if stat.S_ISLNK(info.st_mode) or (
+        getattr(info, "st_file_attributes", 0) & reparse_flag
+    ):
+        raise RuntimeError(f"{label} must not be a symlink or reparse point")
+    if not stat.S_ISREG(info.st_mode):
+        raise RuntimeError(f"{label} must be a regular file")
+    return (info.st_dev, info.st_ino)
+
+
 def _replace_restore_target(temporary: Path, target: Path) -> None:
-    """Publish a restore, retrying transient Windows file-lock errors."""
+    """Atomically publish a restore without replacing an existing target."""
     max_attempts = 8
     for attempt in range(max_attempts):
         try:
-            temporary.replace(target)
+            if os.name == "nt":
+                # Windows rename fails if target exists; replace() would
+                # silently overwrite a file created after our earlier check.
+                os.rename(temporary, target)
+            else:
+                # Hard-link publication is atomic and fails if target exists.
+                os.link(temporary, target)
+                temporary.unlink()
             return
         except OSError as exc:
             winerror = getattr(exc, "winerror", None)
@@ -129,28 +188,100 @@ class MemoryLifecycle:
 
     @staticmethod
     def backup(database: str | Path, destination: str | Path) -> Path:
-        source, target = Path(database).resolve(), Path(destination).resolve()
+        source = _validated_restore_path(database, allow_missing=False)
+        target = _validated_restore_path(destination, allow_missing=True)
         if source == target:
             raise ValueError("backup destination must differ from source")
+        source_identity = _regular_file_identity(source, "Backup source")
+
         target.parent.mkdir(parents=True, exist_ok=True)
-        src = sqlite3.connect(f"{source.as_uri()}?mode=ro", uri=True)
-        dst = sqlite3.connect(target)
+        # Revalidate after directory creation and immediately before SQLite
+        # opens either pathname. This rejects symlink/reparse substitutions
+        # observed during validation; it is not a dirfd-based race guarantee.
+        source = _validated_restore_path(source, allow_missing=False)
+        target = _validated_restore_path(target, allow_missing=True)
+        if _regular_file_identity(source, "Backup source") != source_identity:
+            raise RuntimeError("Backup source changed before SQLite opened it")
+
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target = _validated_restore_path(target, allow_missing=True)
+        descriptor, temporary_name = tempfile.mkstemp(
+            prefix=f".{target.name}.",
+            suffix=".backup-tmp",
+            dir=target.parent,
+        )
+        temporary = Path(temporary_name)
         try:
-            src.backup(dst)
-            if dst.execute("PRAGMA integrity_check").fetchone() != ("ok",):
-                raise RuntimeError("Backup integrity check failed")
+            temporary_info = os.fstat(descriptor)
+            temporary_identity = (
+                temporary_info.st_dev, temporary_info.st_ino
+            )
         finally:
-            dst.close()
-            src.close()
-        return target
+            os.close(descriptor)
+        try:
+            if (
+                _regular_file_identity(temporary, "Backup staging file")
+                != temporary_identity
+            ):
+                raise RuntimeError(
+                    "Backup staging file changed before SQLite opened it"
+                )
+            src = sqlite3.connect(f"{source.as_uri()}?mode=ro", uri=True)
+            try:
+                if _regular_file_identity(source, "Backup source") != source_identity:
+                    raise RuntimeError("Backup source changed while opening SQLite")
+                if (
+                    _regular_file_identity(temporary, "Backup staging file")
+                    != temporary_identity
+                ):
+                    raise RuntimeError(
+                        "Backup staging file changed while opening SQLite"
+                    )
+                dst = sqlite3.connect(temporary)
+                try:
+                    if (
+                        _regular_file_identity(temporary, "Backup staging file")
+                        != temporary_identity
+                    ):
+                        raise RuntimeError(
+                            "Backup staging file changed after SQLite open"
+                        )
+                    src.backup(dst)
+                    if (
+                        _regular_file_identity(source, "Backup source")
+                        != source_identity
+                    ):
+                        raise RuntimeError("Backup source changed during backup")
+                    if dst.execute("PRAGMA integrity_check").fetchone() != ("ok",):
+                        raise RuntimeError("Backup integrity check failed")
+                finally:
+                    dst.close()
+            finally:
+                src.close()
+
+            temporary = _validated_restore_path(temporary, allow_missing=False)
+            if (
+                _regular_file_identity(temporary, "Backup staging file")
+                != temporary_identity
+            ):
+                raise RuntimeError("Backup staging file changed before publication")
+            _replace_restore_target(temporary, target)
+            return target
+        finally:
+            temporary.unlink(missing_ok=True)
 
     @staticmethod
     def restore(backup: str | Path, destination: str | Path) -> Path:
-        source, target = Path(backup).resolve(), Path(destination).resolve()
+        source = _validated_restore_path(backup, allow_missing=False)
+        target = _validated_restore_path(destination, allow_missing=True)
         if not source.is_file() or source == target:
             raise ValueError("backup must exist and differ from restore destination")
+        source_identity = _regular_file_identity(source, "Restore backup")
 
         check = sqlite3.connect(f"{source.as_uri()}?mode=ro", uri=True)
+        if _regular_file_identity(source, "Restore backup") != source_identity:
+            check.close()
+            raise RuntimeError("Restore backup changed while opening SQLite")
         try:
             valid = check.execute("PRAGMA integrity_check").fetchone() == ("ok",)
             tables = {
@@ -159,7 +290,15 @@ class MemoryLifecycle:
                     "SELECT name FROM sqlite_master WHERE type='table'"
                 )
             }
-            if not valid or "storage" not in tables:
+            columns = {
+                row[1]
+                for row in check.execute("PRAGMA table_info(storage)")
+            }
+            if (
+                not valid
+                or "storage" not in tables
+                or not {"key", "value"}.issubset(columns)
+            ):
                 raise RuntimeError(
                     "Backup is not a valid Sentinel SQLite storage database"
                 )
@@ -167,30 +306,87 @@ class MemoryLifecycle:
             check.close()
 
         target.parent.mkdir(parents=True, exist_ok=True)
+        # Recheck after creating missing directories, before staging publication.
+        target = _validated_restore_path(target, allow_missing=True)
+        parent_info = target.parent.lstat()
+        if not stat.S_ISDIR(parent_info.st_mode):
+            raise ValueError("restore destination parent must be a directory")
+        parent_identity = (parent_info.st_dev, parent_info.st_ino)
 
-        # Each restore owns a unique temporary file on the destination filesystem.
-        descriptor, temporary_name = tempfile.mkstemp(
-            prefix=f".{target.name}.",
-            suffix=".restore-tmp",
-            dir=target.parent,
+        # Keep the SQLite staging pathname inside an owner-only directory.
+        # SQLite opens the database by pathname, so retaining only the mkstemp
+        # descriptor would not protect its later pathname-based open.
+        staging_directory = Path(
+            tempfile.mkdtemp(
+                prefix=f".{target.name}.",
+                suffix=".restore-staging",
+                dir=target.parent,
+            )
         )
-        os.close(descriptor)
-        temporary = Path(temporary_name)
+        try:
+            descriptor, temporary_name = tempfile.mkstemp(
+                prefix="database-",
+                suffix=".restore-tmp",
+                dir=staging_directory,
+            )
+            temporary = Path(temporary_name)
+            temporary_info = os.fstat(descriptor)
+            temporary_identity = (temporary_info.st_dev, temporary_info.st_ino)
+            os.close(descriptor)
+        except Exception:
+            staging_directory.rmdir()
+            raise
 
         try:
+            if (
+                _regular_file_identity(temporary, "Restore staging file")
+                != temporary_identity
+            ):
+                raise RuntimeError(
+                    "Restore staging file changed before SQLite opened it"
+                )
+            if _regular_file_identity(source, "Restore backup") != source_identity:
+                raise RuntimeError(
+                    "Restore backup changed before copying"
+                )
             src = sqlite3.connect(f"{source.as_uri()}?mode=ro", uri=True)
             try:
+                if (
+                    _regular_file_identity(source, "Restore backup")
+                    != source_identity
+                ):
+                    raise RuntimeError("Restore backup changed while opening SQLite")
+                if (
+                    _regular_file_identity(temporary, "Restore staging file")
+                    != temporary_identity
+                ):
+                    raise RuntimeError(
+                        "Restore staging file changed before SQLite open"
+                    )
                 dst = sqlite3.connect(temporary)
                 try:
+                    if (
+                        _regular_file_identity(temporary, "Restore staging file")
+                        != temporary_identity
+                    ):
+                        raise RuntimeError(
+                            "Restore staging file changed after SQLite open"
+                        )
                     src.backup(dst)
+                    if (
+                        _regular_file_identity(source, "Restore backup")
+                        != source_identity
+                    ):
+                        raise RuntimeError("Restore backup changed during copy")
                 finally:
                     dst.close()
             finally:
                 src.close()
 
             # Validate the copied database before publishing it.
+            temporary = _validated_restore_path(temporary, allow_missing=False)
             verify = sqlite3.connect(
-                f"{temporary.resolve().as_uri()}?mode=ro", uri=True
+                f"{temporary.as_uri()}?mode=ro", uri=True
             )
             try:
                 valid = verify.execute("PRAGMA integrity_check").fetchone() == ("ok",)
@@ -200,7 +396,15 @@ class MemoryLifecycle:
                         "SELECT name FROM sqlite_master WHERE type='table'"
                     )
                 }
-                if not valid or "storage" not in tables:
+                columns = {
+                    row[1]
+                    for row in verify.execute("PRAGMA table_info(storage)")
+                }
+                if (
+                    not valid
+                    or "storage" not in tables
+                    or not {"key", "value"}.issubset(columns)
+                ):
                     raise RuntimeError(
                         "Restored copy is not a valid Sentinel SQLite storage database"
                     )
@@ -210,10 +414,32 @@ class MemoryLifecycle:
             # Serialize publication to the same destination within this process.
             publication_lock = _restore_publication_lock(target)
             with publication_lock:
+                target = _validated_restore_path(target, allow_missing=True)
+                current_parent = target.parent.lstat()
+                if (
+                    not stat.S_ISDIR(current_parent.st_mode)
+                    or (current_parent.st_dev, current_parent.st_ino)
+                    != parent_identity
+                ):
+                    raise RuntimeError(
+                        "Restore destination parent changed before publication"
+                    )
+                temporary = _validated_restore_path(temporary, allow_missing=False)
+                if (
+                    _regular_file_identity(temporary, "Restore staging file")
+                    != temporary_identity
+                ):
+                    raise RuntimeError(
+                        "Restore staging file changed before publication"
+                    )
                 _replace_restore_target(temporary, target)
             return target
         finally:
             temporary.unlink(missing_ok=True)
+            try:
+                staging_directory.rmdir()
+            except OSError:
+                pass
 
     @staticmethod
     def compact_sqlite(database: str | Path) -> None:
@@ -222,8 +448,17 @@ class MemoryLifecycle:
         This cannot guarantee physical erasure on SSDs, snapshots, backups, or
         copy-on-write filesystems. Use encryption-key destruction for crypto-erasure.
         """
-        connection = sqlite3.connect(Path(database))
+        path = _validated_restore_path(database, allow_missing=False)
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError("SQLite compaction target must be a regular file")
+        identity = (info.st_dev, info.st_ino)
+        connection = sqlite3.connect(path)
         try:
+            current = _validated_restore_path(path, allow_missing=False)
+            current_info = current.lstat()
+            if (current_info.st_dev, current_info.st_ino) != identity:
+                raise RuntimeError("SQLite compaction target changed while connecting")
             connection.execute("PRAGMA secure_delete = ON")
             connection.commit()
             connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")

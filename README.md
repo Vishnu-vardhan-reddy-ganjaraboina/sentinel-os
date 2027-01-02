@@ -60,13 +60,23 @@ Each subsystem has a single responsibility and communicates through well-defined
 
 ## Current Status
 
-Version:
+The repository is in active production-hardening development. Core architecture,
+runtime, storage, plugin execution, security policy, and cross-platform CI
+foundations are implemented to varying degrees. Sentinel is **not yet declared
+production-ready**.
 
-Sentinel OS v0.1
+The current production-readiness audit covers milestones v140–v185 and records
+evidence, remaining blockers, and the distinction between implemented features
+and verified production controls:
 
-Current Phase:
+- [Production-readiness audit v140–v185](docs/production-readiness-audit-v140-v185.md)
+- [Security capability roadmap](docs/security/roadmap.md)
+- [Threat model and known limitations](docs/security/threat-model.md)
+- [Production storage requirements](docs/security/production-storage.md)
 
-Foundation
+Latest audited CI evidence: Ubuntu, Windows, and macOS jobs passed on the
+audited base commit. Passing CI does not by itself establish production
+readiness; unresolved platform security and release requirements remain.
 
 ---
 

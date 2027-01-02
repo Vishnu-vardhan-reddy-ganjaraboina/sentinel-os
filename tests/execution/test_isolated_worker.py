@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import sys
 import time
 from pathlib import Path
 
@@ -91,6 +92,66 @@ def test_worker_enforces_wall_clock_timeout() -> None:
     assert time.monotonic() - started < 5
 
 
+def test_worker_terminates_descendant_after_leader_exits(tmp_path) -> None:
+    worker = make_worker()
+    pid_file = tmp_path / "worker-child.pid"
+
+    assert execute(
+        worker,
+        "tests.execution.worker_fixtures:spawn_child_then_return",
+        str(pid_file),
+        timeout=5.0,
+    ) == "parent-returned"
+
+    child_pid = int(pid_file.read_text(encoding="ascii"))
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline:
+        if os.name == "posix" and Path(f"/proc/{child_pid}/status").exists():
+            status = Path(f"/proc/{child_pid}/status").read_text()
+            state = next(
+                (
+                    line for line in status.splitlines()
+                    if line.startswith("State:")
+                ),
+                "",
+            )
+            if "Z" in state:
+                return
+        elif os.name == "nt":
+            import ctypes
+            from ctypes import wintypes
+
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.OpenProcess.argtypes = [
+                wintypes.DWORD, wintypes.BOOL, wintypes.DWORD
+            ]
+            kernel32.OpenProcess.restype = wintypes.HANDLE
+            kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+            handle = kernel32.OpenProcess(0x1000, False, child_pid)
+            if handle:
+                kernel32.CloseHandle(handle)
+            elif ctypes.get_last_error() == 87:
+                return
+        else:
+            try:
+                os.kill(child_pid, 0)
+            except ProcessLookupError:
+                return
+        time.sleep(0.05)
+
+    if os.name == "posix" and Path(f"/proc/{child_pid}/status").exists():
+        status = Path(f"/proc/{child_pid}/status").read_text()
+        state = next(
+            (line for line in status.splitlines() if line.startswith("State:")),
+            "",
+        )
+        if "Z" in state:
+            return
+    pytest.fail(
+        f"Worker descendant {child_pid} survived leader-exit cleanup"
+    )
+
+
 @pytest.mark.skipif(os.name != "posix", reason="POSIX process-group assertion")
 def test_worker_timeout_terminates_descendant_processes() -> None:
     worker = make_worker()
@@ -108,8 +169,8 @@ def test_worker_timeout_terminates_descendant_processes() -> None:
             child_pid = int(pid_file.read_text()) if pid_file.exists() else None
             pid_file.unlink(missing_ok=True)
         if child_pid is not None:
-            # A terminated orphan may briefly remain as a zombie; it must not
-            # remain running after the worker's process group is killed.
+            # Linux exposes zombie state through procfs. macOS has no procfs,
+            # so poll signal-zero until the orphaned child has been reaped.
             status = Path(f"/proc/{child_pid}/status")
             if status.exists():
                 state = next(
@@ -121,6 +182,19 @@ def test_worker_timeout_terminates_descendant_processes() -> None:
                     "",
                 )
                 assert "Z" in state
+            elif sys.platform == "darwin":
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline:
+                    try:
+                        os.kill(child_pid, 0)
+                    except ProcessLookupError:
+                        break
+                    time.sleep(0.05)
+                else:
+                    pytest.fail(
+                        "Worker descendant "
+                        f"{child_pid} survived process-group termination"
+                    )
 
 
 def test_worker_limits_validate_positive_integers() -> None:
@@ -144,7 +218,10 @@ def test_worker_bounds_raw_stdout_writes() -> None:
     with pytest.raises(ProcessError, match="response exceeded"):
         execute(worker, "tests.execution.worker_fixtures:write_raw_stdout", 5_000_000)
 
-@pytest.mark.skipif(os.name != "posix", reason="POSIX rlimit assertion")
+@pytest.mark.skipif(
+    os.name != "posix" or sys.platform == "darwin",
+    reason="RLIMIT_AS is not enforced on macOS because shared mappings vary",
+)
 def test_worker_applies_os_resource_limits_before_callable() -> None:
     limits = WorkerLimits(
         cpu_seconds=7,
@@ -741,3 +818,300 @@ def test_output_limit_termination_failure_is_reported_without_thread_exception(
             process.stdin.close()
         if process.stdout is not None:
             process.stdout.close()
+
+
+def test_worker_reports_pipe_close_failure_after_success(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    import sentinel.execution.isolated_worker as worker_module
+
+    worker = make_worker()
+
+    class FailingPipe:
+        closed = False
+
+        def close(self) -> None:
+            raise OSError("simulated successful-path pipe close failure")
+
+    class InertThread:
+        def __init__(self, *_args, **_kwargs) -> None:
+            pass
+
+        def start(self) -> None:
+            pass
+
+        def join(self, timeout=None) -> None:
+            pass
+
+        def is_alive(self) -> bool:
+            return False
+
+    process = SimpleNamespace(
+        stdin=FailingPipe(),
+        stdout=FailingPipe(),
+        poll=lambda: 0,
+        pid=12345,
+    )
+    monkeypatch.setattr(worker_module, "Thread", InertThread)
+    monkeypatch.setattr(worker, "_terminate", lambda *_args, **_kwargs: None)
+
+    with pytest.raises(ProcessError, match="Worker I/O cleanup failed") as caught:
+        worker._communicate_bounded(
+            process,
+            b'{"callable":"tests.execution.worker_fixtures:add","args":[1,2],"kwargs":{}}',
+            1024,
+            timeout=3.0,
+            job=None,
+            grace=0.1,
+        )
+
+    assert sum(
+        "successful-path pipe close failure" in note
+        for note in caught.value.__notes__
+    ) == 1
+
+
+def test_worker_preserves_startup_error_when_pipe_close_fails(monkeypatch) -> None:
+    from threading import Thread as RealThread
+    from types import SimpleNamespace
+
+    import sentinel.execution.isolated_worker as worker_module
+
+    worker = make_worker()
+
+    class FailingPipe:
+        closed = False
+
+        def close(self) -> None:
+            raise OSError("simulated pipe close failure")
+
+    class FailingThread(RealThread):
+        def start(self) -> None:
+            raise RuntimeError("original reader startup failure")
+
+    process = SimpleNamespace(
+        stdin=FailingPipe(),
+        stdout=FailingPipe(),
+        poll=lambda: None,
+        pid=12345,
+    )
+    monkeypatch.setattr(worker_module, "Thread", FailingThread)
+    monkeypatch.setattr(worker, "_terminate", lambda *_args, **_kwargs: None)
+
+    with pytest.raises(RuntimeError, match="original reader startup failure") as caught:
+        worker._communicate_bounded(
+            process,
+            b'{"callable":"tests.execution.worker_fixtures:add","args":[1,2],"kwargs":{}}',
+            1024,
+            timeout=3.0,
+            job=None,
+            grace=0.1,
+        )
+
+    notes = caught.value.__notes__
+    assert sum("simulated pipe close failure" in note for note in notes) == 2
+
+
+def test_worker_preserves_thread_start_error_when_termination_fails(
+    monkeypatch,
+) -> None:
+    import subprocess
+    from threading import Thread as RealThread
+
+    import sentinel.execution.isolated_worker as worker_module
+
+    worker = make_worker()
+    process = subprocess.Popen(
+        [sys.executable, "-S", "-c", "import time; time.sleep(30)"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        start_new_session=(os.name == "posix"),
+    )
+
+    class FailingThread(RealThread):
+        def start(self) -> None:
+            raise RuntimeError("original thread startup failure")
+
+    def fail_termination(*_args, **_kwargs) -> None:
+        raise OSError("secondary termination failure")
+
+    monkeypatch.setattr(worker_module, "Thread", FailingThread)
+    monkeypatch.setattr(worker, "_terminate", fail_termination)
+    try:
+        with pytest.raises(
+            RuntimeError, match="original thread startup failure"
+        ) as caught:
+            worker._communicate_bounded(
+                process,
+                b'{"callable":"tests.execution.worker_fixtures:add","args":[1,2],"kwargs":{}}',
+                1024,
+                timeout=3.0,
+                job=None,
+                grace=0.1,
+            )
+        assert any(
+            "secondary termination failure" in note
+            for note in caught.value.__notes__
+        )
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait(timeout=2.0)
+        if process.stdin is not None and not process.stdin.closed:
+            process.stdin.close()
+        if process.stdout is not None and not process.stdout.closed:
+            process.stdout.close()
+
+
+def test_worker_cleans_up_when_stdin_writer_thread_cannot_start(
+    monkeypatch,
+) -> None:
+    import subprocess
+    from threading import Thread as RealThread
+
+    import sentinel.execution.isolated_worker as worker_module
+
+    worker = make_worker()
+    process = subprocess.Popen(
+        [sys.executable, "-S", "-c", "import time; time.sleep(30)"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        start_new_session=(os.name == "posix"),
+    )
+
+    class FailingThread(RealThread):
+        def start(self) -> None:
+            raise RuntimeError("simulated writer thread startup failure")
+
+    monkeypatch.setattr(worker_module, "Thread", FailingThread)
+    try:
+        with pytest.raises(RuntimeError, match="writer thread startup failure"):
+            worker._communicate_bounded(
+                process,
+                b'{"callable":"tests.execution.worker_fixtures:add","args":[1,2],"kwargs":{}}',
+                1024,
+                timeout=3.0,
+                job=None,
+                grace=0.1,
+            )
+        assert process.poll() is not None
+        assert process.stdin is not None and process.stdin.closed
+        assert process.stdout is not None and process.stdout.closed
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait(timeout=2.0)
+        if process.stdin is not None and not process.stdin.closed:
+            process.stdin.close()
+        if process.stdout is not None and not process.stdout.closed:
+            process.stdout.close()
+
+
+def test_worker_cleans_up_when_stdout_reader_thread_cannot_start(
+    monkeypatch,
+) -> None:
+    import subprocess
+    from threading import Thread as RealThread
+
+    import sentinel.execution.isolated_worker as worker_module
+
+    worker = make_worker()
+    process = subprocess.Popen(
+        [sys.executable, "-S", "-c", "import time; time.sleep(30)"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        start_new_session=(os.name == "posix"),
+    )
+    starts = 0
+
+    class FailingSecondThread(RealThread):
+        def start(self) -> None:
+            nonlocal starts
+            starts += 1
+            if starts == 2:
+                raise RuntimeError("simulated reader thread startup failure")
+            super().start()
+
+    monkeypatch.setattr(worker_module, "Thread", FailingSecondThread)
+    try:
+        with pytest.raises(RuntimeError, match="reader thread startup failure"):
+            worker._communicate_bounded(
+                process,
+                b'{"callable":"tests.execution.worker_fixtures:add","args":[1,2],"kwargs":{}}',
+                1024,
+                timeout=3.0,
+                job=None,
+                grace=0.1,
+            )
+        assert process.poll() is not None
+        assert process.stdin is not None and process.stdin.closed
+        assert process.stdout is not None and process.stdout.closed
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait(timeout=2.0)
+        if process.stdin is not None and not process.stdin.closed:
+            process.stdin.close()
+        if process.stdout is not None and not process.stdout.closed:
+            process.stdout.close()
+
+
+def test_worker_handles_child_exit_before_accepting_request() -> None:
+    import subprocess
+
+    worker = make_worker()
+    process = subprocess.Popen(
+        [sys.executable, "-S", "-c", "import os; os._exit(23)"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+    )
+
+    try:
+        output, exceeded = worker._communicate_bounded(
+            process,
+            b'{"callable":"tests.execution.worker_fixtures:add","args":[1,2],"kwargs":{}}',
+            1024,
+            timeout=3.0,
+            job=None,
+            grace=0.1,
+        )
+        assert output == b""
+        assert not exceeded
+        assert process.wait(timeout=2.0) == 23
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait(timeout=2.0)
+        if process.stdin is not None and not process.stdin.closed:
+            process.stdin.close()
+        if process.stdout is not None and not process.stdout.closed:
+            process.stdout.close()
+
+
+def test_worker_rejects_success_response_without_result(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    import sentinel.execution.isolated_worker as worker_module
+
+    worker = make_worker()
+    process = SimpleNamespace(pid=43213)
+    monkeypatch.setattr(
+        worker_module,
+        "os",
+        SimpleNamespace(name="nt", environ=os.environ),
+    )
+    monkeypatch.setattr(worker_module, "_WindowsJob", lambda pid, limits: None)
+    monkeypatch.setattr(worker, "_start_worker", lambda **kwargs: process)
+    monkeypatch.setattr(
+        worker,
+        "_communicate_bounded",
+        lambda *args, **kwargs: (b'{"ok": true}', False),
+    )
+    monkeypatch.setattr(worker, "_terminate", lambda *args, **kwargs: None)
+
+    with pytest.raises(ProcessError, match="invalid protocol response"):
+        execute(worker, "tests.execution.worker_fixtures:add", 1, 2)

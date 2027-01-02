@@ -21,6 +21,7 @@ from sentinel.storage.exceptions import (
     StorageWriteError,
 )
 from sentinel.storage.interfaces import StorageBackend
+from sentinel.storage.path_security import validate_database_parent
 from sentinel.storage.serializers import JsonSerializer
 
 # Backends targeting the same database share a process-wide lock.
@@ -44,9 +45,12 @@ class SQLiteBackend(StorageBackend):
         database: str | Path,
     ) -> None:
         requested_database = Path(database).expanduser()
-        # Resolve trusted parent components, but preserve the final component
-        # so that lstat/O_NOFOLLOW can detect a final-component link.
-        self._database = requested_database.parent.resolve() / requested_database.name
+        # Normalize lexically without following symlinks in parent components.
+        self._database = Path(os.path.abspath(os.fspath(requested_database)))
+        try:
+            validate_database_parent(self._database, require_existing=False)
+        except ValueError as exc:
+            raise StorageConnectionError(str(exc)) from exc
         self._connection: sqlite3.Connection | None = None
         self._connection_identity: tuple[int, int] | None = None
 
@@ -65,6 +69,10 @@ class SQLiteBackend(StorageBackend):
             parents=True,
             exist_ok=True,
         )
+        try:
+            validate_database_parent(self._database, require_existing=True)
+        except ValueError as exc:
+            raise StorageConnectionError(str(exc)) from exc
 
         self.connect()
 
@@ -200,6 +208,13 @@ class SQLiteBackend(StorageBackend):
 
             connection: sqlite3.Connection | None = None
             try:
+                try:
+                    validate_database_parent(
+                        self._database,
+                        require_existing=True,
+                    )
+                except ValueError as exc:
+                    raise StorageConnectionError(str(exc)) from exc
                 identity_before = self._precreate_database_file()
                 connection = sqlite3.connect(
                     self._database,
@@ -207,6 +222,13 @@ class SQLiteBackend(StorageBackend):
                     check_same_thread=False,
                 )
 
+                try:
+                    validate_database_parent(
+                        self._database,
+                        require_existing=True,
+                    )
+                except ValueError as exc:
+                    raise StorageConnectionError(str(exc)) from exc
                 connection.execute(
                     f"PRAGMA busy_timeout = "
                     f"{int(_SQLITE_CONNECT_TIMEOUT_SECONDS * 1000)}"

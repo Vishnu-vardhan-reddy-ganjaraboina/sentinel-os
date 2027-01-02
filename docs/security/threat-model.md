@@ -45,10 +45,12 @@
 |---|---|---|
 | Model or plugin attempts host execution | Deterministic ActionPolicy, no model-origin host execution | Implemented in core policy; read-only preview API added; continue adversarial tests |
 | Child process reads Sentinel secrets | Environment allowlist, no implicit full environment inheritance | Implemented for CommandExecutor and ProcessManager; validate integrations |
-| Child process escapes timeout | Process-group/job containment and descendant cleanup | POSIX process groups added; Windows descendant containment remains incomplete |
+| Child process escapes timeout | Process-group/job containment and descendant cleanup | POSIX process groups and Windows Job Object descendant containment are implemented; continue native integration testing, and note that Job Objects do not provide filesystem or network isolation |
 | Worker reads host files | Minimal filesystem namespace, no host-root bind, no network by default | Bubblewrap profile narrowed; test on supported Linux distributions before claiming sandbox isolation |
+| Worker exceeds its memory budget | Kernel-enforced per-worker memory limit with fail-closed launch and descendant cleanup | Linux `RLIMIT_AS` and Windows Job Object process-memory limit are configured; Darwin skips `RLIMIT_AS` and has no verified equivalent yet |
 | Cross-owner memory access | Resolve owner from validated live session; owner-scoped persistent keys | Store/service support exists; production persistence now requires encrypted SQLite + keyring |
-| Database path confusion | Explicit production environment, rooted paths, atomic file creation and identity checks | Partially implemented; hostile Windows reparse-point/TOCTOU testing remains required |
+| Local desktop IPC impersonation or endpoint replacement | Owner-only Unix socket, peer-UID authentication before frame parsing, strict bounded framing, and inode-checked cleanup | Implemented for Unix-domain transport with Linux/macOS peer-credential checks and cross-platform CI; this is same-UID authentication, not executable identity or confidentiality. Directory ancestry checks reject non-sticky group/other-writable ancestors and require a private final directory, but path-based bind/unlink still has residual TOCTOU exposure against a same-account or privileged adversary; do not claim race-free endpoint creation |
+| Database path confusion | Explicit production environment, rooted paths, atomic file creation and identity checks | Both `SQLiteBackend` and `SQLiteControlAuditStore` perform static symlink/reparse-point rejection and descriptor/path identity checks, but both later call `sqlite3.connect(path)`. They do not close the pathname race between validation and SQLite's own path-based open; a replacement can be opened before the post-connect check detects an identity change. Treat this as detection, not prevention, until a handle-bound/native SQLite VFS or equivalent OS-enforced directory protection is implemented and tested |
 | Audit tampering | Hash chain plus externally anchored signed checkpoints | Local hash chain exists; external anchoring is not implemented |
 | Credential theft | OS keyring, rotation, short-lived sessions, MFA | OS keyring support exists for memory key; full identity MFA/passkeys and rotation lifecycle remain future work |
 | Malicious update or dependency | Pinned actions, dependency review, signed releases, SBOM and provenance | CI scanning exists; signed release/provenance pipeline remains incomplete |
@@ -58,7 +60,14 @@
 - A process running with the same OS account as Sentinel may be able to inspect or
   modify files that the account can access. Application-level permissions do not
   replace OS account isolation.
+- The Unix desktop IPC endpoint authenticates the peer's OS UID only. Another
+  process running as the same UID is within the trust boundary; peer credentials
+  do not establish executable identity. The pathname-based socket setup also
+  cannot eliminate every directory substitution race against that same-UID or
+  privileged adversary. Use a dedicated service account and a protected runtime
+  directory when stronger local isolation is required.
 - A subprocess is not a sandbox merely because it has a timeout or separate PID.
+- Both SQLite storage and control-plane audit connections are reopened by pathname after their preflight file-descriptor checks. A later identity mismatch can reject and close a connection, but cannot prove that the initial SQLite open or initialization did not touch a raced target. Do not claim hostile same-account path-race resistance from the current checks.
 - Bubblewrap is Linux-specific. Windows Job Objects provide resource and process
   lifecycle controls, not filesystem or network isolation by themselves.
 - A local hash chain cannot prove that its newest suffix was not deleted if an

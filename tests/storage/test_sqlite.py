@@ -1,4 +1,6 @@
 import stat
+import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -438,6 +440,56 @@ def test_precreate_rejects_path_descriptor_identity_mismatch(
 
     with pytest.raises(StorageConnectionError, match="path changed while opening"):
         backend._precreate_database_file()
+
+
+def test_rejects_symlinked_database_parent(tmp_path: Path) -> None:
+    real_parent = tmp_path / "real-parent"
+    real_parent.mkdir()
+    linked_parent = tmp_path / "linked-parent"
+    try:
+        linked_parent.symlink_to(real_parent, target_is_directory=True)
+    except (NotImplementedError, OSError):
+        pytest.skip(
+            "Creating directory symlinks requires platform support or privileges"
+        )
+
+    database = linked_parent / "sentinel.sqlite3"
+    with pytest.raises(
+        StorageConnectionError,
+        match="database parent path contains a symlink or reparse point",
+    ):
+        SQLiteBackend(database)
+
+    assert not (real_parent / "sentinel.sqlite3").exists()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows junction integration test")
+def test_rejects_windows_junction_database_parent(tmp_path: Path) -> None:
+    target = tmp_path / "real-parent"
+    target.mkdir()
+    junction = tmp_path / "junction-parent"
+
+    result = subprocess.run(
+        ["cmd.exe", "/c", "mklink", "/J", str(junction), str(target)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if result.returncode != 0:
+        pytest.skip(
+            "Windows junction creation is unavailable: " + result.stderr.strip()
+        )
+
+    junction_stat = junction.lstat()
+    assert getattr(junction_stat, "st_file_attributes", 0) & 0x0400
+
+    with pytest.raises(
+        StorageConnectionError,
+        match="database parent path contains a symlink or reparse point",
+    ):
+        SQLiteBackend(junction / "sentinel.sqlite3")
+
+    assert not (target / "sentinel.sqlite3").exists()
 
 
 def test_database_path_preserves_final_component_before_validation(

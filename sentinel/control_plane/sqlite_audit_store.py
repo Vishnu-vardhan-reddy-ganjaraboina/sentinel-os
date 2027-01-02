@@ -5,7 +5,9 @@ SQLite persistence for Sentinel Control Plane audit events.
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
+import stat
 from collections.abc import Mapping
 from datetime import datetime
 from pathlib import Path
@@ -14,6 +16,7 @@ from threading import RLock
 from sentinel.control_plane.audit import ControlAuditEvent
 from sentinel.control_plane.audit_query import ControlAuditQuery
 from sentinel.control_plane.audit_store import ControlAuditStore
+from sentinel.storage.path_security import validate_database_parent
 
 
 def _to_json_compatible(value: object) -> object:
@@ -38,16 +41,38 @@ class SQLiteControlAuditStore(ControlAuditStore):
     """
 
     def __init__(self, database: str | Path) -> None:
-        self._database = Path(database)
+        self._database = Path(os.path.abspath(os.fspath(Path(database).expanduser())))
         self._connection: sqlite3.Connection | None = None
         self._lock = RLock()
 
-        self._database.parent.mkdir(
-            parents=True,
-            exist_ok=True,
-        )
+        try:
+            validate_database_parent(self._database, require_existing=False)
+            self._database.parent.mkdir(parents=True, exist_ok=True)
+            validate_database_parent(self._database, require_existing=True)
+        except (OSError, ValueError) as exc:
+            raise RuntimeError(
+                f"SQLite audit database parent path is unsafe: {exc}"
+            ) from exc
 
         self.connect()
+
+    def _database_identity(self) -> tuple[int, int] | None:
+        """Reject linked/non-regular database files and return their identity."""
+        try:
+            info = self._database.lstat()
+        except FileNotFoundError:
+            return None
+        attributes = getattr(info, "st_file_attributes", 0)
+        reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+        if stat.S_ISLNK(info.st_mode) or attributes & reparse_flag:
+            raise RuntimeError(
+                "SQLite audit database must not be a symlink or reparse point"
+            )
+        if not stat.S_ISREG(info.st_mode):
+            raise RuntimeError(
+                "SQLite audit database path must be a regular file"
+            )
+        return (info.st_dev, info.st_ino)
 
     def connect(self) -> None:
         """
@@ -57,11 +82,49 @@ class SQLiteControlAuditStore(ControlAuditStore):
             if self._connection is not None:
                 return
 
+            try:
+                validate_database_parent(self._database, require_existing=True)
+            except ValueError as exc:
+                raise RuntimeError(
+                    f"SQLite audit database parent path is unsafe: {exc}"
+                ) from exc
+
+            initial_identity = self._database_identity()
+            flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+            flags |= getattr(os, "O_BINARY", 0)
+            descriptor = os.open(self._database, flags, 0o600)
+            try:
+                opened = os.fstat(descriptor)
+                if not stat.S_ISREG(opened.st_mode):
+                    raise RuntimeError(
+                        "SQLite audit database path must be a regular file"
+                    )
+                descriptor_identity = (opened.st_dev, opened.st_ino)
+                path_identity = self._database_identity()
+                if descriptor_identity != path_identity:
+                    raise RuntimeError(
+                        "SQLite audit database path changed during validation"
+                    )
+                if (
+                    initial_identity is not None
+                    and initial_identity != descriptor_identity
+                ):
+                    raise RuntimeError(
+                        "SQLite audit database path changed during validation"
+                    )
+            finally:
+                os.close(descriptor)
+
             connection = sqlite3.connect(
                 self._database,
                 check_same_thread=False,
             )
             try:
+                if self._database_identity() != descriptor_identity:
+                    raise RuntimeError(
+                        "SQLite audit database path changed during connection"
+                    )
+                validate_database_parent(self._database, require_existing=True)
                 connection.execute(
                     """
                     CREATE TABLE IF NOT EXISTS control_audit_events (

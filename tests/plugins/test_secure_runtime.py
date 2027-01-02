@@ -2433,3 +2433,79 @@ def test_workflow_shutdown_cancels_plugin_worker_and_records_uncertain(
     stopped = workflows.get_run(token, run.run_id)
     assert stopped is not None
     assert stopped.status is WorkflowRunStatus.UNCERTAIN
+
+def test_restart_quarantines_second_persisted_version_of_same_plugin_id() -> None:
+    private_key = Ed25519PrivateKey.generate()
+    public_key = private_key.public_key().public_bytes(
+        serialization.Encoding.Raw,
+        serialization.PublicFormat.Raw,
+    )
+    publisher_trust = PublisherTrustStore(
+        (
+            TrustedPublisherKey(
+                "test-publisher",
+                "duplicate-version-key",
+                public_key,
+                ("secure-test",),
+            ),
+        )
+    )
+    fixture = _build_fixture(
+        publisher_trust_store=publisher_trust,
+        publisher_only=True,
+    )
+    digest = hash_module_source("tests.execution.worker_fixtures")
+    try:
+        first = sign_manifest(
+            PluginManifest(
+                "secure-test",
+                "Secure Test",
+                "1.0.0",
+                {"load": "tests.execution.worker_fixtures:plugin_hook"},
+                hook_hashes={"load": digest},
+            ),
+            publisher_id="test-publisher",
+            key_id="duplicate-version-key",
+            private_key=private_key,
+        )
+        fixture.service.register_manifest(fixture.owner_session.token, first)
+        second = sign_manifest(
+            PluginManifest(
+                "secure-test",
+                "Secure Test",
+                "2.0.0",
+                {"load": "tests.execution.worker_fixtures:plugin_hook"},
+                hook_hashes={"load": digest},
+            ),
+            publisher_id="test-publisher",
+            key_id="duplicate-version-key",
+            private_key=private_key,
+        )
+        fixture.state_store.register(second, fixture.owner_session.identity.id)
+
+        restored = _fresh_service(
+            fixture,
+            publisher_trust_store=publisher_trust,
+        )
+        try:
+            restored.initialize()
+            records = {
+                (record.plugin_id, record.version): record.state
+                for record in fixture.state_store.records()
+            }
+            assert records[("secure-test", "1.0.0")] == PluginState.REGISTERED.value
+            assert records[("secure-test", "2.0.0")] == "invalid"
+            assert restored.health()["restore_errors"] == 1
+            metadata = restored.get_plugin(
+                fixture.owner_session.token,
+                "secure-test",
+            )
+            assert metadata is not None
+            assert metadata.version == "1.0.0"
+        finally:
+            restored.shutdown()
+    finally:
+        fixture.service.shutdown()
+        fixture.temp_directory.cleanup()
+
+

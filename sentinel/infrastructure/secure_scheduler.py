@@ -8,13 +8,17 @@ which creates fresh Task admission for every effectful step.
 from __future__ import annotations
 
 import hashlib
+import logging
+import os
 import sqlite3
+import stat
+import sys
 from collections.abc import Mapping
 from contextlib import closing
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from threading import Event, RLock, Thread, current_thread
+from threading import Event, Lock, RLock, Thread, current_thread
 from uuid import uuid4
 
 from sentinel.automation.secure_runtime import (
@@ -32,6 +36,8 @@ from sentinel.security.action_policy import (
 )
 from sentinel.security.identity import SecurityIdentity
 from sentinel.security.service import SecurityService
+
+_LOGGER = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -73,15 +79,19 @@ class SecureSchedulerRuntimeService(Service):
         self._security = security_service
         self._policy = action_policy
         self._database = (
-            None if database is None else Path(database).expanduser().resolve()
+            None
+            if database is None
+            else self._validated_database_path(database)
         )
         if poll_interval <= 0:
             raise ValueError("poll_interval must be positive.")
         self._poll_interval = poll_interval
         self._lock = RLock()
+        self._reconcile_lock = Lock()
         self._stop = Event()
         self._thread: Thread | None = None
         self._tokens: dict[str, str] = {}
+        self._cancelled_run_ids: set[str] = set()
         self._ensure_store()
 
     def initialize(self) -> None:
@@ -92,7 +102,7 @@ class SecureSchedulerRuntimeService(Service):
             # Never retry an occurrence whose side effect may have started.
             connection.execute(
                 "UPDATE scheduled_occurrences SET status='uncertain' "
-                "WHERE status IN ('running', 'cancel_requested')"
+                "WHERE status='running'"
             )
             connection.execute(
                 "UPDATE scheduled_occurrences SET status='denied' "
@@ -198,8 +208,24 @@ class SecureSchedulerRuntimeService(Service):
         record = self.get(session_token, schedule_id)
         if record is None or record.owner_id != identity.id:
             raise PermissionError("schedule is unavailable to this principal.")
-        if record.status != "needs_rebind":
-            raise ValueError("only a schedule requiring rebind can be rebound.")
+        pending_cancellation = False
+        if record.status == "cancelled":
+            with closing(self._connect()) as connection, connection:
+                pending_cancellation = (
+                    connection.execute(
+                        "SELECT 1 FROM scheduled_occurrences "
+                        "WHERE schedule_id=? AND status='cancel_requested' LIMIT 1",
+                        (schedule_id,),
+                    ).fetchone()
+                    is not None
+                )
+        if record.status != "needs_rebind" and not (
+            record.status == "cancelled" and pending_cancellation
+        ):
+            raise ValueError(
+                "only a schedule requiring rebind or pending cancellation "
+                "can be rebound."
+            )
         fingerprint = self._workflows.workflow_fingerprint(
             session_token, record.workflow_id, record.workflow_version
         )
@@ -211,7 +237,13 @@ class SecureSchedulerRuntimeService(Service):
 
         def bind() -> ScheduleRecord:
             self._record(identity, action, "schedule_rebound")
-            updated_record = self._replace_record(record, status="active")
+            # A cancelled schedule may be rebound solely to finish durable
+            # cancellation requests; it must never become active again.
+            updated_record = (
+                record
+                if record.status == "cancelled"
+                else self._replace_record(record, status="active")
+            )
             self._tokens[schedule_id] = session_token
             return updated_record
 
@@ -369,7 +401,7 @@ class SecureSchedulerRuntimeService(Service):
                         "cancelled",
                         run_id,
                     )
-                self._workflows.dispatch(session_token, run_id)
+                status = self._dispatch_occurrence(session_token, run_id)
             else:
                 receipt = self._policy_required().authorize_and_issue_receipt(
                     identity, action, approval=approval
@@ -404,8 +436,7 @@ class SecureSchedulerRuntimeService(Service):
                         "cancelled",
                         run_id,
                     )
-                self._workflows.dispatch(session_token, run_id)
-            status = "running"
+                status = self._dispatch_occurrence(session_token, run_id)
         except Exception as exc:
             if run_id is not None:
                 try:
@@ -501,7 +532,11 @@ class SecureSchedulerRuntimeService(Service):
                     self._workflows.cancel(token, run.run_id)
                     self._finish_occurrence(occurrence_id, "cancelled", run.run_id)
                     continue
-                self._workflows.dispatch(token, run.run_id)
+                self._finish_occurrence(
+                    occurrence_id,
+                    self._dispatch_occurrence(token, run.run_id),
+                    run.run_id,
+                )
             except ActionPolicyError as exc:
                 if run_id is not None:
                     try:
@@ -545,9 +580,11 @@ class SecureSchedulerRuntimeService(Service):
             try:
                 self.run_due_once()
             except Exception:
-                # The durable occurrence status remains the source of truth;
+                # Keep the durable occurrence status as the source of truth;
                 # never retry an occurrence claimed as running after a crash.
-                pass
+                # Do not hide operational failures: platform-specific scheduler
+                # errors must be visible in service logs for diagnosis.
+                _LOGGER.exception("secure scheduler polling cycle failed")
             self._stop.wait(self._poll_interval)
 
     def _authenticated(self, token: str) -> SecurityIdentity:
@@ -656,10 +693,18 @@ class SecureSchedulerRuntimeService(Service):
             status,
         )
         with closing(self._connect()) as connection, connection:
-            connection.execute(
-                "UPDATE secure_schedules SET status=? WHERE schedule_id=?",
-                (status, record.schedule_id),
+            cursor = connection.execute(
+                "UPDATE secure_schedules SET status=? "
+                "WHERE schedule_id=? AND status=? AND next_run_at=?",
+                (
+                    status,
+                    record.schedule_id,
+                    record.status,
+                    record.next_run_at.isoformat(),
+                ),
             )
+            if cursor.rowcount != 1:
+                raise ValueError("schedule changed before status update.")
             if status == "cancelled":
                 connection.execute(
                     "UPDATE scheduled_occurrences SET status='cancelled' "
@@ -692,19 +737,37 @@ class SecureSchedulerRuntimeService(Service):
             return cursor.rowcount == 1
 
     def _finish_occurrence(
-        self, occurrence_id: str, status: str, run_id: str | None
+        self,
+        occurrence_id: str,
+        status: str,
+        run_id: str | None,
+        *,
+        allow_cancel_requested: bool = False,
     ) -> None:
-        source_statuses = "('claimed', 'running', 'cancel_requested')"
-        if status == "running":
-            # A late dispatch return must not erase cancellation requested by
-            # another thread after the occurrence was bound to its run.
-            source_statuses = "('claimed', 'running')"
         with closing(self._connect()) as connection, connection:
-            connection.execute(
-                "UPDATE scheduled_occurrences SET status=?, run_id=? "
-                f"WHERE occurrence_id=? AND status IN {source_statuses}",
-                (status, run_id, occurrence_id),
-            )
+            if status == "running":
+                # A late dispatch return must not erase cancellation requested
+                # after the occurrence was bound to its run.
+                connection.execute(
+                    "UPDATE scheduled_occurrences SET status=?, run_id=? "
+                    "WHERE occurrence_id=? AND status IN ('claimed', 'running')",
+                    (status, run_id, occurrence_id),
+                )
+            elif status == "uncertain" and not allow_cancel_requested:
+                # Do not overwrite a concurrent cancellation request when a
+                # rejected dispatch cannot establish the workflow outcome.
+                connection.execute(
+                    "UPDATE scheduled_occurrences SET status=?, run_id=? "
+                    "WHERE occurrence_id=? AND status IN ('claimed', 'running')",
+                    (status, run_id, occurrence_id),
+                )
+            else:
+                connection.execute(
+                    "UPDATE scheduled_occurrences SET status=?, run_id=? "
+                    "WHERE occurrence_id=? AND status IN "
+                    "('claimed', 'running', 'cancel_requested')",
+                    (status, run_id, occurrence_id),
+                )
 
     def _admit_occurrence(self, occurrence_id: str, schedule_id: str) -> bool:
         """Check eligibility before preparing a run; dispatch is separately bound."""
@@ -761,76 +824,255 @@ class SecureSchedulerRuntimeService(Service):
             connection.commit()
             return allowed
 
-    def _reconcile_running(self) -> None:
-        with closing(self._connect()) as connection, connection:
-            rows = connection.execute(
-                "SELECT occurrence_id, schedule_id, run_id, status "
-                "FROM scheduled_occurrences "
-                "WHERE status IN ('running', 'cancel_requested') "
-                "AND run_id IS NOT NULL"
-            ).fetchall()
-        terminal = {
+    def _dispatch_occurrence(self, session_token: str, run_id: str) -> str:
+        """Resolve dispatch errors from the workflow's durable lifecycle."""
+        try:
+            if self._workflows.dispatch(session_token, run_id):
+                return "running"
+        except Exception:
+            # Dispatch may fail after the worker has already been admitted.
+            # Never convert that ambiguous outcome into a pre-execution denial.
+            pass
+        try:
+            status = self._workflows.lifecycle_status(run_id)
+        except Exception:
+            return "uncertain"
+        if status is None:
+            return "uncertain"
+        value = status.value
+        if value in {
             "completed",
             "failed",
             "cancelled",
             "uncertain",
             "expired",
             "waiting_for_approval",
-        }
-        for occurrence_id, schedule_id, run_id, status in rows:
-            token = self._tokens.get(str(schedule_id))
-            if status == "cancel_requested" and token is not None:
-                try:
-                    self._workflows.cancel(token, str(run_id))
-                except Exception:
-                    pass
-            run_status = self._workflows.lifecycle_status(str(run_id))
-            if run_status is not None and run_status.value in terminal:
-                self._finish_occurrence(
-                    str(occurrence_id), run_status.value, str(run_id)
-                )
+        }:
+            return value
+        # A rejected or errored dispatch with a non-terminal state (for
+        # example, queued) cannot prove that execution did or did not start.
+        return "uncertain"
+
+    def _reconcile_running(self) -> None:
+        # Only one reconciler may issue cancellation side effects at a time.
+        # Read pending rows after acquiring the lock so a second caller cannot
+        # act on a stale snapshot already completed by the first caller.
+        with self._reconcile_lock:
+            with closing(self._connect()) as connection, connection:
+                rows = connection.execute(
+                    "SELECT occurrence_id, schedule_id, run_id, status "
+                    "FROM scheduled_occurrences "
+                    "WHERE status IN ('running', 'cancel_requested') "
+                    "AND run_id IS NOT NULL"
+                ).fetchall()
+            terminal = {
+                "completed",
+                "failed",
+                "cancelled",
+                "uncertain",
+                "expired",
+                "waiting_for_approval",
+            }
+            for occurrence_id, schedule_id, run_id, status in rows:
+                token = self._tokens.get(str(schedule_id))
+                if status == "cancel_requested" and token is not None:
+                    run_key = str(run_id)
+                    if run_key not in self._cancelled_run_ids:
+                        try:
+                            if self._workflows.cancel(token, run_key):
+                                self._cancelled_run_ids.add(run_key)
+                        except Exception:
+                            pass
+                run_status = self._workflows.lifecycle_status(str(run_id))
+                if run_status is not None and run_status.value in terminal:
+                    self._finish_occurrence(
+                        str(occurrence_id),
+                        run_status.value,
+                        str(run_id),
+                        allow_cancel_requested=True,
+                    )
+                    self._release_cancelled_schedule_token_if_idle(str(schedule_id))
+    
+
+    def _release_cancelled_schedule_token_if_idle(self, schedule_id: str) -> None:
+        """Drop the rebound token when a cancelled schedule has no pending runs."""
+        with closing(self._connect()) as connection, connection:
+            row = connection.execute(
+                "SELECT status FROM secure_schedules WHERE schedule_id=?",
+                (schedule_id,),
+            ).fetchone()
+            if row is None or row[0] != "cancelled":
+                return
+            pending = connection.execute(
+                "SELECT 1 FROM scheduled_occurrences "
+                "WHERE schedule_id=? AND status='cancel_requested' LIMIT 1",
+                (schedule_id,),
+            ).fetchone()
+        if pending is None:
+            self._tokens.pop(schedule_id, None)
 
     def _advance(self, record: ScheduleRecord) -> None:
+        """Advance only the exact active schedule snapshot that was processed.
+
+        The status check, skipped-occurrence claims, and next-run update share
+        one IMMEDIATE transaction. Cancellation therefore cannot commit
+        between a stale status check and insertion of missed occurrences.
+        """
         next_run = record.next_run_at + timedelta(seconds=record.interval_seconds)
         now = _utcnow()
-        # Record each missed interval instead of silently jumping over it.
-        while next_run <= now and (
-            record.expires_at is None or next_run < record.expires_at
-        ):
-            missed_id = hashlib.sha256(
-                f"{record.schedule_id}\0{next_run.isoformat()}".encode()
-            ).hexdigest()
-            skipped_record = replace(record, next_run_at=next_run)
-            if self._claim_occurrence(missed_id, skipped_record, "skipped"):
-                self._record_schedule_status(
-                    skipped_record, missed_id, "schedule_occurrence_skipped"
+        skipped: list[tuple[ScheduleRecord, str]] = []
+        connection = self._connect()
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            current = connection.execute(
+                "SELECT next_run_at, status FROM secure_schedules "
+                "WHERE schedule_id=?",
+                (record.schedule_id,),
+            ).fetchone()
+            if (
+                current is None
+                or current[1] != "active"
+                or current[0] != record.next_run_at.isoformat()
+            ):
+                connection.rollback()
+                return
+
+            # Record each missed interval instead of silently jumping over it.
+            while next_run <= now and (
+                record.expires_at is None or next_run < record.expires_at
+            ):
+                missed_id = hashlib.sha256(
+                    f"{record.schedule_id}\0{next_run.isoformat()}".encode()
+                ).hexdigest()
+                skipped_record = replace(record, next_run_at=next_run)
+                cursor = connection.execute(
+                    "INSERT OR IGNORE INTO scheduled_occurrences "
+                    "(occurrence_id, schedule_id, due_at, status, run_id) "
+                    "VALUES (?, ?, ?, 'skipped', NULL)",
+                    (
+                        missed_id,
+                        record.schedule_id,
+                        next_run.isoformat(),
+                    ),
                 )
-            next_run += timedelta(seconds=record.interval_seconds)
-        with closing(self._connect()) as connection, connection:
+                if cursor.rowcount == 1:
+                    skipped.append((skipped_record, missed_id))
+                next_run += timedelta(seconds=record.interval_seconds)
+
             if record.expires_at is not None and now >= record.expires_at:
-                connection.execute(
+                cursor = connection.execute(
                     "UPDATE secure_schedules SET next_run_at=?, status='expired' "
-                    "WHERE schedule_id=? AND status='active'",
-                    (next_run.isoformat(), record.schedule_id),
+                    "WHERE schedule_id=? AND status='active' AND next_run_at=?",
+                    (
+                        next_run.isoformat(),
+                        record.schedule_id,
+                        record.next_run_at.isoformat(),
+                    ),
                 )
             else:
-                connection.execute(
+                cursor = connection.execute(
                     "UPDATE secure_schedules SET next_run_at=? "
-                    "WHERE schedule_id=? AND status='active'",
-                    (next_run.isoformat(), record.schedule_id),
+                    "WHERE schedule_id=? AND status='active' AND next_run_at=?",
+                    (
+                        next_run.isoformat(),
+                        record.schedule_id,
+                        record.next_run_at.isoformat(),
+                    ),
                 )
+            if cursor.rowcount != 1:
+                connection.rollback()
+                return
+            connection.commit()
+        except BaseException:
+            connection.rollback()
+            raise
+        finally:
+            connection.close()
+
+        # Audit only after the atomic schedule/occurrence transaction commits.
+        for skipped_record, missed_id in skipped:
+            self._record_schedule_status(
+                skipped_record,
+                missed_id,
+                "schedule_occurrence_skipped",
+            )
 
     def _set_status_internal(self, schedule_id: str, status: str) -> None:
         with closing(self._connect()) as connection, connection:
             connection.execute(
-                "UPDATE secure_schedules SET status=? WHERE schedule_id=?",
+                "UPDATE secure_schedules SET status=? "
+                "WHERE schedule_id=? AND status='active'",
                 (status, schedule_id),
             )
+
+    @staticmethod
+    def _validated_database_path(database: str | Path) -> Path:
+        """Return a lexical absolute path without following filesystem links."""
+        if not isinstance(database, (str, Path)):
+            raise TypeError("database must be a path")
+        path = Path(database).expanduser()
+        if not path.is_absolute():
+            path = Path.cwd() / path
+        path = Path(os.path.abspath(path))
+        # macOS exposes /var as a compatibility symlink to /private/var.
+        # tempfile APIs may return /var/folders/... while pathlib resolves
+        # the same directory under /private/var. Normalize only this exact
+        # OS-managed alias; arbitrary symlinked parents remain rejected.
+        if sys.platform == "darwin" and len(path.parts) >= 3:
+            alias = path.parts[1]
+            expected_target = {"var": "private/var", "tmp": "private/tmp"}.get(
+                alias
+            )
+            if expected_target is not None:
+                alias_path = Path("/") / alias
+                try:
+                    alias_info = alias_path.lstat()
+                    alias_target = os.readlink(alias_path)
+                except OSError as exc:
+                    raise ValueError(
+                        "macOS system path alias could not be verified"
+                    ) from exc
+                if (
+                    not stat.S_ISLNK(alias_info.st_mode)
+                    or alias_target != expected_target
+                ):
+                    raise ValueError("macOS system path alias is not trusted")
+                path = Path("/") / expected_target / Path(*path.parts[2:])
+        if not path.name or path == path.parent:
+            raise ValueError("database must identify a file")
+
+        current = Path(path.parts[0])
+        reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+        for part in path.parts[1:]:
+            current = current / part
+            try:
+                info = current.lstat()
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                raise ValueError(
+                    "database path contains a component that cannot be inspected"
+                ) from exc
+            if stat.S_ISLNK(info.st_mode) or (
+                getattr(info, "st_file_attributes", 0) & reparse_flag
+            ):
+                raise ValueError(
+                    "database path must not contain symlinks or reparse points"
+                )
+            if current == path and not stat.S_ISREG(info.st_mode):
+                raise ValueError("database path must identify a regular file")
+            if current != path and not stat.S_ISDIR(info.st_mode):
+                raise ValueError("database path parent components must be directories")
+        return path
 
     def _ensure_store(self) -> None:
         if self._database is None:
             return
+        # Validate before and after creating parents: mkdir must never traverse
+        # an already-present symlink or reparse point in the configured path.
+        self._database = self._validated_database_path(self._database)
         self._database.parent.mkdir(parents=True, exist_ok=True)
+        self._database = self._validated_database_path(self._database)
         with closing(self._connect()) as connection, connection:
             connection.executescript(
                 "CREATE TABLE IF NOT EXISTS secure_schedules ("
@@ -847,7 +1089,54 @@ class SecureSchedulerRuntimeService(Service):
     def _connect(self) -> sqlite3.Connection:
         if self._database is None:
             raise RuntimeError("durable scheduler storage is not configured.")
-        return sqlite3.connect(self._database, timeout=10)
+        try:
+            self._database = self._validated_database_path(self._database)
+            nofollow = getattr(os, "O_NOFOLLOW", 0)
+            binary = getattr(os, "O_BINARY", 0)
+            try:
+                descriptor = os.open(
+                    self._database,
+                    os.O_CREAT | os.O_EXCL | os.O_RDWR | nofollow | binary,
+                    0o600,
+                )
+            except FileExistsError:
+                descriptor = os.open(
+                    self._database,
+                    os.O_RDONLY | nofollow | binary,
+                )
+            try:
+                descriptor_stat = os.fstat(descriptor)
+                if not stat.S_ISREG(descriptor_stat.st_mode):
+                    raise ValueError("scheduler database is not a regular file")
+                identity_before = (descriptor_stat.st_dev, descriptor_stat.st_ino)
+                path_stat = self._database.lstat()
+                if stat.S_ISLNK(path_stat.st_mode) or (
+                    getattr(path_stat, "st_file_attributes", 0)
+                    & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+                ):
+                    raise ValueError("scheduler database path is a link")
+                if (path_stat.st_dev, path_stat.st_ino) != identity_before:
+                    raise ValueError("scheduler database identity changed")
+            finally:
+                os.close(descriptor)
+            connection = sqlite3.connect(self._database, timeout=10)
+        except (OSError, ValueError) as exc:
+            raise RuntimeError(
+                "Scheduler database path could not be opened safely."
+            ) from exc
+
+        try:
+            self._database = self._validated_database_path(self._database)
+            after = self._database.lstat()
+            identity_after = (after.st_dev, after.st_ino)
+            if identity_after != identity_before:
+                raise RuntimeError(
+                    "Scheduler database path changed while opening the file."
+                )
+        except (OSError, ValueError, RuntimeError):
+            connection.close()
+            raise
+        return connection
 
 
 def _schedule_from_row(row: tuple[object, ...]) -> ScheduleRecord:

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import os
+import shutil
 import sqlite3
 
 import pytest
@@ -240,3 +242,155 @@ def test_compaction_failure_records_failed_outcome(tmp_path):
 
     assert audit.events[-1].phase == "failed"
     assert audit.events[-1].allowed is True
+
+
+
+def test_maintenance_path_rejects_symlink_file(tmp_path):
+    target = tmp_path / "real-export.json"
+    target.write_text("{}", encoding="utf-8")
+    link = tmp_path / "linked-export.json"
+    try:
+        link.symlink_to(target)
+    except (OSError, NotImplementedError):
+        pytest.skip("Symlink creation is unavailable")
+
+    with pytest.raises(ValueError, match="symlinks or reparse points"):
+        MemoryMaintenanceService._path(link, "source")
+
+
+def test_maintenance_path_rejects_symlink_parent(tmp_path):
+    real_parent = tmp_path / "real-parent"
+    real_parent.mkdir()
+    linked_parent = tmp_path / "linked-parent"
+    try:
+        linked_parent.symlink_to(real_parent, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pytest.skip("Directory symlink creation is unavailable")
+
+    with pytest.raises(ValueError, match="symlinks or reparse points"):
+        MemoryMaintenanceService._path(
+            linked_parent / "export.json", "destination"
+        )
+
+
+
+def test_maintenance_path_rejects_non_directory_parent(tmp_path):
+    parent_file = tmp_path / "not-a-directory"
+    parent_file.write_text("keep", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="parent components must be directories"):
+        MemoryMaintenanceService._path(parent_file / "export.json", "destination")
+
+    assert parent_file.read_text(encoding="utf-8") == "keep"
+
+
+def test_maintenance_temporary_path_keeps_exclusive_file(tmp_path):
+    destination = tmp_path / "export.json"
+
+    staged = MemoryMaintenanceService._temporary_path(destination)
+
+    try:
+        assert staged.parent.parent == destination.parent
+        assert staged.parent.is_dir()
+        assert staged.is_file()
+        staged.write_bytes(b"staged content")
+
+        MemoryMaintenanceService._publish_without_overwrite(
+            staged, destination
+        )
+
+        assert destination.read_bytes() == b"staged content"
+        assert not staged.exists()
+    finally:
+        staged.unlink(missing_ok=True)
+
+
+def test_owner_import_rejects_symlink_source(tmp_path):
+    source = tmp_path / "owner-export.json"
+    linked = tmp_path / "linked-export.json"
+    source.write_text("{}", encoding="utf-8")
+    try:
+        linked.symlink_to(source)
+    except (OSError, NotImplementedError):
+        pytest.skip("Symlink creation is unavailable")
+
+    with pytest.raises(ValueError, match="symlinks or reparse points"):
+        MemoryMaintenanceService._read_owner_import(linked)
+
+
+@pytest.mark.skipif(
+    __import__("os").name == "nt", reason="Windows locks open source files"
+)
+def test_owner_import_detects_parent_replacement_while_reading(
+    tmp_path, monkeypatch
+):
+    import os
+
+    parent = tmp_path / "imports"
+    moved_parent = tmp_path / "imports-original"
+    parent.mkdir()
+    source = parent / "owner-export.json"
+    source.write_text("{}", encoding="utf-8")
+    original_fdopen = os.fdopen
+    replaced = False
+
+    def replace_parent_after_open(descriptor, *args, **kwargs):
+        nonlocal replaced
+        handle = original_fdopen(descriptor, *args, **kwargs)
+        if not replaced:
+            parent.rename(moved_parent)
+            parent.mkdir()
+            (moved_parent / source.name).rename(source)
+            replaced = True
+        return handle
+
+    monkeypatch.setattr(os, "fdopen", replace_parent_after_open)
+    with pytest.raises(ValueError, match="parent changed while reading"):
+        MemoryMaintenanceService._read_owner_import(source)
+
+    assert replaced
+    assert source.read_text(encoding="utf-8") == "{}"
+    assert os.path.isdir(parent)
+
+
+@pytest.mark.skipif(
+    os.name == "nt",
+    reason="Windows prevents renaming an open staging directory",
+)
+def test_owner_export_rejects_destination_parent_replacement(
+    tmp_path, monkeypatch
+):
+    import os
+
+    _security, _identity, session, _audit, service = _service()
+    backend = SQLiteBackend(tmp_path / "memory.db")
+    store = PersistentMemoryStore(backend)
+    store.add(BaseMemoryEntry("export-parent-test", "secret"))
+    parent = tmp_path / "exports"
+    moved_parent = tmp_path / "exports-original"
+    parent.mkdir()
+    real_fsync = os.fsync
+    replaced = False
+
+    def replace_parent_after_flush(descriptor):
+        nonlocal replaced
+        result = real_fsync(descriptor)
+        if not replaced:
+            parent.rename(moved_parent)
+            parent.mkdir()
+            replaced = True
+        return result
+
+    monkeypatch.setattr(os, "fsync", replace_parent_after_flush)
+    with pytest.raises(
+        RuntimeError, match="Owner export destination parent changed"
+    ):
+        service.export_owner(session, store, parent / "owner.json")
+
+    assert replaced
+    assert list(parent.iterdir()) == []
+    assert not (moved_parent / "owner.json").exists()
+    # The parent was deliberately moved after the staging file was opened;
+    # remove the detached private staging directory left under the moved path.
+    shutil.rmtree(moved_parent)
+    backend.close()

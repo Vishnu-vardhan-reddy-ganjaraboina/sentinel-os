@@ -168,6 +168,10 @@ class CommandExecutor:
         captured: dict[str, bytearray] = {"stdout": bytearray(), "stderr": bytearray()}
         truncated = {"stdout": False, "stderr": False}
         readers: list[threading.Thread] = []
+        reader_errors: list[BaseException] = []
+        execution_started = False
+        outcome_recorded = False
+        terminal_outcome: tuple[bool, str] | None = None
         try:
             try:
                 policy.consume_receipt(
@@ -182,6 +186,7 @@ class CommandExecutor:
                     action,
                     approval=approval,
                 )
+                execution_started = True
                 process = subprocess.Popen(
                     list(invocation.argv),
                     stdout=subprocess.PIPE,
@@ -205,15 +210,18 @@ class CommandExecutor:
                     key: str = name,
                     source: Any = stream,
                 ) -> None:
-                    while True:
-                        chunk = source.read(8192)
-                        if not chunk:
-                            break
-                        remaining = max_output_bytes - len(captured[key])
-                        if remaining > 0:
-                            captured[key].extend(chunk[:remaining])
-                        if len(chunk) > remaining:
-                            truncated[key] = True
+                    try:
+                        while True:
+                            chunk = source.read(8192)
+                            if not chunk:
+                                break
+                            remaining = max_output_bytes - len(captured[key])
+                            if remaining > 0:
+                                captured[key].extend(chunk[:remaining])
+                            if len(chunk) > remaining:
+                                truncated[key] = True
+                    except BaseException as exc:
+                        reader_errors.append(exc)
 
                 reader = threading.Thread(target=drain, daemon=True)
                 readers.append(reader)
@@ -224,6 +232,7 @@ class CommandExecutor:
                 _terminate_process_tree(process)
                 for reader in readers:
                     reader.join(timeout=2.0)
+                terminal_outcome = (False, "timeout")
                 policy.record_outcome(
                     identity,
                     action,
@@ -231,11 +240,16 @@ class CommandExecutor:
                     detail="timeout",
                     approval=approval,
                 )
+                outcome_recorded = True
                 raise ExecutionTimeoutError(
                     f"Command timed out after {timeout} seconds."
                 ) from None
             for reader in readers:
                 reader.join(timeout=2.0)
+            if reader_errors:
+                raise CommandError(
+                    "Command output reader failed; output is incomplete."
+                ) from reader_errors[0]
             if any(reader.is_alive() for reader in readers):
                 if os.name == "posix":
                     _terminate_process_tree(process)
@@ -256,6 +270,7 @@ class CommandExecutor:
                 stdout += "\n[Sentinel: output truncated]"
             if truncated["stderr"]:
                 stderr += "\n[Sentinel: output truncated]"
+            terminal_outcome = (returncode == 0, f"exit_code:{returncode}")
             policy.record_outcome(
                 identity,
                 action,
@@ -263,28 +278,104 @@ class CommandExecutor:
                 detail=f"exit_code:{returncode}",
                 approval=approval,
             )
+            outcome_recorded = True
         except subprocess.TimeoutExpired:
             raise ExecutionTimeoutError(
                 f"Command timed out after {timeout} seconds."
             ) from None
-        except ActionPolicyError:
+        except ActionPolicyError as primary_exc:
+            if execution_started and not outcome_recorded:
+                try:
+                    succeeded, detail = terminal_outcome or (
+                        False,
+                        "execution_failed",
+                    )
+                    policy.record_outcome(
+                        identity,
+                        action,
+                        succeeded=succeeded,
+                        detail=detail,
+                        approval=approval,
+                    )
+                    outcome_recorded = True
+                except BaseException as audit_exc:
+                    if hasattr(primary_exc, "add_note"):
+                        primary_exc.add_note(
+                            f"Command failure audit retry also failed: "
+                            f"{audit_exc!r}"
+                        )
+            raise
+        except PermissionError:
             raise
         except OSError as exc:
+            cleanup_error: BaseException | None = None
             if process is not None:
-                _terminate_process_tree(process)
-            policy.record_outcome(
-                identity,
-                action,
-                succeeded=False,
-                detail="launch_error",
-                approval=approval,
-            )
-            raise CommandError("Command could not be started.") from exc
-        except BaseException:
+                try:
+                    _terminate_process_tree(process)
+                except BaseException as cleanup_exc:
+                    cleanup_error = cleanup_exc
+            if execution_started and not outcome_recorded:
+                try:
+                    policy.record_outcome(
+                        identity,
+                        action,
+                        succeeded=False,
+                        detail=(
+                            "execution_failed"
+                            if process is not None
+                            else "launch_error"
+                        ),
+                        approval=approval,
+                    )
+                    outcome_recorded = True
+                except BaseException as audit_exc:
+                    if cleanup_error is None:
+                        cleanup_error = audit_exc
+            command_error = CommandError("Command could not be started.")
+            if cleanup_error is not None and hasattr(command_error, "add_note"):
+                command_error.add_note(
+                    f"Command cleanup or failure audit also failed: "
+                    f"{cleanup_error!r}"
+                )
+            raise command_error from exc
+        except BaseException as primary_exc:
+            failure_failure_cleanup_error: BaseException | None = None
             if process is not None:
-                _terminate_process_tree(process)
+                try:
+                    _terminate_process_tree(process)
+                except BaseException as exc:
+                    failure_failure_cleanup_error = exc
             for reader in readers:
-                reader.join(timeout=2.0)
+                try:
+                    reader.join(timeout=2.0)
+                except BaseException as exc:
+                    if failure_failure_cleanup_error is None:
+                        failure_failure_cleanup_error = exc
+            if execution_started and not outcome_recorded:
+                try:
+                    succeeded, detail = terminal_outcome or (
+                        False,
+                        "execution_failed",
+                    )
+                    policy.record_outcome(
+                        identity,
+                        action,
+                        succeeded=succeeded,
+                        detail=detail,
+                        approval=approval,
+                    )
+                    outcome_recorded = True
+                except BaseException as exc:
+                    if failure_failure_cleanup_error is None:
+                        failure_failure_cleanup_error = exc
+            if failure_failure_cleanup_error is not None:
+                # Preserve the primary execution failure while retaining cleanup
+                # and audit diagnostics for callers.
+                if hasattr(primary_exc, "add_note"):
+                    primary_exc.add_note(
+                        f"Command cleanup or failure audit also failed: "
+                        f"{failure_failure_cleanup_error!r}"
+                    )
             raise
         finally:
             if process is not None:

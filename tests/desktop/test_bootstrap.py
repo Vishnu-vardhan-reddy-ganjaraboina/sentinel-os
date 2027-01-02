@@ -5,6 +5,8 @@ import os
 import pytest
 
 from sentinel.desktop.bootstrap import create_desktop_host
+from sentinel.security.constants import Permission
+from sentinel.security.credentials import SecurityCredentials
 
 
 def _environment(tmp_path):
@@ -54,4 +56,9 @@ def test_desktop_bootstrap_composes_host_and_persistent_audit(tmp_path):
 
     assert host.gateway is not None
     assert (tmp_path / "audit.sqlite3").is_file()
-    assert host.gateway._security.authorize_session is not None
+    session = host.gateway._security.create_session(
+        SecurityCredentials("desktop-admin", "test-only-secret-value")
+    )
+    assert session is not None
+    assert host.gateway._security.authorize_session(session, Permission.WRITE)
+    assert host.gateway._security.authorize_session(session, Permission.EXECUTE)

@@ -22,7 +22,7 @@ function socketAddress() {
 function readToken() {
   const file = path.join(app.getPath("userData"), "session.enc");
   if (!safeStorage.isEncryptionAvailable() || !fs.existsSync(file)) return null;
-  try { return safeStorage.decryptString(fs.readFileSync(file, "utf8")); }
+  try { return safeStorage.decryptString(fs.readFileSync(file)); }
   catch { return null; }
 }
 

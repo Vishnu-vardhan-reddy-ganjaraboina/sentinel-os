@@ -129,12 +129,12 @@ function createWindow() {
   windowRef.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
   windowRef.webContents.on("will-navigate", (event, url) => {
     const expected = require("node:url").pathToFileURL(
-      path.resolve(__dirname, "..", "desktop-prototype", "index.html")
+      path.join(__dirname, "renderer", "app.html")
     ).href;
     if (url !== expected) event.preventDefault();
   });
   windowRef.webContents.on("will-attach-webview", (event) => event.preventDefault());
-  windowRef.loadFile(path.join(__dirname, "..", "desktop-prototype", "index.html"));
+  windowRef.loadFile(path.join(__dirname, "renderer", "app.html"));
   windowRef.on("closed", () => { windowRef = null; });
 }
 

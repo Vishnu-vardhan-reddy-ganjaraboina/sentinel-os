@@ -47,6 +47,7 @@ def create_production_security_service(
         Role.ADMIN,
         {
             Permission.READ,
+            Permission.WRITE,
             Permission.EXECUTE,
             Permission.APPROVE,
             Permission.CONFIGURE,

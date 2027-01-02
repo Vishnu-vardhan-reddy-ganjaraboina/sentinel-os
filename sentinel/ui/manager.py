@@ -69,11 +69,15 @@ class SentinelUIManager(UIManager):
         ]
         # When the active entry is removed, leave the cursor immediately after
         # the preceding retained entry so go_back() can reach that view.
-        self._history_index = (
-            retained_before_or_at_cursor
-            if was_active
-            else retained_before_or_at_cursor - 1
-        )
+        self._history_index = retained_before_or_at_cursor - 1
+
+        # If the active view is removed before another view has been visited,
+        # keep one deterministic, registered fallback in history. It remains
+        # inactive until the user explicitly navigates back.
+        if was_active and not self._navigation_history and self._views:
+            fallback_name = next(iter(self._views))
+            self._navigation_history.append(fallback_name)
+            self._history_index = 0
 
     def get_view(
         self,
@@ -138,10 +142,21 @@ class SentinelUIManager(UIManager):
 
     def go_back(self) -> View:
         """Activate the previous still-registered view in navigation history."""
-        # A removed active view leaves the cursor one past the shortened
-        # history. Clamp that sentinel to the final retained entry so the
-        # previous view remains reachable without indexing beyond the list.
-        index = min(self._history_index - 1, len(self._navigation_history) - 1)
+        active_name = next(
+            (
+                view_name
+                for view_name, view in self._views.items()
+                if view.state.value == "active"
+            ),
+            None,
+        )
+        # After active-view removal, the fallback history entry is the first
+        # valid Back destination rather than an entry behind the cursor.
+        index = (
+            self._history_index
+            if active_name is None and self._history_index >= 0
+            else self._history_index - 1
+        )
         while 0 <= index < len(self._navigation_history):
             name = self._navigation_history[index]
             if name in self._views:

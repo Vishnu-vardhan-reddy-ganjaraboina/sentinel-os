@@ -127,7 +127,7 @@ os.close(fd)
         assert try_lock_region(descriptor, 0, 1, exclusive=True) is False
 
         assert child.stdin is not None
-        child.stdin.write("\\n")
+        child.stdin.write("\n")
         child.stdin.flush()
         assert child.wait(timeout=10) == 0
 

@@ -13,7 +13,7 @@ permissions:
 
 jobs:
   build:
-    name: Unsigned desktop package (\${{ matrix.os }})
+    name: Unsigned desktop package (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
@@ -24,7 +24,7 @@ jobs:
             artifact: macos
           - os: ubuntu-latest
             artifact: linux
-    runs-on: \${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     defaults:
       run:
@@ -49,13 +49,14 @@ jobs:
       - name: Build unsigned packages
         run: npm run pack
 
-      - name: Generate desktop dependency SBOM
-        run: npm sbom --sbom-format cyclonedx --sbom-file dist/desktop-sbom.cdx.json
+      - name: Generate CycloneDX desktop dependency SBOM
+        run: |
+          npx --yes @cyclonedx/cyclonedx-npm@4 --output-file dist/desktop-sbom.cdx.json
 
       - name: Upload unsigned candidate and SBOM
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: sentinel-desktop-\${{ matrix.artifact }}-unsigned
+          name: sentinel-desktop-${{ matrix.artifact }}-unsigned
           path: desktop-electron/dist/*
           if-no-files-found: error
           retention-days: 30

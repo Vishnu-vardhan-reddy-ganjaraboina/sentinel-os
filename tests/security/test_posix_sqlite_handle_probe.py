@@ -1,11 +1,14 @@
 """Adversarial tests for the POSIX retained-descriptor research probe.
 
-These tests validate only the descriptor primitive. They do not claim to
-validate SQLite locking, WAL/SHM behavior, or a production SQLite VFS.
+These tests validate only descriptor and byte-range-lock primitives. They do
+not claim to validate SQLite's complete locking protocol, WAL/SHM behavior,
+sidecar policy, or a production SQLite VFS.
 """
 from __future__ import annotations
 
 import os
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -13,6 +16,8 @@ import pytest
 from scripts.probe_posix_sqlite_handles import (
     open_regular_at,
     read_exact_at,
+    try_lock_region,
+    unlock_region,
     write_all_at,
 )
 
@@ -79,8 +84,57 @@ def test_retained_descriptor_is_not_redirected_by_leaf_replacement(
 def test_open_regular_at_rejects_non_leaf_paths(tmp_path: Path) -> None:
     directory_fd = os.open(tmp_path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
     try:
-        for name in ("", ".", "..", "../escape.db", "nested/database.db", r"nested\\database.db"):
+        for name in (
+            "",
+            ".",
+            "..",
+            "../escape.db",
+            "nested/database.db",
+            r"nested\\database.db",
+        ):
             with pytest.raises(ValueError):
                 open_regular_at(directory_fd, name)
     finally:
         os.close(directory_fd)
+
+
+def test_byte_range_lock_contends_across_processes(tmp_path: Path) -> None:
+    database = tmp_path / "database.db"
+    database.touch()
+    child_code = """
+import fcntl
+import os
+import sys
+
+fd = os.open(sys.argv[1], os.O_RDWR)
+fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB, 1, 0, os.SEEK_SET)
+print("LOCKED", flush=True)
+sys.stdin.readline()
+fcntl.lockf(fd, fcntl.LOCK_UN, 1, 0, os.SEEK_SET)
+os.close(fd)
+"""
+    child = subprocess.Popen(
+        [sys.executable, "-c", child_code, str(database)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    descriptor = os.open(database, os.O_RDWR)
+    try:
+        assert child.stdout is not None
+        assert child.stdout.readline().strip() == "LOCKED"
+        assert try_lock_region(descriptor, 0, 1, exclusive=True) is False
+
+        assert child.stdin is not None
+        child.stdin.write("\\n")
+        child.stdin.flush()
+        assert child.wait(timeout=10) == 0
+
+        assert try_lock_region(descriptor, 0, 1, exclusive=True) is True
+        unlock_region(descriptor, 0, 1)
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait(timeout=10)
+        os.close(descriptor)

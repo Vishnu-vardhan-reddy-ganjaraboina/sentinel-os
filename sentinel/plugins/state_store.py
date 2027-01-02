@@ -197,7 +197,7 @@ class SQLitePluginStateStore:
                 raise PermissionError("Plugin trust has been revoked.")
             cursor = connection.execute(
                 "UPDATE plugin_registry SET state=?, updated_at=? "
-                "WHERE plugin_id=? AND version=? AND state IN ("
+                "WHERE plugin_id=? AND version=? AND state IN ("  # nosec B608: only placeholder punctuation is generated; every state value is passed as a bound parameter.
                 + ",".join("?" for _ in source_states)
                 + ")",
                 (target_state, _now(), plugin_id, version, *source_states),

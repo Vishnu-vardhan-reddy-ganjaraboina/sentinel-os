@@ -67,7 +67,7 @@ class _PinnedSourceLoader(importlib.abc.Loader):
         source = path.read_bytes()
         if hashlib.sha256(source).hexdigest() != self._expected:
             raise ImportError("Plugin dependency does not match trusted content.")
-        exec(compile(source, str(path), "exec"), module.__dict__)
+        exec(compile(source, str(path), "exec"), module.__dict__)  # nosec B102: source bytes were read from a non-link regular file and matched the trusted SHA-256 pin.
 
 
 class _PinnedDependencyFinder(importlib.abc.MetaPathFinder):
@@ -145,7 +145,7 @@ def _resolve_callable(
             sys.modules[parent_spec.name] = parent
         module = importlib.util.module_from_spec(spec)
         sys.modules[module_name] = module
-        exec(compile(source, source_path, "exec"), module.__dict__)
+        exec(compile(source, source_path, "exec"), module.__dict__)  # nosec B102: entry-point source is verified against its trusted digest before execution.
         value = module
     for part in qualified_name.split("."):
         value = getattr(value, part)

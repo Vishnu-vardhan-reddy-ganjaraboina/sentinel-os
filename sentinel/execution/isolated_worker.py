@@ -152,7 +152,7 @@ def _bubblewrap_profile(
 
     # Resolve aliases before rejecting dangerous writable bind destinations.
     cwd = cwd.resolve()
-    if cwd in {Path("/"), Path("/tmp")}:
+    if cwd in {Path("/"), Path("/tmp")}:  # nosec B108: reject the host temporary root as an unsafe worker cwd.
         raise ProcessError(
             "Bubblewrap worker cwd must not be the filesystem root or /tmp."
         )
@@ -215,13 +215,13 @@ def _bubblewrap_profile(
 
     args = [str(bubblewrap), "--die-with-parent", "--new-session", "--unshare-net"]
     # Establish private /tmp before creating any mount destinations beneath it.
-    args.extend(("--dir", "/tmp", "--tmpfs", "/tmp"))
+    args.extend(("--dir", "/tmp", "--tmpfs", "/tmp"))  # nosec B108: create a private tmpfs inside the isolated mount namespace.
     destinations = {destination for _, destination, _ in mounts}
     directories: set[Path] = set()
     for destination in destinations:
         directories.update(destination.parents)
     for directory in sorted(
-        (item for item in directories if item not in {Path("/"), Path("/tmp")}),
+        (item for item in directories if item not in {Path("/"), Path("/tmp")}),  # nosec B108: omit namespace root and private tmpfs from redundant directory creation.
         key=lambda item: (len(item.parts), str(item)),
     ):
         args.extend(("--dir", str(directory)))
@@ -869,7 +869,17 @@ class IsolatedWorker:
             ):
                 raise ProcessError("Worker returned an invalid protocol response.")
             if not response["ok"]:
-                raise ProcessError("Worker execution failed.")
+                # Preserve a bounded failure category without forwarding
+                # arbitrary worker-controlled exception text.
+                error_type = response.get("error_type")
+                if not isinstance(error_type, str):
+                    error_type = "UnknownWorkerError"
+                safe_error_type = "".join(
+                    char for char in error_type if char.isalnum() or char in "._"
+                )[:80] or "UnknownWorkerError"
+                raise ProcessError(
+                    f"Worker execution failed ({safe_error_type})."
+                )
             result = response.get("result")
         except ExecutionTimeoutError:
             policy.record_outcome(

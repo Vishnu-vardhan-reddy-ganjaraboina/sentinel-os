@@ -393,11 +393,14 @@ def test_terminate_kills_descendant_after_parent_exits(tmp_path) -> None:
             except ProcessLookupError:
                 break
             stat_path = f"/proc/{child_pid}/stat"
-            if os.path.exists(stat_path):
+            try:
                 with open(stat_path, encoding="ascii") as stat_file:
                     state = stat_file.read().split()[2]
-                if state == "Z":
-                    break
+            except (FileNotFoundError, ProcessLookupError):
+                # The child can exit between kill(pid, 0) and opening procfs.
+                break
+            if state == "Z":
+                break
             time.sleep(0.05)
         else:
             pytest.fail("Managed descendant remained alive after termination.")

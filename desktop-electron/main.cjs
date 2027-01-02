@@ -6,6 +6,8 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { spawn } = require("node:child_process");
 const crypto = require("node:crypto");
+const { pathToFileURL } = require("node:url");
+const { requireTrustedRenderer } = require("./trusted-renderer.cjs");
 
 const MAX_FRAME = 1024 * 1024;
 let windowRef;
@@ -118,6 +120,15 @@ function launchHost() {
   hostProcess.on("exit", () => { hostProcess = null; clearToken(); });
 }
 
+function expectedRendererUrl() {
+  return pathToFileURL(path.join(__dirname, "renderer", "app.html")).href;
+}
+
+function assertTrustedRenderer(event) {
+  if (!windowRef) throw new Error("Sentinel desktop window is unavailable.");
+  requireTrustedRenderer(event, windowRef.webContents, expectedRendererUrl());
+}
+
 function createWindow() {
   windowRef = new BrowserWindow({
     width: 1440, height: 960, minWidth: 980, minHeight: 680,
@@ -128,10 +139,7 @@ function createWindow() {
   });
   windowRef.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
   windowRef.webContents.on("will-navigate", (event, url) => {
-    const expected = require("node:url").pathToFileURL(
-      path.join(__dirname, "renderer", "app.html")
-    ).href;
-    if (url !== expected) event.preventDefault();
+    if (url !== expectedRendererUrl()) event.preventDefault();
   });
   windowRef.webContents.on("will-attach-webview", (event) => event.preventDefault());
   windowRef.loadFile(path.join(__dirname, "renderer", "app.html"));
@@ -139,7 +147,7 @@ function createWindow() {
 }
 
 ipcMain.handle("sentinel:login", async (event, input) => {
-  requireTrustedRenderer(event);
+  assertTrustedRenderer(event);
   if (!input || typeof input.username !== "string" ||
       typeof input.password !== "string" || input.username.length > 128 ||
       !input.password || input.password.length > 1024) {
@@ -158,7 +166,7 @@ ipcMain.handle("sentinel:login", async (event, input) => {
 });
 
 ipcMain.handle("sentinel:request", async (event, input) => {
-  requireTrustedRenderer(event);
+  assertTrustedRenderer(event);
   if (!input || !["GET", "POST"].includes(input.method) ||
       typeof input.path !== "string" || !input.path.startsWith("/v1/desktop/") ||
       input.path.length > 256) throw new Error("Invalid desktop request.");
@@ -166,14 +174,14 @@ ipcMain.handle("sentinel:request", async (event, input) => {
 });
 
 ipcMain.handle("sentinel:logout", async (event) => {
-  requireTrustedRenderer(event);
+  assertTrustedRenderer(event);
   try { if (sessionToken) await request("POST", "/v1/desktop/session/revoke"); }
   finally { clearToken(); }
   return { signedIn: false };
 });
 
 ipcMain.handle("sentinel:status", (event) => {
-  requireTrustedRenderer(event);
+  assertTrustedRenderer(event);
   return ({
   signedIn: Boolean(sessionToken),
   secureStorage: safeStorage.isEncryptionAvailable(),

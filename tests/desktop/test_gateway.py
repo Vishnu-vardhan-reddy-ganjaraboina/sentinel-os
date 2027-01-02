@@ -594,6 +594,34 @@ def test_agent_run_requires_authentication_and_uses_session_identity(monkeypatch
     assert calls[0][1].max_actions == 4
 
 
+def test_agent_run_requires_execute_permission(monkeypatch):
+    from sentinel.agent.coordinator import AgentCoordinator
+
+    gateway, session, _ui = make_gateway()
+    coordinator = object.__new__(AgentCoordinator)
+    calls = []
+
+    def run(*_args, **_kwargs):
+        calls.append(True)
+        raise AssertionError("agent must not run without execute permission")
+
+    monkeypatch.setattr(coordinator, "run", run)
+    gateway = DesktopAPIGateway(
+        gateway._security, gateway._ui, agent_coordinator=coordinator
+    )
+    response = gateway.handle(
+        request(
+            HTTPMethod.POST,
+            gateway.AGENT_RUN_PATH,
+            session.token,
+            {"goal_id": "desktop-goal", "description": "Summarize my notes"},
+        )
+    )
+
+    assert response.status_code == 403
+    assert calls == []
+
+
 def test_agent_run_rejects_unbounded_or_extra_request_fields(monkeypatch):
     from sentinel.agent.coordinator import AgentCoordinator
 

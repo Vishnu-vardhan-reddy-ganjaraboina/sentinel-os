@@ -8,6 +8,7 @@ const { spawn } = require("node:child_process");
 const crypto = require("node:crypto");
 const { pathToFileURL } = require("node:url");
 const { requireTrustedRenderer } = require("./trusted-renderer.cjs");
+const { createHostEnvironment } = require("./host-environment.cjs");
 
 const MAX_FRAME = 1024 * 1024;
 let windowRef;
@@ -113,11 +114,19 @@ function launchHost() {
   if (!Array.isArray(args) || !args.every((item) => typeof item === "string")) {
     throw new Error("SENTINEL_HOST_ARGS must be a JSON string array.");
   }
-  hostProcess = spawn(executable, args, {
+  const child = spawn(executable, args, {
     shell: false, windowsHide: true, stdio: "ignore",
-    env: { ...process.env, SENTINEL_DESKTOP_ENDPOINT: socketAddress() }
+    env: createHostEnvironment(process.env, socketAddress())
   });
-  hostProcess.on("exit", () => { hostProcess = null; clearToken(); });
+  hostProcess = child;
+  child.on("error", () => {
+    if (hostProcess === child) hostProcess = null;
+    clearToken();
+  });
+  child.on("exit", () => {
+    if (hostProcess === child) hostProcess = null;
+    clearToken();
+  });
 }
 
 function expectedRendererUrl() {

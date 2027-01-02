@@ -125,6 +125,11 @@ class DesktopAPIGateway:
         permission = (
             Permission.READ
             if request.method is HTTPMethod.GET
+            else Permission.EXECUTE
+            if (
+                request.method is HTTPMethod.POST
+                and request.path == self.AGENT_RUN_PATH
+            )
             else Permission.WRITE
             if request.method is HTTPMethod.POST
             else None

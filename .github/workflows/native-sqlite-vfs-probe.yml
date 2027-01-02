@@ -1,0 +1,87 @@
+name: Native SQLite VFS registration probe
+
+on:
+  pull_request:
+    paths:
+      - "scripts/native/**"
+      - "scripts/probe_apsw_native_vfs.py"
+      - ".github/workflows/native-sqlite-vfs-probe.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  registration-probe:
+    name: Build and register probe (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-2022, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.13"
+
+      - name: Set up CMake
+        uses: lukka/get-cmake@v3.31.6
+
+      - name: Install APSW
+        run: python -m pip install "apsw==3.50.4.0"
+
+      - name: Download pinned SQLite extension headers
+        shell: bash
+        run: |
+          curl --fail --location --retry 3 \
+            https://www.sqlite.org/2025/sqlite-amalgamation-3500400.zip \
+            --output sqlite-amalgamation.zip
+          python -c "import zipfile; zipfile.ZipFile('sqlite-amalgamation.zip').extractall('sqlite-headers')"
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            SQLITE_INCLUDE_DIR="$(cygpath -m "$PWD/sqlite-headers/sqlite-amalgamation-3500400")"
+          else
+            SQLITE_INCLUDE_DIR="$PWD/sqlite-headers/sqlite-amalgamation-3500400"
+          fi
+          echo "SQLITE_INCLUDE_DIR=$SQLITE_INCLUDE_DIR" >> "$GITHUB_ENV"
+
+      - name: Configure native probe (Windows)
+        if: runner.os == 'Windows'
+        run: cmake -S scripts/native -B build/native-vfs -G "Visual Studio 17 2022" -A x64 -DSQLITE_INCLUDE_DIR="${{ env.SQLITE_INCLUDE_DIR }}"
+
+      - name: Configure native probe (Unix)
+        if: runner.os != 'Windows'
+        run: cmake -S scripts/native -B build/native-vfs -DSQLITE_INCLUDE_DIR="${{ env.SQLITE_INCLUDE_DIR }}" -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build native probe
+        run: cmake --build build/native-vfs --config Release --parallel
+
+      - name: Locate native module
+        id: module
+        shell: bash
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          candidates = list(Path("build/native-vfs").rglob("sentinel_vfs_probe.*"))
+          candidates = [p for p in candidates if p.suffix in {".so", ".dll", ".dylib"}]
+          if len(candidates) != 1:
+              raise SystemExit(f"Expected one native module, found: {candidates}")
+          print(f"path={candidates[0].resolve()}", file=open(__import__("os").environ["GITHUB_OUTPUT"], "a"))
+          PY
+
+      - name: Prove APSW registers and selects native probe VFS
+        run: python scripts/probe_apsw_native_vfs.py "${{ steps.module.outputs.path }}"
+
+      - name: Upload native probe evidence
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: native-vfs-registration-${{ matrix.os }}
+          path: build/native-vfs/**
+          if-no-files-found: error
+          retention-days: 14

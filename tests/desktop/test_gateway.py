@@ -9,7 +9,10 @@ from sentinel.ui.service import UIService
 from sentinel.ui.view import UIView
 
 
-def make_gateway(*, grant_read: bool = True, grant_write: bool = True):
+def make_gateway(
+    *, grant_read: bool = True, grant_write: bool = True,
+    grant_execute: bool = False,
+):
     security = SecurityManager()
     identity = SecurityIdentity("desktop-owner", "Desktop Owner", {Role.USER})
     security.register_identity(
@@ -20,6 +23,8 @@ def make_gateway(*, grant_read: bool = True, grant_write: bool = True):
         security.grant(Role.USER, Permission.READ)
     if grant_write:
         security.grant(Role.USER, Permission.WRITE)
+    if grant_execute:
+        security.grant(Role.USER, Permission.EXECUTE)
     session = security.create_session_for_identity(identity, ttl_seconds=300)
 
     ui = UIService()
@@ -549,7 +554,7 @@ def test_agent_run_requires_authentication_and_uses_session_identity(monkeypatch
 
     from sentinel.agent.coordinator import AgentCoordinator
 
-    gateway, session, _ui = make_gateway()
+    gateway, session, _ui = make_gateway(grant_execute=True)
     coordinator = object.__new__(AgentCoordinator)
     calls = []
 
@@ -592,7 +597,7 @@ def test_agent_run_requires_authentication_and_uses_session_identity(monkeypatch
 def test_agent_run_rejects_unbounded_or_extra_request_fields(monkeypatch):
     from sentinel.agent.coordinator import AgentCoordinator
 
-    gateway, session, _ui = make_gateway()
+    gateway, session, _ui = make_gateway(grant_execute=True)
     coordinator = object.__new__(AgentCoordinator)
     monkeypatch.setattr(coordinator, "run", lambda *_args, **_kwargs: None)
     gateway = DesktopAPIGateway(

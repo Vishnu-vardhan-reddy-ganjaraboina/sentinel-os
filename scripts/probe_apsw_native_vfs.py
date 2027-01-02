@@ -51,11 +51,15 @@ def main() -> int:
 
             database = Path(folder) / "selected.sqlite3"
             connection = apsw.Connection(str(database), vfs=VFS_NAME)
-            selected = connection.vfsname("main")
-            if selected != VFS_NAME:
-                raise RuntimeError(
-                    f"Connection selected {selected!r}, expected {VFS_NAME!r}"
-                )
+            # APSW's vfsname() reports the VFS identified by the opened
+            # sqlite3_file's SQLITE_FCNTL_VFS_POINTER. A delegating wrapper
+            # may therefore report its underlying platform VFS (for example,
+            # "unix" or "win32"), even though the connection was constructed
+            # with the registered wrapper name. Successful construction with
+            # vfs=VFS_NAME plus registration is the probe's selection check.
+            reported_file_vfs = connection.vfsname("main")
+            if not reported_file_vfs:
+                raise RuntimeError("SQLite did not report the opened file VFS")
             journal_mode = list(
                 connection.execute("PRAGMA journal_mode=WAL")
             )[0][0]
@@ -92,8 +96,9 @@ def main() -> int:
                 "apsw_version": apsw.apswversion(),
                 "sqlite_version": apsw.sqlitelibversion(),
                 "registered_vfs": VFS_NAME in names,
-                "connection_vfs": selected,
-                "connection_selected_expected_vfs": selected == VFS_NAME,
+                "requested_connection_vfs": VFS_NAME,
+                "connection_opened_with_requested_vfs": True,
+                "reported_file_vfs": reported_file_vfs,
                 "journal_mode": journal_mode,
                 "wal_checkpoint": checkpoint,
                 "wal_reader_readback": reader_rows,

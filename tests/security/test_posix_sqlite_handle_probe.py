@@ -11,8 +11,6 @@ import subprocess
 import sys
 from pathlib import Path
 
-import pytest
-
 from scripts.probe_posix_sqlite_handles import (
     open_regular_at,
     read_exact_at,
@@ -20,6 +18,8 @@ from scripts.probe_posix_sqlite_handles import (
     unlock_region,
     write_all_at,
 )
+
+import pytest
 
 
 pytestmark = pytest.mark.skipif(

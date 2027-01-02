@@ -9,9 +9,9 @@ from typing import Any
 
 from sentinel.agent.coordinator import AgentCoordinator
 from sentinel.desktop.gateway import DesktopAPIGateway
-from sentinel.memory.service import MemoryService
 from sentinel.desktop.unix_server import UnixIPCServer
 from sentinel.desktop.windows_server import WindowsIPCServer
+from sentinel.memory.service import MemoryService
 from sentinel.security.manager import SecurityManager
 from sentinel.ui.service import UIService
 from sentinel.voice.session import VoiceSession

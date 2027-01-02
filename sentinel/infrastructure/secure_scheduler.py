@@ -702,7 +702,7 @@ class SecureSchedulerRuntimeService(Service):
         with closing(self._connect()) as connection, connection:
             connection.execute(
                 "UPDATE scheduled_occurrences SET status=?, run_id=? "
-                f"WHERE occurrence_id=? AND status IN {source_statuses}",
+                f"WHERE occurrence_id=? AND status IN {source_statuses}",  # nosec B608: source_statuses is selected only from two fixed SQL literals; all external values remain bound parameters.
                 (status, run_id, occurrence_id),
             )
 

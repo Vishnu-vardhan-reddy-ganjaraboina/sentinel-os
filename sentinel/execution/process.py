@@ -10,7 +10,7 @@ import subprocess
 import threading
 from collections.abc import Collection, Sequence
 from pathlib import Path
-from threading import RLock
+from threading import Lock, RLock
 from typing import Any
 
 from sentinel.execution.constants import (
@@ -65,6 +65,9 @@ class ProcessManager:
         )
         self._process: subprocess.Popen[str] | None = None
         self._lock = RLock()
+        # Serialize concurrent terminate/shutdown callers so only one thread
+        # signals and tears down a process tree at a time.
+        self._termination_lock = Lock()
         self._shutdown = False
         self._stdout = bytearray()
         self._stderr = bytearray()
@@ -253,24 +256,27 @@ class ProcessManager:
         identity: SecurityIdentity | None,
         internal: bool,
     ) -> None:
-        with self._lock:
-            process = self._process
-            if not internal:
-                self._require_owner(identity)
-
-        if process is None:
-            return
-
-        try:
-            self._terminate_process_tree(process)
-        finally:
+        # Two callers must not race process-group signalling, stream closure,
+        # and outcome recording for the same child process.
+        with self._termination_lock:
             with self._lock:
-                if self._process is process:
-                    self._close_streams(process)
-                    self._process = None
-            for reader in self._readers:
-                reader.join(timeout=2.0)
-            self._record_outcome(succeeded=False, detail="terminated")
+                process = self._process
+                if not internal:
+                    self._require_owner(identity)
+
+            if process is None:
+                return
+
+            try:
+                self._terminate_process_tree(process)
+            finally:
+                with self._lock:
+                    if self._process is process:
+                        self._close_streams(process)
+                        self._process = None
+                for reader in self._readers:
+                    reader.join(timeout=2.0)
+                self._record_outcome(succeeded=False, detail="terminated")
 
     def read_output(
         self,

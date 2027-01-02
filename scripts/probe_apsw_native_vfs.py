@@ -56,13 +56,37 @@ def main() -> int:
                 raise RuntimeError(
                     f"Connection selected {selected!r}, expected {VFS_NAME!r}"
                 )
+            journal_mode = list(
+                connection.execute("PRAGMA journal_mode=WAL")
+            )[0][0]
+            if str(journal_mode).lower() != "wal":
+                raise RuntimeError(
+                    f"Expected WAL journal mode, received {journal_mode!r}"
+                )
+            connection.execute("PRAGMA wal_autocheckpoint=0")
             connection.execute("CREATE TABLE probe (value TEXT NOT NULL)")
             connection.execute(
                 "INSERT INTO probe VALUES (?)", ("runtime-proof",)
             )
+
+            # A second connection forces the VFS to service shared-memory and
+            # WAL coordination paths while the first connection stays open.
+            reader = apsw.Connection(str(database), vfs=VFS_NAME)
+            try:
+                reader_rows = list(
+                    reader.execute("SELECT value FROM probe")
+                )
+                if reader_rows != [("runtime-proof",)]:
+                    raise RuntimeError("WAL reader read-back failed")
+            finally:
+                reader.close()
+
+            checkpoint = list(
+                connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            )
             rows = list(connection.execute("SELECT value FROM probe"))
             if rows != [("runtime-proof",)]:
-                raise RuntimeError("SQLite read-back failed")
+                raise RuntimeError("Post-checkpoint read-back failed")
 
             print(json.dumps({
                 "apsw_version": apsw.apswversion(),
@@ -70,8 +94,12 @@ def main() -> int:
                 "registered_vfs": VFS_NAME in names,
                 "connection_vfs": selected,
                 "connection_selected_expected_vfs": selected == VFS_NAME,
+                "journal_mode": journal_mode,
+                "wal_checkpoint": checkpoint,
+                "wal_reader_readback": reader_rows,
                 "native_extension": str(extension),
                 "handle_bound_io": False,
+                "delegates_file_operations_to_default_vfs": True,
                 "secure_path_protection": False,
                 "warning": (
                     "Registration/runtime proof only. This VFS delegates to "

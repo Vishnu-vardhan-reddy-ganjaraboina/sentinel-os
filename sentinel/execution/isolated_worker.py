@@ -869,7 +869,17 @@ class IsolatedWorker:
             ):
                 raise ProcessError("Worker returned an invalid protocol response.")
             if not response["ok"]:
-                raise ProcessError("Worker execution failed.")
+                # Preserve a bounded failure category without forwarding
+                # arbitrary worker-controlled exception text.
+                error_type = response.get("error_type")
+                if not isinstance(error_type, str):
+                    error_type = "UnknownWorkerError"
+                safe_error_type = "".join(
+                    char for char in error_type if char.isalnum() or char in "._"
+                )[:80] or "UnknownWorkerError"
+                raise ProcessError(
+                    f"Worker execution failed ({safe_error_type})."
+                )
             result = response.get("result")
         except ExecutionTimeoutError:
             policy.record_outcome(

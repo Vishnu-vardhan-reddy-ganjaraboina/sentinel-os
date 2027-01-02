@@ -44,7 +44,8 @@ jobs:
             https://www.sqlite.org/2025/sqlite-amalgamation-3500400.zip \
             --output sqlite-amalgamation.zip
           python -c "import zipfile; zipfile.ZipFile('sqlite-amalgamation.zip').extractall('sqlite-headers')"
-          echo "SQLITE_INCLUDE_DIR=$PWD/sqlite-headers/sqlite-amalgamation-3500400" >> "$GITHUB_ENV"
+          SQLITE_INCLUDE_DIR="$(cygpath -m "$PWD/sqlite-headers/sqlite-amalgamation-3500400")"
+          echo "SQLITE_INCLUDE_DIR=$SQLITE_INCLUDE_DIR" >> "$GITHUB_ENV"
 
       - name: Configure native probe (Windows)
         if: runner.os == 'Windows'
